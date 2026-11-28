@@ -55,9 +55,10 @@ import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from services import process
+if TYPE_CHECKING:
+    from services import process
 
 RESULT_MARKER = "TENANT_VERIFY_RESULT "
 GROUPS = ("iam", "env", "ri", "mounts", "review", "claims", "slack", "registry")
@@ -83,6 +84,8 @@ TENANT_TAG = "tenant"
 GET_VALUE_ACTION = "secretsmanager:GetSecretValue"
 OBJECT_READ = "s3:GetObjectVersion"
 BUCKET_LIST = "s3:ListBucketVersions"
+REVIEW_SIGNING_KEY_FIELD = "review_signing_key_arn"
+ENCRYPTION_CONTEXT_ARN = "kms:EncryptionContext:SecretARN"
 COMMAND_TIMEOUT_SECONDS = 600.0
 REGISTRY_TIMEOUT_SECONDS = 15.0
 MISSING_EXECUTABLE = ("executable file not found", "no such file or directory")
@@ -91,7 +94,7 @@ EXEC_DISABLED = ("execute command was not enabled", "targetnotconnected", "not e
 SECRET_ARN = re.compile(r"^arn:[^:]+:secretsmanager:[^:]*:\d{12}:secret:.+")
 ROLE_ARN = re.compile(r"^arn:([^:]+):iam::(\d{12}):role/.+")
 
-Runner = Callable[..., process.CompletedProcess[str]]
+Runner = Callable[..., "process.CompletedProcess[str]"]
 
 
 class VerifyError(Exception):
@@ -317,7 +320,42 @@ def _action_matches(pattern: str, action: str) -> bool:
 def run_command(
     argv: Sequence[str], *, input: str | None = None, timeout: float = COMMAND_TIMEOUT_SECONDS
 ) -> process.CompletedProcess[str]:
+    from services import process
+
     return process.run(list(argv), timeout=timeout, capture_output=True, text=True, input=input)
+
+
+def scoped_policy(policy: str, resource: str, owner: str = "") -> str:
+    """Rewrite a resource policy into the form the IAM policy simulator evaluates as AWS does.
+
+    Secrets Manager and KMS store their resource policies with "Resource": "*", which means the
+    resource the policy is attached to, and the simulator rejects that wildcard as an invalid
+    resource ARN. An Allow whose only principal is the owner account delegates the decision to the
+    caller's IAM policies, which the simulation already evaluates, but the simulator reads it as
+    a grant to every principal of the account, so those statements are dropped.
+    """
+    document = json.loads(policy)
+    statements = document.get("Statement") or []
+    kept = []
+    for statement in statements if isinstance(statements, list) else [statements]:
+        if owner and statement.get("Effect") == "Allow" and _names_only(statement, owner):
+            continue
+        named = statement.get("Resource")
+        if named == "*":
+            statement["Resource"] = resource
+        elif isinstance(named, list):
+            statement["Resource"] = [resource if entry == "*" else entry for entry in named]
+        kept.append(statement)
+    document["Statement"] = kept
+    return json.dumps(document)
+
+
+def _names_only(statement: Mapping[str, Any], owner: str) -> bool:
+    principal = statement.get("Principal")
+    named = principal.get("AWS") if isinstance(principal, dict) and len(principal) == 1 else None
+    entries = [named] if isinstance(named, str) else named
+    account = owner.split(":")[4] if owner.count(":") >= 5 else owner
+    return bool(entries) and all(entry in (owner, account) for entry in entries)
 
 
 def _first_line(text: str) -> str:
@@ -331,6 +369,7 @@ class Aws:
     def __init__(self, run: Runner, region: str) -> None:
         self.run = run
         self.region = region
+        self._role_tags: dict[str, dict[str, str]] = {}
 
     def _call(self, *args: str) -> str:
         argv = ["aws", *args, "--region", self.region, "--output", "json"]
@@ -391,6 +430,15 @@ class Aws:
         found = self._json("ecs", "describe-task-definition", "--task-definition", task_definition)
         return found["taskDefinition"].get("taskRoleArn") or ""
 
+    def role_tags(self, arn: str) -> dict[str, str]:
+        """Return the tags of the role an ARN names, and none for any other principal."""
+        if not ROLE_ARN.match(arn):
+            return {}
+        if arn not in self._role_tags:
+            found = self._json("iam", "list-role-tags", "--role-name", arn.rsplit("/", 1)[-1])
+            self._role_tags[arn] = {tag["Key"]: tag["Value"] for tag in found.get("Tags") or []}
+        return self._role_tags[arn]
+
     def simulate(
         self,
         principal: str,
@@ -405,6 +453,12 @@ class Aws:
             {"ContextKeyName": key, "ContextKeyValues": [value], "ContextKeyType": kind}
             for key, (value, kind) in context.items()
         ]
+        policy = scoped_policy(resource_policy, resource, resource_owner)
+        policy_args = (
+            ["--resource-policy", policy, "--resource-owner", resource_owner]
+            if json.loads(policy)["Statement"]
+            else []
+        )
         found = self._json(
             "iam",
             "simulate-principal-policy",
@@ -416,10 +470,7 @@ class Aws:
             action,
             "--resource-arns",
             resource,
-            "--resource-policy",
-            resource_policy,
-            "--resource-owner",
-            resource_owner,
+            *policy_args,
             "--context-entries",
             json.dumps(entries),
         )
@@ -480,13 +531,19 @@ def simulated(
     """Simulate the request for each principal, naming the principal as aws:PrincipalArn.
 
     A negated condition operator such as ArnNotEquals matches when its key is absent, so a
-    resource policy deny that names readers by aws:PrincipalArn needs the key to evaluate.
+    resource policy deny that names readers by aws:PrincipalArn needs the key to evaluate. The
+    simulator does not load a role's tags either, so each one is passed as aws:PrincipalTag/<key>
+    for the policies that admit a reader by its tag.
     """
     checks: list[Check] = []
     for principal, expected in expectations:
         name = f"{request.action} as {principal.label}"
-        context = {"aws:PrincipalArn": (principal.arn, "string"), **request.context}
         try:
+            tags = {
+                f"aws:PrincipalTag/{key}": (value, "string")
+                for key, value in aws.role_tags(principal.arn).items()
+            }
+            context = {"aws:PrincipalArn": (principal.arn, "string"), **tags, **request.context}
             raw = aws.simulate(
                 principal.arn,
                 request.action,
@@ -546,6 +603,12 @@ def secret_checks(deployment: Deployment, aws: Aws, admin: Principal) -> list[Ch
 
 
 def tenant_key_checks(deployment: Deployment, aws: Aws) -> list[Check]:
+    """Simulate a decrypt of the tenant's review signing key through Secrets Manager.
+
+    Secrets Manager names the secret as the kms:EncryptionContext:SecretARN of each decrypt, and
+    the review worker's grant is scoped to its own secrets by that key, so the request names the
+    review signing key. The activity worker's grant does not depend on which secret is named.
+    """
     checks: list[Check] = []
     via = {"kms:ViaService": (f"secretsmanager.{deployment.region}.amazonaws.com", "string")}
     for tenant in deployment.tenants.values():
@@ -558,7 +621,11 @@ def tenant_key_checks(deployment: Deployment, aws: Aws) -> list[Check]:
         except CommandError as exc:
             checks.append(failed("iam", subject, "key policy", PRESENT, str(exc)))
             continue
-        request = Request("kms:Decrypt", tenant.kms_key_arn, policy, deployment.account_root, via)
+        secret = tenant.secrets.get(REVIEW_SIGNING_KEY_FIELD, "")
+        context = {**via, **({ENCRYPTION_CONTEXT_ARN: (secret, "string")} if secret else {})}
+        request = Request(
+            "kms:Decrypt", tenant.kms_key_arn, policy, deployment.account_root, context
+        )
         own = [(principal, ALLOWED) for principal in tenant.workers]
         others = [
             (principal, DENIED)

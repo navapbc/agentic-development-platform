@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 import tasks as tasks_module
@@ -125,6 +126,9 @@ def _deploy_steps(monkeypatch, preflight_code: int) -> tuple[int, list[list[str]
 
     monkeypatch.setattr(eks_deploy, "main", eks)
     monkeypatch.setattr(
+        aws_release, "bootstrap_roles", lambda argv: steps.append(["bootstrap", *argv]) or 0
+    )
+    monkeypatch.setattr(
         platform_deploy, "main", lambda argv: steps.append(["platform-deploy", *argv]) or 0
     )
     return aws_release.deploy(["--region", "us-east-1"]), steps
@@ -136,9 +140,65 @@ def test_the_worker_slot_preflight_runs_before_any_worker_moves(monkeypatch) -> 
     assert code == 0
     assert steps == [
         ["eks-deploy", "--region", "us-east-1", "preflight"],
+        ["bootstrap", "--region", "us-east-1"],
         ["platform-deploy", "--region", "us-east-1"],
         ["eks-deploy", "--region", "us-east-1"],
     ]
+
+
+def _bootstrap(monkeypatch, outputs: dict[str, Any], stages: dict[str, dict[str, list[str]]]):
+    from scripts import db_bootstrap_roles, temporal_certs
+
+    invoked: list[list[str]] = []
+    monkeypatch.setattr(
+        temporal_certs, "terraform_output", lambda name, env, error: json.dumps(outputs[name])
+    )
+
+    class Secrets:
+        def describe_secret(self, SecretId: str) -> dict[str, Any]:
+            return {"VersionIdsToStages": stages.get(SecretId, {"v1": ["AWSCURRENT"]})}
+
+    monkeypatch.setattr(aws_release, "_secrets_client", lambda deploy_args: Secrets())
+    monkeypatch.setattr(db_bootstrap_roles, "main", lambda argv: invoked.append(argv) or 0)
+    return invoked
+
+
+ROLE_OUTPUTS = {
+    aws_release.ROLE_BOOTSTRAP_OUTPUT: "platform-postgres-rotation",
+    aws_release.ROLE_SECRETS_OUTPUT: {"monitor": "arn:aws:secretsmanager:r:1:secret:db/monitor-x"},
+}
+
+
+def test_the_release_bootstraps_the_roles_with_the_root_function(monkeypatch) -> None:
+    invoked = _bootstrap(monkeypatch, ROLE_OUTPUTS, {})
+
+    assert aws_release.bootstrap_roles(["--region", "us-east-1"]) == 0
+    assert invoked == [["--function-name", "platform-postgres-rotation", "--region", "us-east-1"]]
+
+
+def test_a_rotation_in_progress_stops_the_release_before_the_bootstrap(monkeypatch) -> None:
+    monitor = ROLE_OUTPUTS[aws_release.ROLE_SECRETS_OUTPUT]["monitor"]
+    rotating = {monitor: {"v1": ["AWSCURRENT"], "v2": ["AWSPENDING"]}}
+    invoked = _bootstrap(monkeypatch, ROLE_OUTPUTS, rotating)
+
+    with pytest.raises(aws_release.ReleaseError, match="db/monitor-x"):
+        aws_release.bootstrap_roles([])
+    assert invoked == []
+
+
+def test_a_promoted_pending_version_does_not_count_as_a_rotation(monkeypatch) -> None:
+    monitor = ROLE_OUTPUTS[aws_release.ROLE_SECRETS_OUTPUT]["monitor"]
+    invoked = _bootstrap(monkeypatch, ROLE_OUTPUTS, {monitor: {"v2": ["AWSCURRENT", "AWSPENDING"]}})
+
+    assert aws_release.bootstrap_roles([]) == 0
+    assert len(invoked) == 1
+
+
+def test_a_root_without_a_bootstrap_function_configures_no_role(monkeypatch) -> None:
+    invoked = _bootstrap(monkeypatch, {aws_release.ROLE_BOOTSTRAP_OUTPUT: ""}, {})
+
+    assert aws_release.bootstrap_roles([]) == 0
+    assert invoked == []
 
 
 def test_a_refused_preflight_stops_the_release_before_the_platform_deploy(monkeypatch) -> None:

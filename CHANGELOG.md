@@ -275,6 +275,7 @@ AWS transition and FedRAMP Medium readiness. The platform documents its local-to
 
 ### Changed
 
+- `inv aws-release` runs `inv db-bootstrap-roles` with the composition root's `role_bootstrap_function_name` after the worker slot preflight and before `inv platform-deploy`, so a database role an apply adds, such as `monitor`, exists before `db-migrate` and the services log in. A release that finds a rotation in progress on a database role secret stops before the bootstrap and names the secret, because the bootstrap resets each role's password to the current value of its secret.
 - The Compose workflow worker runs workflow code from the image `inv k8s-reload` builds, so it runs the same build as the cluster workers. It no longer mounts `services/`, `scripts/`, `database/`, `adapters/`, `schemas/`, and `observability/` from the working tree by default. `COMPOSE_DEV_MOUNTS=true` in `config/local/platform.env` applies `compose.dev-mounts.yaml`, which restores the mounts, and the worker then needs a restart after an edit to a module that workflows import through `imports_passed_through`.
 - LiteLLM stores no prompts or responses in its spend logs, and its image installs `openssl` for the Prisma engine and the RDS CA bundle for the database connection.
 - `inv cost-rollup` and `inv reconcile-usage` no longer require `--execution-id`. Without it they report every execution with recorded usage, each with its tenant, and a per-tenant summary, and `inv reconcile-usage` exits 2 when any execution disagrees. The single-execution output of both gains a `tenant` field.
@@ -355,6 +356,7 @@ AWS transition and FedRAMP Medium readiness. The platform documents its local-to
 
 ### Fixed
 
+- `inv tenant-verify-aws` evaluates its IAM checks as AWS does. It names a resource policy's `"Resource": "*"` as the resource under test, which the IAM policy simulator otherwise rejects, drops an `Allow` whose only principal is the owner account, which delegates to IAM but which the simulator reads as a grant to every principal, passes each role's tags as `aws:PrincipalTag` context, and names the review signing key secret as the encryption context of the tenant key decrypt. Its probe imports nothing outside the Python standard library, so it runs in a container without the platform packages, such as LiteLLM.
 - The alert activity delivers each alert once across its retries. It runs the delivery through the side-effect ledger, keyed on the workflow run and the activity, so an attempt after a delivery replays the recorded channels and posts no second Slack message, Jira comment, or email, and an attempt that finds an earlier attempt still delivering retries after the claim lease.
 - `inv config-check` validates each tenant's files with the settings of that tenant, its `TENANT` bound, so the `escalation.yaml` of a tenant on the shared Slack app validates from the host.
 - `inv resume-parked` is registered in the task collection, which it was missing from, so `inv resume-parked` runs rather than failing as an unknown task.

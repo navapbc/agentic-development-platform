@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
@@ -134,6 +135,8 @@ class World:
         self.bucket_policy = {"Statement": [{"Sid": tenant_verify_slack.PROTOCOL_DENY}]}
         self.protocol_object = True
         self.trust_actions = ["sts:AssumeRoleWithWebIdentity"]
+        self.role_tags: dict[str, dict[str, str]] = {}
+        self.contexts: list[dict[str, str]] = []
         self.poster_ready = 1
         self.poster_tls: dict[str, Any] = {"ready": 200, "days_left": 200}
         self.worker_fingerprints = {tenant: f"{tenant}-fingerprint" for tenant in REPOSITORIES}
@@ -317,6 +320,9 @@ class World:
                 json.dumps({"taskDefinition": {"taskRoleArn": role(TASK_ROLES[workload])}}),
                 "",
             )
+        if (service, operation) == ("iam", "list-role-tags"):
+            tags = self.role_tags.get(_option(argv, "--role-name"), {})
+            return 0, json.dumps({"Tags": [{"Key": k, "Value": v} for k, v in tags.items()]}), ""
         if (service, operation) == ("iam", "simulate-principal-policy"):
             return 0, json.dumps({"EvaluationResults": [{"EvalDecision": self.simulate(argv)}]}), ""
         if (service, operation) == ("ecs", "list-tasks"):
@@ -341,7 +347,9 @@ class World:
             for e in json.loads(_option(argv, "--context-entries"))
         }
         assert context["aws:PrincipalArn"] == principal
-        assert json.loads(_option(argv, "--resource-policy")) is not None
+        if "--resource-policy" in argv:
+            assert json.loads(_option(argv, "--resource-policy"))["Statement"]
+        self.contexts.append(context)
         resource = _option(argv, "--resource-arns")
         if "s3:prefix" in context:
             resource = f"{resource}|{context['s3:prefix']}"
@@ -626,6 +634,54 @@ def test_iam_simulates_each_secret_with_its_resource_policy():
     assert find(checks, key, f"{verify.GET_VALUE_ACTION} as beta worker").expected == verify.DENIED
 
 
+def test_the_simulation_names_each_role_tag_as_a_principal_tag():
+    world = World()
+    world.role_tags[worker("adp").rsplit("/", 1)[-1]] = {"tenant-config-reader": "adp"}
+
+    run_all(world, ("iam",))
+
+    adp = [c for c in world.contexts if c["aws:PrincipalArn"] == worker("adp")]
+    assert adp and all(c["aws:PrincipalTag/tenant-config-reader"] == "adp" for c in adp)
+    beta = [c for c in world.contexts if c["aws:PrincipalArn"] == worker("beta")]
+    assert beta and not any(key.startswith("aws:PrincipalTag/") for c in beta for key in c)
+
+
+def test_a_resource_policy_is_rewritten_into_the_form_the_simulator_evaluates():
+    arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:tenants/adp/key-AbCdEf"
+    owner = "arn:aws:iam::111122223333:root"
+    worker_role = {"AWS": "arn:aws:iam::111122223333:role/worker"}
+    policy = {
+        "Statement": [
+            {"Effect": "Allow", "Principal": {"AWS": owner}, "Resource": "*"},
+            {"Effect": "Allow", "Principal": {"AWS": ["111122223333"]}, "Resource": "*"},
+            {"Effect": "Allow", "Principal": worker_role, "Resource": "*"},
+            {"Effect": "Deny", "Principal": {"AWS": owner}, "Resource": ["*", "arn:aws:s3:::b/*"]},
+            {"Effect": "Deny", "Principal": "*", "Resource": "arn:aws:s3:::b"},
+        ]
+    }
+
+    scoped = json.loads(verify.scoped_policy(json.dumps(policy), arn, owner))
+
+    assert [(s["Effect"], s["Resource"]) for s in scoped["Statement"]] == [
+        ("Allow", arn),
+        ("Deny", [arn, "arn:aws:s3:::b/*"]),
+        ("Deny", "arn:aws:s3:::b"),
+    ]
+
+
+def test_the_tenant_key_decrypt_names_the_review_signing_key_secret():
+    world = World()
+
+    run_all(world, ("iam",))
+
+    decrypts = [
+        c for c in world.contexts if c.get("kms:ViaService", "").startswith("secretsmanager.")
+    ]
+    assert decrypts
+    named = {c[verify.ENCRYPTION_CONTEXT_ARN] for c in decrypts}
+    assert named == {signing_key(t) for t in REPOSITORIES}
+
+
 def test_iam_fails_when_another_tenant_reads_a_secret():
     world = World()
     token = tenant_output("adp")["repo_intelligence_token_arn"]
@@ -838,6 +894,25 @@ def test_probe_runs_the_module_source_behind_the_entrypoint():
     assert probe[probe.index("--") + 1 : probe.index("-") + 1] == [verify.ENTRYPOINT, "python", "-"]
     assert world.inputs[index] == Path(verify.__file__).read_text(encoding="utf-8")
     assert "--other-repo" in probe
+
+
+def test_the_probe_source_runs_without_the_platform_packages(tmp_path):
+    from services import process
+
+    load = (
+        "import sys, types; module = sys.modules['probe'] = types.ModuleType('probe'); "
+        "exec(compile(sys.stdin.read(), 'probe', 'exec'), module.__dict__)"
+    )
+    result = process.run(
+        [sys.executable, "-I", "-S", "-c", load],
+        input=verify.probe_source(),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_a_repository_both_tenants_register_is_not_probed_for_403():
