@@ -218,6 +218,16 @@ def test_body_names_files_outside_the_file_impact_when_the_template_has_no_chang
     assert "- `package-lock.json`" in body
 
 
+def test_body_says_the_platform_regenerated_each_lockfile_the_dependency_step_wrote():
+    body = compose_pull_request_body(
+        TICKETED_TEMPLATE, narrative(regenerated_lockfiles=("web/package-lock.json",))
+    )
+
+    changes = body.split("## 🛠 Changes", 1)[1].split("## ℹ️ Context for reviewers", 1)[0]
+    assert "The platform regenerated these lockfiles" in changes
+    assert "- `web/package-lock.json`" in changes
+
+
 def test_body_says_nothing_about_the_file_impact_when_every_file_was_declared():
     body = compose_pull_request_body(TICKETED_TEMPLATE, narrative())
 

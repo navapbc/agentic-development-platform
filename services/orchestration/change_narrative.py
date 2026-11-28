@@ -56,6 +56,7 @@ class PullRequestNarrative:
     description: str
     testing: str
     outside_file_impact: tuple[str, ...] = ()
+    regenerated_lockfiles: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,7 +143,7 @@ def _content(category: str, narrative: PullRequestNarrative, *, ticket_resolved:
     if category == _TICKET:
         return [] if ticket_resolved else [narrative.issue_key]
     if category == _CHANGES:
-        return [narrative.summary, _outside_file_impact(narrative)]
+        return [narrative.summary, _regenerated(narrative), _outside_file_impact(narrative)]
     if category == _CONTEXT:
         provenance = (
             f"Opened by the agentic development platform for {narrative.issue_key}, "
@@ -152,6 +153,16 @@ def _content(category: str, narrative: PullRequestNarrative, *, ticket_resolved:
     if category == _TESTING:
         return [narrative.testing]
     return []
+
+
+def _regenerated(narrative: PullRequestNarrative) -> str:
+    if not narrative.regenerated_lockfiles:
+        return ""
+    listed = "\n".join(f"- `{path}`" for path in narrative.regenerated_lockfiles)
+    return (
+        "The platform regenerated these lockfiles from their manifests and scanned them before "
+        f"the checks ran, so they need no action:\n\n{listed}"
+    )
 
 
 def _outside_file_impact(narrative: PullRequestNarrative) -> str:

@@ -156,6 +156,45 @@ async def test_stage_appends_the_plan_to_the_coder_context(tmp_path, monkeypatch
     assert runtime.received["context"] == "briefing pack\n\nApproved change plan:\nEdit feature.py"
 
 
+async def test_stage_tells_the_coder_which_lockfiles_the_platform_regenerates(
+    tmp_path, monkeypatch
+):
+    from services.orchestration.checks.config import ChecksConfig
+    from services.orchestration.temporal_activities import lockfile
+
+    materializer = _FakeMaterializer(tmp_path)
+    runtime = _FakeRuntime()
+    monkeypatch.setattr(impl, "_build_materializer", lambda: materializer)
+    monkeypatch.setattr(impl, "_build_runtime", lambda repo="", **_: runtime)
+    monkeypatch.setattr(image_admission, "admit_sandbox_image", _admit_any)
+    node = ChecksConfig(
+        repo="agentic-demo-ts",
+        image="node:24",
+        command="npm ci && npm test",
+        lock_command="npm install --package-lock-only --ignore-scripts",
+        lock_manifests=("package.json",),
+        lockfiles=("package-lock.json",),
+    )
+    monkeypatch.setattr(lockfile, "checks_for_repo", lambda repo, settings: node)
+
+    await run_implementation_stage(
+        ImplementationRequest(
+            task_id="AGENTDEV-1",
+            execution_id="exec-1",
+            repo="agentic-demo-ts",
+            base="main",
+            commit="a" * 40,
+            task="Implement",
+            context="briefing pack",
+        )
+    )
+
+    context = runtime.received["context"]
+    assert context.startswith("briefing pack\n\nAfter you finish, the platform regenerates")
+    assert "`package-lock.json` from `package.json`" in context
+    assert "do not ask the reviewer to regenerate them" in context
+
+
 def _request() -> ImplementationRequest:
     return ImplementationRequest(
         task_id="AGENTDEV-1",

@@ -300,6 +300,7 @@ async def _run_implementation_stage(
 ) -> ImplementationResult:
     from scripts.config import get_settings
 
+    from services.orchestration.temporal_activities.lockfile import dependency_step_note
     from services.repository_intelligence.normalization.serialization import (
         render_context_summary,
     )
@@ -308,6 +309,9 @@ async def _run_implementation_stage(
     if req.plan:
         plan_block = f"Approved change plan:\n{req.plan}"
         context = f"{context}\n\n{plan_block}" if context else plan_block
+    note = dependency_step_note(req.repo, get_settings())
+    if note:
+        context = f"{context}\n\n{note}" if context else note
 
     materializer = _build_materializer()
     workspace = await materializer.materialize(

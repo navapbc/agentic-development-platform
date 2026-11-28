@@ -671,6 +671,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         self._sync: BranchSyncOutput | None = None
         self._commit: CommitPushResult | None = None
         self._outside_file_impact: list[str] = []
+        self._regenerated_lockfiles: list[str] = []
         self._pr: PullRequestOutput | None = None
         self._pr_body: str = ""
         self._pr_approval: _PrApproval | None = None
@@ -1473,6 +1474,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
             start_to_close_timeout=_DEPENDENCY_STEP_TIMEOUT,
             retry_policy=RetryPolicy(maximum_attempts=3),
         )
+        self._regenerated_lockfiles = sorted(set(self._regenerated_lockfiles) | set(step.lockfiles))
         parks = []
         if step.lock_failed:
             parks.append(
@@ -1612,6 +1614,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
                 description=params.task_description,
                 testing=self._testing_evidence(params),
                 outside_file_impact=tuple(self._outside_file_impact),
+                regenerated_lockfiles=tuple(self._regenerated_lockfiles),
             ),
         )
         self._pr_body = body
