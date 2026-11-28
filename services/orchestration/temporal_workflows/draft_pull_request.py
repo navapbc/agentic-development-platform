@@ -688,6 +688,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         self._plan_approved: bool = False
         self._alert_seq: int = 0
         self._checks_output: str = ""
+        self._repairs_exhausted: bool = False
         self._dependency_finding: DetectDependencyResult | None = None
         self._replan_attempts: int = 0
         self._dependency_seq: int = 0
@@ -1692,6 +1693,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
                 break
 
         self._max_attempt_used = max(self._max_attempt_used, repairs)
+        self._repairs_exhausted = repairs >= limit
         if budget_reason:
             await self._audit(
                 AuditEvent(
@@ -1829,7 +1831,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         park_key: str = "",
     ) -> None:
         failure_summary = self._checks_output
-        reason = "repair_exhausted"
+        reason = "repair_exhausted" if self._repairs_exhausted else "repair_stopped"
         if outcome.terminal_reason in (
             COST_BUDGET_EXCEEDED,
             MAX_TOKENS_EXCEEDED,

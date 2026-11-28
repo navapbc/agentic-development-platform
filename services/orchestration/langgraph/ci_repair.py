@@ -35,9 +35,17 @@ _FILE_HEADING = re.compile(r"^\S+\.[A-Za-z][A-Za-z0-9]{0,5}$")
 
 
 # Package managers emit advisory lines that carry failure words such as "security" without
-# describing the failure under repair, and they would otherwise crowd out the diagnosis.
+# describing the failure under repair, and they would otherwise crowd out the diagnosis. buildah
+# ends every failed `buildah run` with "Error: exit status N", which only repeats the exit code,
+# and when the command printed no failure word of its own it would be the whole summary.
+_BUILDAH_EXIT = re.compile(r"^Error: exit status \d+$")
+
+
 def _is_noise(line: str) -> bool:
-    return line.lstrip().lower().startswith(("npm warn", "npm notice"))
+    stripped = line.strip()
+    return stripped.lower().startswith(("npm warn", "npm notice")) or bool(
+        _BUILDAH_EXIT.match(stripped)
+    )
 
 
 def _is_detail(line: str) -> bool:

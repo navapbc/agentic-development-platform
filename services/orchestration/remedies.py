@@ -200,6 +200,7 @@ def branch_sync_remedy(token: str, *, issue_key: str, branch: str) -> Remedy:
 
 class RepairReason(StrEnum):
     REPAIR_EXHAUSTED = "repair_exhausted"
+    REPAIR_STOPPED = "repair_stopped"
     COST_BUDGET_EXCEEDED = "cost_budget_exceeded"
     MAX_TOKENS_EXCEEDED = "token_budget_exceeded"
     LLM_CALLS_EXCEEDED = "llm_calls_exceeded"
@@ -216,11 +217,23 @@ def repair_remedy(token: str, *, issue_key: str, execution_id: str) -> Remedy:
         case RepairReason.REPAIR_EXHAUSTED:
             return remedy(
                 "Automated CI repair ran out of attempts with checks still failing. Fix the "
-                "failing checks on the branch and run ",
+                "failing checks on the branch or on its base branch and run ",
                 retry_repair(issue_key),
-                " to resume, or run ",
+                " to resume. A retry merges the current base branch into the branch before the "
+                "checks run again. Run ",
                 abandon_repair(issue_key),
-                " to end the run.",
+                " to end the run instead.",
+            )
+        case RepairReason.REPAIR_STOPPED:
+            return remedy(
+                "Automated CI repair stopped before its attempt limit, because it found no "
+                "change it could make for the check failure shown here. Fix the failing checks "
+                "on the branch or on its base branch and run ",
+                retry_repair(issue_key),
+                " to resume. A retry merges the current base branch into the branch before the "
+                "checks run again. Run ",
+                abandon_repair(issue_key),
+                " to end the run instead.",
             )
         case RepairReason.COST_BUDGET_EXCEEDED:
             limit, setting = "cost budget", "IMPLEMENTATION_MAX_COST_USD"

@@ -195,6 +195,18 @@ def test_prettier_summary_drops_npm_deprecation_noise():
     assert "npm warn deprecated" not in failure_summary(_PRETTIER_LOG)
 
 
+def test_summary_drops_the_buildah_exit_line_that_only_repeats_the_exit_code():
+    log = (
+        "> agentic-demo-ts@0.1.0 pretest\n"
+        "> node scripts/check-seed.js\n"
+        "data/seed.json is not present on this branch\n"
+        "Error: exit status 3"
+    )
+
+    assert failure_summary(log) == ""
+    assert "Error: exit status" not in failure_summary(_PRETTIER_LOG + "\nError: exit status 1")
+
+
 _ESLINT_LOG = (
     "> portal@1.0.0 lint:ci\n"
     "> eslint --cache --ext .js,.ts,.tsx --max-warnings 0 ./\n"

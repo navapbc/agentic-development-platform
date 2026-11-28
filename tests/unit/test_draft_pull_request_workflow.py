@@ -2029,6 +2029,7 @@ async def test_ci_failure_unactionable_parks_for_human():
     assert len(repairs) == 0
     assert len(ci_triggers) == 1
     assert len(alerts) == 2
+    assert alerts[0].reason == "repair_stopped"
 
 
 async def test_ci_pass_flows_through_review_gates_with_attestations():
