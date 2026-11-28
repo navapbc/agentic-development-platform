@@ -1,3 +1,4 @@
+import pytest
 from services.orchestration.change_narrative import (
     PullRequestNarrative,
     compose_commit_message,
@@ -216,6 +217,22 @@ def test_body_names_files_outside_the_file_impact_when_the_template_has_no_chang
 
     assert "- `tsconfig.build.json`" in body
     assert "- `package-lock.json`" in body
+
+
+@pytest.mark.parametrize(
+    ("command", "ran", "expected"),
+    [
+        ("npm ci && npm test", True, "checks passed in the platform pipeline, running `npm ci"),
+        ("", False, "The repository has no checks configured, so none ran."),
+    ],
+)
+def test_testing_evidence_names_the_checks_that_ran_or_that_none_did(command, ran, expected):
+    evidence = compose_testing_evidence(
+        reviewed=False, policy_evaluated=False, checks_command=command, checks_ran=ran
+    )
+
+    assert expected in evidence
+    assert ("checks passed" in evidence) is ran
 
 
 def test_body_says_the_platform_regenerated_each_lockfile_the_dependency_step_wrote():

@@ -69,29 +69,6 @@ class DependencyStepResult:
     evidence_id: str = ""
 
 
-def dependency_step_note(repo: str, settings) -> str:
-    """Tell the coding agent the lockfiles the dependency step writes after it finishes.
-
-    The note is advisory, so a repository whose checks config cannot be read gets none.
-    """
-    from services.integration.credentials import ConfigError
-
-    try:
-        config = checks_for_repo(repo, settings)
-    except ConfigError:
-        return ""
-    if config is None or not config.lock_command or not config.lockfiles:
-        return ""
-    lockfiles = ", ".join(f"`{name}`" for name in config.lockfiles)
-    manifests = ", ".join(f"`{name}`" for name in config.lock_manifests) or "the manifests"
-    return (
-        f"After you finish, the platform regenerates {lockfiles} from {manifests} with "
-        f"`{config.lock_command}`, with the registry access this sandbox lacks. Change only the "
-        f"manifests for a dependency change, leave {lockfiles} as they are, and do not ask the "
-        "reviewer to regenerate them."
-    )
-
-
 def _materializer():
     from services.coordination.orphans import PostgresOrphanRegistry
     from services.orchestration.materialization import WorkspaceMaterializer

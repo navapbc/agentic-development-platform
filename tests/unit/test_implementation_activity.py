@@ -156,11 +156,11 @@ async def test_stage_appends_the_plan_to_the_coder_context(tmp_path, monkeypatch
     assert runtime.received["context"] == "briefing pack\n\nApproved change plan:\nEdit feature.py"
 
 
-async def test_stage_tells_the_coder_which_lockfiles_the_platform_regenerates(
+async def test_stage_tells_the_coder_the_checks_and_lockfiles_the_platform_runs_after_it(
     tmp_path, monkeypatch
 ):
+    from services.orchestration.checks import config as checks_config
     from services.orchestration.checks.config import ChecksConfig
-    from services.orchestration.temporal_activities import lockfile
 
     materializer = _FakeMaterializer(tmp_path)
     runtime = _FakeRuntime()
@@ -175,7 +175,7 @@ async def test_stage_tells_the_coder_which_lockfiles_the_platform_regenerates(
         lock_manifests=("package.json",),
         lockfiles=("package-lock.json",),
     )
-    monkeypatch.setattr(lockfile, "checks_for_repo", lambda repo, settings: node)
+    monkeypatch.setattr(checks_config, "checks_for_repo", lambda repo, settings: node)
 
     await run_implementation_stage(
         ImplementationRequest(
@@ -190,9 +190,11 @@ async def test_stage_tells_the_coder_which_lockfiles_the_platform_regenerates(
     )
 
     context = runtime.received["context"]
-    assert context.startswith("briefing pack\n\nAfter you finish, the platform regenerates")
-    assert "`package-lock.json` from `package.json`" in context
-    assert "do not ask the reviewer to regenerate them" in context
+    assert context.startswith(
+        "briefing pack\n\nAfter you finish, the platform runs `npm ci && npm test`"
+    )
+    assert "do not ask the reviewer to install dependencies or run the checks" in context
+    assert "regenerates `package-lock.json` from `package.json`" in context
 
 
 def _request() -> ImplementationRequest:

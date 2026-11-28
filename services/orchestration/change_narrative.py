@@ -83,8 +83,17 @@ def read_pull_request_template(root: str) -> str:
     return ""
 
 
-def compose_testing_evidence(*, reviewed: bool, policy_evaluated: bool) -> str:
-    evidence = ["Repository checks passed in the platform pipeline."]
+def compose_testing_evidence(
+    *, reviewed: bool, policy_evaluated: bool, checks_command: str = "", checks_ran: bool = True
+) -> str:
+    if not checks_ran:
+        evidence = ["The repository has no checks configured, so none ran."]
+    elif checks_command:
+        evidence = [
+            f"Repository checks passed in the platform pipeline, running `{checks_command}`."
+        ]
+    else:
+        evidence = ["Repository checks passed in the platform pipeline."]
     if reviewed:
         evidence.append("Automated plan and code review passed.")
     if policy_evaluated:

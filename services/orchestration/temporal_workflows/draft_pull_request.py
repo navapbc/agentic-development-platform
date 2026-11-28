@@ -672,6 +672,8 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         self._commit: CommitPushResult | None = None
         self._outside_file_impact: list[str] = []
         self._regenerated_lockfiles: list[str] = []
+        self._checks_command = ""
+        self._checks_ran = True
         self._pr: PullRequestOutput | None = None
         self._pr_body: str = ""
         self._pr_approval: _PrApproval | None = None
@@ -1572,10 +1574,12 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
             )
         return result
 
-    @staticmethod
-    def _testing_evidence(params: DraftPullRequestInput) -> str:
+    def _testing_evidence(self, params: DraftPullRequestInput) -> str:
         return compose_testing_evidence(
-            reviewed=params.run_reviews, policy_evaluated=params.run_policy
+            reviewed=params.run_reviews,
+            policy_evaluated=params.run_policy,
+            checks_command=self._checks_command,
+            checks_ran=self._checks_ran,
         )
 
     def _post_repair_sequence_base(
@@ -2790,8 +2794,11 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
                     reason=result.skipped_reason,
                 )
             )
+            self._checks_ran = False
             return replace(outcome, status=CI_PASSED, ci_status="skipped")
 
+        self._checks_ran = True
+        self._checks_command = result.command
         self._checks_output = result.output
         passed = result.exit_code == 0
         event_type = "CI_PASSED" if passed else "CI_FAILED"

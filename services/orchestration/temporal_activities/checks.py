@@ -34,6 +34,7 @@ class RunChecksResult:
     exit_code: int
     output: str
     skipped_reason: str = ""
+    command: str = ""
 
 
 def _clean_checkout(workspace_path: str, dest: str) -> None:
@@ -107,6 +108,8 @@ async def run_checks(req: RunChecksRequest) -> RunChecksResult:
 
             output = failure_summary(result.output) or result.output
         await _persist_checks_evidence(req, exit_code=result.exit_code, output=output)
-        return RunChecksResult(ran=True, exit_code=result.exit_code, output=output)
+        return RunChecksResult(
+            ran=True, exit_code=result.exit_code, output=output, command=config.command
+        )
     finally:
         shutil.rmtree(checkout, ignore_errors=True)
