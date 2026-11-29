@@ -34,6 +34,7 @@ from services.integration.slack.dispatcher import (
     AlertOutcome,
     AlertRequest,
     Refusal,
+    RenewableAlertActions,
 )
 from services.integration.slack.messages import (
     PostState,
@@ -131,7 +132,7 @@ class TenantAlertActions:
         validate_platform: Callable[[], Awaitable[str]] | None = None,
         limits: AlertActions | None = None,
         limit_requests: AlertActions | None = None,
-        tenant_jobs: AlertActions | None = None,
+        tenant_jobs: RenewableAlertActions | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._settings = settings
@@ -150,11 +151,17 @@ class TenantAlertActions:
         self._tenant_jobs = tenant_jobs
         self._clock = clock
 
+    async def renew(self, request: AlertRequest) -> AlertOutcome:
+        """Renew the buttons of an expired alert click, for the alerts whose state outlasts them."""
+        renewals: dict[str, RenewableAlertActions | None] = {TENANT_JOBS_ALERT: self._tenant_jobs}
+        actions = None if request.admin else renewals.get(request.subject)
+        if actions is None:
+            return AlertOutcome(refusal=Refusal.EXPIRED)
+        return await actions.renew(request)
+
     async def act(self, request: AlertRequest) -> AlertOutcome:
         if request.refresh:
-            if request.subject == TENANT_JOBS_ALERT and not request.admin and self._tenant_jobs:
-                return await self._tenant_jobs.act(request)
-            return AlertOutcome(refusal=Refusal.EXPIRED)
+            return await self.renew(request)
         if request.subject == MODEL_PATH_ALERT:
             return await self._model_path(request)
         if request.subject == RUN_ALERT and request.alert_id == request.execution_id:
@@ -505,13 +512,27 @@ class ForwardedAlertActions:
         self._bound = bound_seconds
 
     async def act(self, request: AlertRequest) -> AlertOutcome:
+        from services.orchestration.temporal_workflows.alert_action import AlertActionWorkflow
+
+        return await self._forward(AlertActionWorkflow.run, request)
+
+    async def renew(self, request: AlertRequest) -> AlertOutcome:
+        """Forward a renewal as its own workflow, which a worker of an earlier build does not run.
+
+        Such a worker would decode the request as a click to act on, so the renewal waits for a
+        worker of this build and is answered as not picked up until one polls.
+        """
+        from services.orchestration.temporal_workflows.alert_action import AlertRenewalWorkflow
+
+        return await self._forward(AlertRenewalWorkflow.run, request)
+
+    async def _forward(self, run: Any, request: AlertRequest) -> AlertOutcome:
         from datetime import timedelta
 
         from services.orchestration.task_queues import tenant_task_queue
-        from services.orchestration.temporal_workflows.alert_action import AlertActionWorkflow
 
         handle = await self._client.start_workflow(
-            AlertActionWorkflow.run,
+            run,
             request,
             id=f"slack-alert-{request.tenant}-{uuid.uuid4().hex[:12]}",
             task_queue=tenant_task_queue(self._settings, request.tenant),

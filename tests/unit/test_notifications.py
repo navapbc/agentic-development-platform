@@ -281,7 +281,7 @@ def test_a_deployed_operator_is_told_the_kubectl_command_in_the_tenants_namespac
 
     assert (
         "`kubectl -n tenant-acme exec -i deploy/activity-worker -c activity-worker -- "
-        "python -m scripts.restart ADSER-24`"
+        'env ADP_OPERATOR="$USER" platform-entrypoint python -m scripts.restart ADSER-24`'
     ) in text
     assert "inv " not in text
 
@@ -1339,6 +1339,17 @@ def test_a_long_npm_ci_detail_keeps_its_cause_and_its_tail_with_one_omission_not
         ("x-api-key: abc123", "x-api-key: [masked]"),
         ("client_secret: s3cr3t", "client_secret: [masked]"),
         ("Tokens: 1200, cost 0.41", "Tokens: 1200, cost 0.41"),
+        ("AWS_SECRET_ACCESS_KEY=abc123", "AWS_SECRET_ACCESS_KEY=[masked]"),
+        ("DB_PASSWORD:hunter2", "DB_PASSWORD:[masked]"),
+        ("DB_PASSWORD=abc,def", "DB_PASSWORD=[masked]"),
+        ("//npm.example/:_authToken=abc123", "//npm.example/:_authToken=[masked]"),
+        ('{"accessToken":"abc123"}', '{"accessToken":"[masked]"}'),
+        (
+            "not authorized to perform: secretsmanager:GetSecretValue on resource: "
+            "arn:aws:secretsmanager:us-east-1:111111111111:secret:db/monitor-x",
+            "not authorized to perform: secretsmanager:GetSecretValue on resource: "
+            "arn:aws:secretsmanager:us-east-1:111111111111:secret:db/monitor-x",
+        ),
     ],
 )
 def test_a_labelled_credential_is_masked_in_any_case(line, masked):

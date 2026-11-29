@@ -1331,9 +1331,15 @@ def main(argv: list[str] | None = None, *, run: Runner = run_command) -> int:
     if args and args[0] in POD_COMMANDS:
         print(RESULT_MARKER + json.dumps(POD_COMMANDS[args[0]](args[1:])))
         return 0
+    from scripts.eks_api import CONTEXT as EKS_CONTEXT
+
     parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n", 1)[0])
     parser.add_argument("--outputs", default="", help="File holding `terraform output -json`.")
-    parser.add_argument("--context", default="", help="kubectl context of the EKS cluster.")
+    parser.add_argument(
+        "--context",
+        default=EKS_CONTEXT,
+        help=f"kubectl context of the EKS cluster (default {EKS_CONTEXT}, from inv eks-api).",
+    )
     parser.add_argument("--region", default="", help="AWS region (default the eks output's).")
     parser.add_argument(
         "--admin-role-arn", default="", help="Role that must read no tenant secret."
@@ -1771,4 +1777,11 @@ POD_COMMANDS: dict[str, Callable[[list[str]], dict[str, Any]]] = {
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # A pod command runs from stdin in images without the platform packages, so it runs here.
+    if sys.argv[1:2] and sys.argv[1] in POD_COMMANDS:
+        raise SystemExit(main())
+    # tenant_verify_slack imports this module by name, so run that copy's main. Running this
+    # __main__ copy would raise a CommandError class the Slack and claims checks do not catch.
+    from scripts import tenant_verify_aws
+
+    raise SystemExit(tenant_verify_aws.main())

@@ -56,10 +56,18 @@ _CREDENTIALS = (
 _LABELLED = (
     re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s\"']+"),
     re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+(?=@)"),
-    # token(?!s) leaves usage counts such as "Tokens: 1200" readable.
+    # The keyword ends its label or a segment of it, and a colon separates a value only before
+    # whitespace or a quote, so "Tokens: 1200", "secretsmanager:GetSecretValue", and an ARN's
+    # ":secret:<name>" stay readable.
     re.compile(
-        r"(?i)(\b[a-z0-9_-]*?(?:password|passwd|secret|token(?!s)|api[_-]?key|access[_-]?key)"
-        r"[a-z0-9_-]*[\"']?\s*[=:]\s*[\"']?)[^\s\"',}]+"
+        r"(?i)(\b[a-z0-9_-]*?(?:password|passwd|secret|token|api[_-]?key|access[_-]?key)"
+        r"(?:[_-][a-z0-9_-]*)?[\"']?\s*(?:=|:(?=[\s\"']))\s*[\"']?)[^\s\"',}]+"
+    ),
+    # An environment-style name masks its whole value after "=" or ":", as `NAME:value` and
+    # `NAME=a,b` print it.
+    re.compile(
+        r"(\b[A-Z][A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACCESS_KEY)[A-Z0-9_]*"
+        r"\s*[=:]\s*)[^\s\"']+"
     ),
 )
 

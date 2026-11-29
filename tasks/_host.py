@@ -42,3 +42,51 @@ def _aws_env(settings) -> dict[str, str]:
 
 def _optional_flags(pairs: Mapping[str, str]) -> str:
     return "".join(f" --{name} {shlex.quote(value)}" for name, value in pairs.items() if value)
+
+
+def _on_host(command: str) -> str:
+    """Point a ``python ...`` command at the interpreter running invoke."""
+    if command == "python" or command.startswith("python "):
+        return HOST_PYTHON + command[len("python") :]
+    return command
+
+
+def _tenant_env(requested: str = "") -> dict[str, str]:
+    """Return the TENANT that makes a host command load the tenant's settings file.
+
+    The command reads config/local/platform.env and then config/local/tenants/<tenant>.env.
+    """
+    return {"TENANT": _tenant(requested)}
+
+
+_TENANT_HELP = "Tenant to act for. It may be omitted only when one local tenant exists."
+_CONTEXT_HELP = "kubectl context of the worker's cluster (empty uses K8S_CONTEXT)."
+
+
+def _run_scripted(c, command: str, *, local: bool, tenant: str = "", context: str = "") -> None:
+    """Run a python -m command in the tenant's activity worker, or on the host with local=True.
+
+    The host command runs with TENANT set to the tenant, so it reads the tenant's settings file.
+    A context selects the kubectl context of the worker's cluster in place of K8S_CONTEXT.
+    """
+    env = _tenant_env(tenant)
+    if local:
+        c.run(_on_host(command), pty=True, env=env)
+        return
+    from scripts.config import get_settings
+    from scripts.k8s_cluster import exec_argv
+    from scripts.operator_identity import OPERATOR_ENV, local_operator
+
+    update = {"tenant": env["TENANT"]}
+    if context:
+        update["k8s_context"] = context
+    settings = get_settings().model_copy(update=update)
+    # The entrypoint exports TEMPORAL_TLS_CA and the other mounted secrets, which a kubectl exec
+    # process does not inherit from the worker.
+    argv = [
+        "env",
+        f"{OPERATOR_ENV}={local_operator()}",
+        "platform-entrypoint",
+        *shlex.split(command),
+    ]
+    c.run(shlex.join(exec_argv(settings, argv, tty=False)), pty=True)

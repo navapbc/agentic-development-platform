@@ -86,6 +86,6 @@ async def test_every_pinned_execution_is_listed() -> None:
     class _Client:
         async def list_workflows(self, query):
             for index in range(25):
-                yield SimpleNamespace(id=f"draft-pr-ADP-{index}")
+                yield SimpleNamespace(id=f"draft-pr-ADP-{index}", task_queue="agent-platform-adp")
 
     assert len(await list_pinned(_Client(), "agent-platform", "0.3.0.1")) == 25

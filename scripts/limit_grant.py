@@ -13,7 +13,7 @@ import argparse
 import asyncio
 from typing import Any
 
-OPERATOR_ACTOR_TYPE = "operator"
+from services.operator_remedy import OPERATOR_ACTOR_TYPE
 
 
 async def _request(
@@ -34,9 +34,26 @@ async def _request(
     elif usage is None:
         print(f"[limit-grant] {limit_name} is a run limit, so pass the run's usage with --usage")
         return 1
+    from services.orchestration.limit_grants import LimitIncreaseRequest, request_limit_increase
+    from services.orchestration.temporal_activities.persistence import record_audit_event
+
+    from scripts.operator_identity import local_operator
+
     try:
-        outcome = await _request_increase(
-            settings, store, limit_name, amount, execution_id, usage, period
+        outcome = await request_limit_increase(
+            LimitIncreaseRequest(
+                tenant=settings.tenant.strip(),
+                limit_name=limit_name,
+                amount=amount,
+                requester=local_operator(),
+                usage=usage,
+                execution_id=execution_id,
+                period=period,
+                requester_type=OPERATOR_ACTOR_TYPE,
+            ),
+            settings=settings,
+            store=store,
+            audit=record_audit_event,
         )
     except ValueError as exc:
         print(f"[limit-grant] {exc}")
@@ -44,29 +61,6 @@ async def _request(
     suffix = f" Request ID {outcome.request_id}." if outcome.request_id else ""
     print(f"[limit-grant] {outcome.reply or 'Requested.'}{suffix}")
     return 0 if outcome.accepted else 1
-
-
-async def _request_increase(settings, store, limit_name, amount, execution_id, usage, period):
-    from services.orchestration.limit_grants import LimitIncreaseRequest, request_limit_increase
-    from services.orchestration.temporal_activities.persistence import record_audit_event
-
-    from scripts.operator_identity import local_operator
-
-    return await request_limit_increase(
-        LimitIncreaseRequest(
-            tenant=settings.tenant.strip(),
-            limit_name=limit_name,
-            amount=amount,
-            requester=local_operator(),
-            usage=usage,
-            execution_id=execution_id,
-            period=period,
-            requester_type=OPERATOR_ACTOR_TYPE,
-        ),
-        settings=settings,
-        store=store,
-        audit=record_audit_event,
-    )
 
 
 async def _decide(settings: Any, *, request_id: str, approve: bool) -> int:
@@ -95,6 +89,7 @@ async def _decide(settings: Any, *, request_id: str, approve: bool) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     from scripts.config import get_settings
+    from scripts.tenant_bundle import activate_tenant_bundle
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     action = parser.add_mutually_exclusive_group(required=True)
@@ -108,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request-id", default="", help="The request, for --approve or --deny.")
     args = parser.parse_args(argv)
     settings = get_settings()
+    activate_tenant_bundle(settings)
     if args.request:
         if not args.limit:
             parser.error("--request needs --limit and --amount")

@@ -196,12 +196,22 @@ async def pinned_executions(client: Client, deployment_name: str, build_id: str)
     because a settle check compares two lists and two partial lists can differ in which
     executions they hold.
     """
+    return list(await pinned_execution_queues(client, deployment_name, build_id))
+
+
+async def pinned_execution_queues(
+    client: Client, deployment_name: str, build_id: str
+) -> dict[str, str]:
+    """Return the task queue of every running execution pinned to one deployment version.
+
+    The deployment spans every tenant, and the queue names the tenant whose workers serve a run.
+    """
     query = (
         'ExecutionStatus = "Running" '
         'AND TemporalWorkflowVersioningBehavior = "Pinned" '
         f'AND TemporalWorkerDeploymentVersion = "{deployment_name}:{build_id}"'
     )
-    return [execution.id async for execution in client.list_workflows(query)]
+    return {execution.id: execution.task_queue async for execution in client.list_workflows(query)}
 
 
 def _pinned_build(description) -> str:
@@ -221,8 +231,9 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
     its build is not guarded by a patch, stays on its build, which its drain slot keeps serving.
     So does a run with an activity or child workflow in flight, whose history keeps growing on
     its build, and a run whose history grew while the replay ran, which the replay did not see.
-    The description that shows both comes from the server, so a run whose build no longer polls
-    can still move.
+    A run whose history grew between that check and the move replays again, and moves back to
+    its build when this build cannot replay the longer history. The description that shows each
+    of these comes from the server, so a run whose build no longer polls can still move.
     """
     from temporalio.worker import Replayer
 
@@ -264,6 +275,21 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
         )
         return False
     await move_to_current_version(client, settings, workflow_id)
+    if (await handle.describe()).raw_description.workflow_execution_info.history_length != length:
+        regrown = await replayer.replay_workflow(
+            await handle.fetch_history(), raise_on_replay_failure=False
+        )
+        if regrown.replay_failure is not None:
+            await _pin_to_build(client, settings, workflow_id, pinned)
+            log.warning(
+                "%s moved back to build %s, because its history grew before the move and "
+                "build %s does not replay it: %s",
+                workflow_id,
+                pinned,
+                current,
+                regrown.replay_failure,
+            )
+            return False
     log.info("moved %s from build %s to build %s", workflow_id, pinned, current)
     return True
 
@@ -277,10 +303,14 @@ async def move_to_current_version(client: Client, settings, workflow_id: str) ->
     """
     if not settings.worker_versioning_enabled:
         return
+    await _pin_to_build(client, settings, workflow_id, settings.agent_build_id)
+
+
+async def _pin_to_build(client: Client, settings, workflow_id: str, build_id: str) -> None:
     pinned = VersioningOverrideProto.PinnedOverride(
         behavior=VersioningOverrideProto.PinnedOverrideBehavior.PINNED_OVERRIDE_BEHAVIOR_PINNED,
         version=DeploymentVersionProto(
-            build_id=settings.agent_build_id,
+            build_id=build_id,
             deployment_name=settings.worker_deployment_name,
         ),
     )

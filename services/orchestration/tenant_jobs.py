@@ -314,8 +314,8 @@ async def settle_period_alert(
     *,
     grants: LimitGrants,
     configured: float,
+    settings: Any,
     pause: TenantPause | None = None,
-    settings: Any = None,
 ) -> bool:
     """Edit the previous period's last alert to show the reset and reply in its thread, once.
 
@@ -349,7 +349,7 @@ async def settle_period_alert(
         at = datetime.now(UTC)
         if blocks:
             reset = status_blocks(blocks, PostState.PERIOD_RESET, at=at)
-            if pause is not None and settings is not None:
+            if pause is not None:
                 context = alert_context(
                     settings,
                     alert_ref(TENANT_JOBS_ALERT, str(int(previous.start.timestamp()))),
@@ -528,22 +528,23 @@ def renewed_toggle(blocks: Sequence[dict[str, Any]], button: list) -> list[dict[
         else dict(block)
         for block in blocks
     ]
-    for index, block in enumerate(renewed):
+    return _with_button(renewed, button)
+
+
+def _with_button(blocks: list[dict[str, Any]], button: list) -> list[dict[str, Any]]:
+    """Append ``button`` to the first actions block of ``blocks``, or add one holding it."""
+    for index, block in enumerate(blocks):
         if block.get("type") == "actions":
-            renewed[index] = {**block, "elements": [*block["elements"], *button]}
-            return renewed
-    return [*renewed, *actions_block(button)]
+            blocks[index] = {**block, "elements": [*block["elements"], *button]}
+            return blocks
+    return [*blocks, *actions_block(button)]
 
 
 def _toggled(
     blocks: Sequence[dict[str, Any]], state: PostState, actor: str, at: datetime, button: list
 ) -> list[dict[str, Any]]:
     moved = status_blocks(blocks, state, actor=actor, at=at, keep=_KEPT_ON_TOGGLE)
-    for index, block in enumerate(moved):
-        if block.get("type") == "actions":
-            moved[index] = {**block, "elements": [*block["elements"], *button]}
-            return moved
-    return [*moved, *actions_block(button)]
+    return _with_button(moved, button)
 
 
 @dataclass(frozen=True)
@@ -580,8 +581,6 @@ class TenantJobs:
     async def act(self, request: AlertRequest) -> AlertOutcome:
         if request.admin or request.subject != TENANT_JOBS_ALERT or request.action not in _TOGGLE:
             return AlertOutcome(refusal=Refusal.NOT_PERMITTED)
-        if request.refresh:
-            return await self._renew(request)
         operator = JobsOperator(request.actor, request.actor_type, request.basis, request.alert_id)
         if request.action == PAUSE_JOBS:
             outcome = await self.pause_jobs(operator)
@@ -591,6 +590,9 @@ class TenantJobs:
             state = PostState.JOBS_RESUMED
         if outcome.applied:
             await self._edit_post(request, state, self._clock())
+        elif request.message_ts and request.message_blocks:
+            # The jobs were already in the clicked state, so the post gets the toggle that applies.
+            await self._put_toggle(request)
         return outcome
 
     async def pause_jobs(self, operator: JobsOperator) -> AlertOutcome:
@@ -599,9 +601,14 @@ class TenantJobs:
         if not created:
             return AlertOutcome(reply=f"Jobs are already parked by {actor_words(pause.paused_by)}.")
         await self._record(operator, TENANT_JOBS_PAUSED, "paused")
+        resume = (
+            f"Run `inv tenant-jobs --resume --tenant {self._tenant}`"
+            if operator.basis == "command"
+            else "Press Resume jobs"
+        )
         return AlertOutcome(
             reply=f"Jobs parked by {actor_words(operator.actor)}. Intake defers every ticket "
-            "and running runs finish. Press Resume jobs to start intake again.",
+            f"and running runs finish. {resume} to start intake again.",
             applied=True,
         )
 
@@ -618,32 +625,49 @@ class TenantJobs:
             applied=True,
         )
 
-    async def _renew(self, request: AlertRequest) -> AlertOutcome:
+    async def renew(self, request: AlertRequest) -> AlertOutcome:
         """Put a freshly signed toggle for the tenant's pause state on the clicked post.
 
         A pause outlasts the button lifetime, so its Resume jobs button would otherwise expire
         with the jobs still parked.
         """
+        if request.admin or request.subject != TENANT_JOBS_ALERT or request.action not in _TOGGLE:
+            return AlertOutcome(refusal=Refusal.NOT_PERMITTED)
         if not request.message_ts or not request.message_blocks:
             return AlertOutcome(refusal=Refusal.EXPIRED)
-        at = self._clock()
-        paused = await self._pauses.active(self._tenant) is not None
-        action = RESUME_JOBS if paused else PAUSE_JOBS
-        context = alert_context(
-            self._settings,
-            alert_ref(TENANT_JOBS_ALERT, request.alert_id),
-            issued_at=int(at.timestamp()),
-        )
-        await self._posts.update(
-            SlackPostRef(request.channel, request.message_ts),
-            text=PERIOD_BUDGET_ALERT_TITLE,
-            blocks=renewed_toggle(request.message_blocks, alert_buttons(context, (action,))),
-        )
+        paused, renewed = await self._put_toggle(request)
+        if not renewed:
+            command = "--resume" if paused else "--pause"
+            return AlertOutcome(
+                reply=f"These buttons expired, and fresh ones could not be posted. Jobs are "
+                f"{'parked' if paused else 'running'}. Ask the platform administrators to run "
+                f"`inv tenant-jobs {command} --tenant {self._tenant}`."
+            )
         state = "parked, so press Resume jobs to start intake" if paused else "running"
         return AlertOutcome(
             reply=f"These buttons expired. Jobs are {state}, and the renewed button on this "
             "message is signed until it expires again."
         )
+
+    async def _put_toggle(self, request: AlertRequest) -> tuple[bool, bool]:
+        """Sign the toggle for the tenant's pause state onto the clicked post.
+
+        Returns whether the jobs are paused and whether Slack took the edit.
+        """
+        at = self._clock()
+        paused = await self._pauses.active(self._tenant) is not None
+        context = alert_context(
+            self._settings,
+            alert_ref(TENANT_JOBS_ALERT, request.alert_id),
+            issued_at=int(at.timestamp()),
+        )
+        button = alert_buttons(context, (RESUME_JOBS if paused else PAUSE_JOBS,))
+        renewed = await self._posts.update(
+            SlackPostRef(request.channel, request.message_ts),
+            text=PERIOD_BUDGET_ALERT_TITLE,
+            blocks=renewed_toggle(request.message_blocks, button),
+        )
+        return paused, bool(renewed)
 
     async def _edit_post(self, request: AlertRequest, state: PostState, at: datetime) -> None:
         if not request.message_ts or not request.message_blocks:

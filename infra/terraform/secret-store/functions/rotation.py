@@ -402,10 +402,16 @@ def run_bootstrap(
         key for key, arn in role_secret_arns.items() if _rotating(secrets_client, arn)
     )
     if rotating:
+        commands = " and ".join(
+            f"`aws secretsmanager rotate-secret --secret-id {role_secret_arns[key]}`"
+            for key in rotating
+        )
         raise RotationError(
             f"A rotation is in progress on the {', '.join(rotating)} role secret, and the "
             "bootstrap would reset each rotating password to its outgoing value. Run the "
-            "bootstrap again once the rotation finishes."
+            "bootstrap again once the rotation finishes. A rotation that does not finish has "
+            "failed, so fix the error the rotation function logged and start it again with "
+            f"{commands}."
         )
     credentials = {
         key: _secret_json(secrets_client, arn, AWSCURRENT) for key, arn in role_secret_arns.items()

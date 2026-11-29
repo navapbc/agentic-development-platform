@@ -555,6 +555,7 @@ class SlotMove:
     copies_current: bool
     had_drain: bool
     replaced_build: str | None = None
+    tenant: str = ""
 
     @property
     def recreates_current(self) -> bool:
@@ -597,10 +598,15 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
     Raises DeployError, naming each pinned build and its executions, when a worker has no slot
     for the build because both slots hold builds with pinned runs.
     """
-    from scripts.tenant_render import CURRENT_SLOT, DRAIN_SLOT
+    from scripts.tenant_render import CURRENT_SLOT, DRAIN_SLOT, review_namespace, worker_namespace
 
     build = image_build(inputs["images"]["platform"])
     pinned = PinnedRuns(pinned_workflow_ids)
+    tenant_of = {
+        namespace: entry["name"]
+        for entry in inputs.get("tenants") or []
+        for namespace in (worker_namespace(entry["name"]), review_namespace(entry["name"]))
+    }
     moves: list[SlotMove] = []
     refusals: list[str] = []
     for worker in [*tenant_workers(inputs), *tenant_review_workers(inputs)]:
@@ -626,6 +632,7 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
                 copies_current,
                 drain is not None,
                 current_build if current_build not in ("", build) and not copies_current else None,
+                tenant_of.get(_namespaced(worker)[0], ""),
             )
         )
     if refusals:
@@ -682,33 +689,62 @@ def start_drains(moves: Iterable[SlotMove]) -> None:
     rollout([drain_of(move.worker) for move, _ in copying])
 
 
+def tenant_runs(entries: Iterable[str], tenant: str) -> list[str]:
+    """The pinned runs a tenant's workers serve, from `<workflow id> <task queue>` entries.
+
+    The worker deployment spans every tenant, and a run's task queue ends with its tenant. An
+    entry without a queue, as an earlier build's report lists it, counts for every tenant.
+    """
+    runs = []
+    for entry in entries:
+        workflow_id, _, queue = entry.partition(" ")
+        if not queue or not tenant or queue.endswith(f"-{tenant}"):
+            runs.append(workflow_id)
+    return runs
+
+
 def drain_late_pins(moves: Iterable[SlotMove]) -> None:
     """Serve the runs that pinned to a build the apply replaced in place while the rollout ran.
 
     The plan found no run pinned to that build, but it stayed the current version until the new
-    workers started, so intake could start runs on it. Each such build gets a drain slot copied
-    from the live current slot the plan read, unless the drain slot already serves another build.
+    workers started, so intake could start runs on it. Each worker whose tenant has such runs
+    gets a drain slot copied from the live current slot the plan read, unless its drain slot
+    already serves another build.
     """
     pinned = PinnedRuns(pinned_workflow_ids)
-    late = [move for move in moves if move.replaced_build and pinned(move.replaced_build)]
-    copying = [move for move in late if move.drain_build is None and move.current is not None]
-    for move in copying:
+    replaced = [move for move in moves if move.replaced_build]
+    late: list[tuple[SlotMove, list[str]]] = []
+    for move in replaced:
+        build = move.replaced_build or ""
+        try:
+            runs = tenant_runs(pinned(build), move.tenant)
+        except DeployError as exc:
+            raise DeployError(
+                f"The check for runs that pinned to build {build} during the rollout failed, so "
+                f"{move.worker} may have left runs without a worker. Run "
+                f"`python -m scripts.pinned_executions {build}` in the platform image to list "
+                f"them, and restart each with `inv restart --issue <issue>`. {exc}"
+            ) from exc
+        if runs:
+            late.append((move, runs))
+    copying = [(move, runs) for move, runs in late if move.drain_build is None and move.current]
+    for move, runs in copying:
         print(
             f"{LOG} {drain_of(move.worker)} takes build {move.replaced_build} for the runs that "
-            f"pinned to it during the rollout: {', '.join(pinned(move.replaced_build or ''))}"
+            f"pinned to it during the rollout: {', '.join(runs)}"
         )
     if copying:
-        apply([drain_copy(move.current) for move in copying if move.current is not None])
-        rollout([drain_of(move.worker) for move in copying])
-    stranded = [move for move in late if move not in copying]
+        apply([drain_copy(move.current) for move, _ in copying if move.current is not None])
+        rollout([drain_of(move.worker) for move, _ in copying])
+    copied = {id(move) for move, _ in copying}
+    stranded = [(move, runs) for move, runs in late if id(move) not in copied]
     if stranded:
         raise DeployError(
             " ".join(
-                f"{', '.join(pinned(move.replaced_build or ''))} pinned to build "
-                f"{move.replaced_build} during the rollout, and {drain_of(move.worker)} still "
-                f"serves build {move.drain_build}, so no worker serves them. Restart each run "
-                "with `inv restart --issue <issue>`."
-                for move in stranded
+                f"{', '.join(runs)} pinned to build {move.replaced_build} during the rollout, "
+                f"and {drain_of(move.worker)} still serves build {move.drain_build}, so no "
+                "worker serves them. Restart each run with `inv restart --issue <issue>`."
+                for move, runs in stranded
             )
         )
 

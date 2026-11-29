@@ -32,10 +32,12 @@ POD_DIR = "/trivy-cache"
 ARCHIVE = "db.tar.gz"
 REFRESH_SECONDS = 6 * 3600
 STALE_LIMIT_SECONDS = 24 * 3600
+RETRY_SECONDS = 15 * 60
 _KEPT = 2
 _LAYER_TYPE = "application/vnd.aquasec.trivy.db.layer.v1.tar+gzip"
 _MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
 _CURRENT = "current"
+_FAILED = "refresh-failed"
 _PARTIAL = ".partial-"
 _CHUNK = 1 << 20
 
@@ -101,17 +103,22 @@ class TrivyDatabase:
 
         A refresh that fails falls back to the recorded layer while it is younger than
         STALE_LIMIT_SECONDS, so a mirror outage does not stop every scan, and fails the scan once
-        the layer is older.
+        the layer is older. After a failed refresh, scans use the recorded layer without trying
+        the mirror again for RETRY_SECONDS, so an outage does not hold each scan for the
+        download timeout.
         """
         self._root.mkdir(parents=True, exist_ok=True)
         recorded = self._recorded()
         if recorded is not None and recorded[1] < REFRESH_SECONDS:
             return recorded[0]
+        if recorded is not None and recorded[1] < STALE_LIMIT_SECONDS and self._failed_recently():
+            return recorded[0]
         try:
-            return self._refresh()
+            fresh = self._refresh()
         except (TrivyDatabaseError, httpx.HTTPError, BotoCoreError, ClientError) as exc:
             if recorded is None or recorded[1] >= STALE_LIMIT_SECONDS:
                 raise
+            self._mark_failed()
             logging.getLogger("gates").warning(
                 "could not refresh trivy-db through %s, so the scan uses the layer recorded %d "
                 "minutes ago: %s",
@@ -120,6 +127,20 @@ class TrivyDatabase:
                 exc,
             )
             return recorded[0]
+        (self._root / _FAILED).unlink(missing_ok=True)
+        return fresh
+
+    def _failed_recently(self) -> bool:
+        try:
+            failed_at = (self._root / _FAILED).stat().st_mtime
+        except OSError:
+            return False
+        return self._clock() - failed_at < RETRY_SECONDS
+
+    def _mark_failed(self) -> None:
+        marker = self._root / _FAILED
+        marker.touch()
+        os.utime(marker, (self._clock(), self._clock()))
 
     def _refresh(self) -> Path:
         with httpx.Client(

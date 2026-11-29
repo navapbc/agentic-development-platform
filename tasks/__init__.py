@@ -18,8 +18,19 @@ from scripts.build_id import recorded_build_id, resolve_build_id
 from scripts.env_file import PLATFORM_ENV_FILE
 from services import process
 
-from tasks._host import HOST_PYTHON, _aws_env, _optional_flags, _tenant
+from tasks._host import (
+    _CONTEXT_HELP,
+    _TENANT_HELP,
+    HOST_PYTHON,
+    _aws_env,
+    _on_host,
+    _optional_flags,
+    _run_scripted,
+    _tenant,
+    _tenant_env,
+)
 from tasks.local_renew import local_renew, local_renew_install, local_renew_uninstall
+from tasks.operator import limit_grant, tenant_jobs
 from tasks.tenant_config import tenant_config_claims, tenant_config_publish, tenant_config_validate
 
 COMPOSE = f"docker compose --env-file {PLATFORM_ENV_FILE.as_posix()}"
@@ -114,45 +125,6 @@ _REPOSITORIES_COMPOSE = "compose.repositories.yaml"
 def repos_compose(c):
     """Write compose.repositories.yaml, the registry, tenant bundle, and checkout mounts."""
     c.run(f"{HOST_PYTHON} -m scripts.repositories_compose", pty=True)
-
-
-def _on_host(command: str) -> str:
-    """Point a ``python ...`` command at the interpreter running invoke."""
-    if command == "python" or command.startswith("python "):
-        return HOST_PYTHON + command[len("python") :]
-    return command
-
-
-def _tenant_env(requested: str = "") -> dict[str, str]:
-    """Return the TENANT that makes a host command load the tenant's settings file.
-
-    The command reads config/local/platform.env and then config/local/tenants/<tenant>.env.
-    """
-    return {"TENANT": _tenant(requested)}
-
-
-_TENANT_HELP = "Tenant to act for. It may be omitted only when one local tenant exists."
-_CONTEXT_HELP = "kubectl context of the worker's cluster (empty uses K8S_CONTEXT)."
-
-
-def _run_scripted(c, command: str, *, local: bool, tenant: str = "", context: str = "") -> None:
-    """Run a python -m command in the tenant's activity worker, or on the host with local=True.
-
-    The host command runs with TENANT set to the tenant, so it reads the tenant's settings file.
-    A context selects the kubectl context of the worker's cluster in place of K8S_CONTEXT.
-    """
-    env = _tenant_env(tenant)
-    if local:
-        c.run(_on_host(command), pty=True, env=env)
-        return
-    from scripts.config import get_settings
-    from scripts.k8s_cluster import exec_argv
-
-    update = {"tenant": env["TENANT"]}
-    if context:
-        update["k8s_context"] = context
-    settings = get_settings().model_copy(update=update)
-    c.run(shlex.join(exec_argv(settings, shlex.split(command), tty=False)), pty=True)
 
 
 def _compose_file_flags() -> str:
@@ -1556,68 +1528,6 @@ def index_repo(c, repo, commit="", local=False, tenant="", context=""):
     flags = f"--repo {repo}" + (f" --commit {commit}" if commit else "")
     _run_scripted(
         c, f"python -m scripts.index_repo {flags}", local=local, tenant=tenant, context=context
-    )
-
-
-@task(
-    help={
-        "pause": "Park all of the tenant's jobs, so intake defers every ticket.",
-        "resume": "Resume the tenant's jobs and start intake again.",
-        "local": "Run on the host instead of the activity worker pod.",
-        "tenant": _TENANT_HELP,
-        "context": _CONTEXT_HELP,
-    }
-)
-def tenant_jobs(c, pause=False, resume=False, local=False, tenant="", context=""):
-    """Pause or resume a tenant's jobs, as Park all jobs and Resume jobs do in Slack."""
-    if pause == resume:
-        raise Exit("pass exactly one of --pause or --resume")
-    flag = "--pause" if pause else "--resume"
-    _run_scripted(
-        c, f"python -m scripts.tenant_jobs {flag}", local=local, tenant=tenant, context=context
-    )
-
-
-@task(
-    help={
-        "request": "Request a limit increase.",
-        "approve": "Approve the pending request --request-id names.",
-        "deny": "Deny the pending request --request-id names.",
-        "limit": "The limit to raise with --request, for example IMPLEMENTATION_MAX_COST_USD.",
-        "amount": "How much more of the limit to request.",
-        "execution_id": "The run a run limit raises.",
-        "usage": "The run's usage of a run limit, shown to the administrators.",
-        "request_id": "The request ID the administrators' alert names.",
-        "local": "Run on the host instead of the activity worker pod.",
-        "tenant": _TENANT_HELP,
-        "context": _CONTEXT_HELP,
-    }
-)
-def limit_grant(
-    c,
-    request=False,
-    approve=False,
-    deny=False,
-    limit="",
-    amount=0.0,
-    execution_id="",
-    usage="",
-    request_id="",
-    local=False,
-    tenant="",
-    context="",
-):
-    """Request a limit increase, or approve or deny one, as the Slack limit buttons do."""
-    if [request, approve, deny].count(True) != 1:
-        raise Exit("pass exactly one of --request, --approve, or --deny")
-    if request:
-        flags = f"--request --limit {shlex.quote(limit)} --amount {float(amount)}"
-        flags += f" --execution-id {shlex.quote(execution_id)}" if execution_id else ""
-        flags += f" --usage {float(usage)}" if usage != "" else ""
-    else:
-        flags = f"{'--approve' if approve else '--deny'} --request-id {shlex.quote(request_id)}"
-    _run_scripted(
-        c, f"python -m scripts.limit_grant {flags}", local=local, tenant=tenant, context=context
     )
 
 

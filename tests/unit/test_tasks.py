@@ -158,8 +158,10 @@ def project(tmp_path, monkeypatch):
 def _in_activity_worker(command: str) -> str:
     from scripts.config import get_settings
     from scripts.k8s_cluster import exec_argv
+    from scripts.operator_identity import local_operator
 
-    return shlex.join(exec_argv(get_settings(), shlex.split(command), tty=False))
+    argv = ["env", f"ADP_OPERATOR={local_operator()}", "platform-entrypoint", *shlex.split(command)]
+    return shlex.join(exec_argv(get_settings(), argv, tty=False))
 
 
 def test_repair_runs_in_the_activity_worker(project):
@@ -234,7 +236,7 @@ def test_a_scripted_task_reaches_the_cluster_its_context_names(project):
 
     [command] = container.commands
     assert command.startswith("kubectl --context agentic-platform-eks --namespace tenant-adp exec")
-    assert command.endswith("-- python -m scripts.restart T-1")
+    assert command.endswith("platform-entrypoint python -m scripts.restart T-1")
 
 
 def test_resume_parked_resumes_one_model_path_park_in_the_activity_worker(project):

@@ -122,8 +122,10 @@ These flows run once, after the fresh install, with two tenants on the shared ap
 Run the read-only tenant checks in the AWS session against the deployed release, from the repository root with the session's credentials:
 
 ```bash
-inv tenant-verify-aws --context <EKS kubectl context>
+inv tenant-verify-aws
 ```
+
+The checks query the `agentic-platform-eks` kubectl context that `inv eks-api` writes, so keep `inv eks-api` running and export the `KUBECONFIG` it prints. Pass `--context <EKS kubectl context>` to query another context.
 
 The `claims` group checks the claim protocol, including the tagging grant a tagged upload needs, and `platform/claims-protocol.json` through the bucket policy, and the `slack` group checks `slack-poster` readiness, each tenant worker's verified TLS to it, and that the fingerprint of each worker's action key matches the one `slack-poster` holds for the tenant. Each must report no FAIL. `inv tenant-config-claims report --bucket <config bucket>` must exit 0, and lists any channel a tenant retains with its release time.
 

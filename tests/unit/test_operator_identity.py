@@ -27,4 +27,13 @@ def test_local_operator_ignores_a_spoofed_actor_environment(monkeypatch):
         return
     monkeypatch.setenv("USER", "someone-else")
     monkeypatch.setenv("LOGNAME", "someone-else")
+    monkeypatch.setenv("ADP_OPERATOR", "someone-else")
+    monkeypatch.delenv("PLATFORM_IN_CONTAINER", raising=False)
     assert local_operator() == expected
+
+
+def test_a_command_in_the_platform_image_names_the_operator_the_host_passed(monkeypatch):
+    monkeypatch.setenv("PLATFORM_IN_CONTAINER", "1")
+    monkeypatch.setenv("ADP_OPERATOR", "jdoe")
+
+    assert local_operator() == "jdoe"

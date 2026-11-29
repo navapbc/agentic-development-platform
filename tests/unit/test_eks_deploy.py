@@ -1201,6 +1201,44 @@ def test_a_late_pinned_run_with_the_drain_slot_taken_fails_the_deploy_naming_it(
     assert "activity-worker-drain still serves build b1" in str(raised.value)
 
 
+def test_a_late_run_of_another_tenant_leaves_this_tenants_worker_alone(monkeypatch) -> None:
+    cluster = _Cluster(
+        _worker("tenant-adp", "activity-worker", "b2"),
+        _worker("tenant-adp", "activity-worker", "b1", slot="drain"),
+    )
+    _pinned_after_rollout(
+        monkeypatch,
+        cluster,
+        {"b2": ["run-beta-7 agent-platform-beta"]},
+        {"b1": ["run-adp-1 agent-platform-adp"]},
+    )
+
+    _deploy_slots(monkeypatch, cluster, "b3", [_worker("tenant-adp", "activity-worker", "b3")])
+
+    assert ("apply", "tenant-adp/activity-worker-drain", "b2") not in cluster.events
+
+
+def test_a_failed_late_pin_check_names_the_replaced_build_and_the_worker(monkeypatch) -> None:
+    cluster = _Cluster(_worker("tenant-adp", "activity-worker", "b1"))
+    calls: list[str] = []
+
+    def check(build: str) -> list[str]:
+        calls.append(build)
+        if any(event[0] == "apply" for event in cluster.events):
+            raise eks_deploy_task.DeployError("the pinned execution check of b1 exited 1")
+        return []
+
+    monkeypatch.setattr(eks_deploy_task, "pinned_workflow_ids", check)
+
+    with pytest.raises(
+        eks_deploy_task.DeployError, match="pinned to build b1 during the"
+    ) as raised:
+        _deploy_slots(monkeypatch, cluster, "b2", [_worker("tenant-adp", "activity-worker", "b2")])
+
+    assert "tenant-adp/activity-worker" in str(raised.value)
+    assert "python -m scripts.pinned_executions b1" in str(raised.value)
+
+
 def _preflight(monkeypatch, cluster: _Cluster, build: str, capsys) -> tuple[int, str]:
     monkeypatch.setattr(eks_deploy_task, "run", cluster)
     monkeypatch.setattr(eks_deploy_task, "write_kubeconfig", lambda cluster, path: None)

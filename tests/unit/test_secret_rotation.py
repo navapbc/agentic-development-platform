@@ -329,12 +329,31 @@ def test_postgres_set_secret_sends_the_verifier_through_the_master_secret():
     assert request["sql"].startswith('ALTER ROLE "temporal" WITH LOGIN PASSWORD \'SCRAM-SHA-256$')
 
 
+@pytest.mark.parametrize("promoted", [True, False])
+def test_bootstrap_runs_once_no_role_secret_holds_an_unpromoted_pending_version(promoted):
+    secrets = FakeSecrets({"username": "monitor", "password": "old"})
+    if promoted:
+        secrets.stage("v2", {"username": "monitor", "password": "new"})
+        secrets.update_secret_version_stage(RemoveFromVersionId="v1", MoveToVersionId="v2")
+    client = FakeRdsData()
+
+    rotation.run_bootstrap(
+        _data_api(client),
+        secrets,
+        {key: f"arn:aws:secretsmanager:r:1:secret:db/{key}" for key in rotation.ROLE_KEYS},
+        platform_database="agent_platform",
+        platform_schema="agent_platform",
+    )
+
+    assert client.calls
+
+
 def test_bootstrap_refuses_while_a_role_secret_is_rotating():
     secrets = FakeSecrets({"username": "monitor", "password": "old"})
     secrets.stage("v2", {"username": "monitor", "password": "new"})
     client = FakeRdsData()
 
-    with pytest.raises(rotation.RotationError, match="monitor role secret"):
+    with pytest.raises(rotation.RotationError, match="monitor role secret") as refused:
         rotation.run_bootstrap(
             _data_api(client),
             secrets,
@@ -342,6 +361,8 @@ def test_bootstrap_refuses_while_a_role_secret_is_rotating():
             platform_database="agent_platform",
             platform_schema="agent_platform",
         )
+    remedy = "aws secretsmanager rotate-secret --secret-id arn:aws:secretsmanager:r:1:secret:db/"
+    assert f"{remedy}monitor-x" in str(refused.value)
     assert client.calls == []
 
 

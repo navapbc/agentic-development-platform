@@ -154,18 +154,41 @@ def pinned_runs(ecs: Any, deploy: dict[str, Any]) -> PinnedRuns:
 
 def plan_versioned(
     ecs: Any, deploy: dict[str, Any], name: str, pinned: PinnedRuns
-) -> tuple[str, str | None]:
-    """Choose the slot of `name` that takes the new task definition and the slot left to drain."""
+) -> tuple[str, str | None, str | None]:
+    """Choose the slot of `name` that takes the new task definition and the slot left to drain.
+
+    The third value is the older build the taking slot ran, which the roll replaces in place.
+    """
     worker = deploy["versioned_services"][name]
     slots = _slot_builds(ecs, _slot_states(ecs, deploy["cluster"], worker["slots"]))
-    plan = choose_slots(slots, _build_of(ecs, worker["task_definition"]), pinned)
+    target = _build_of(ecs, worker["task_definition"])
+    plan = choose_slots(slots, target, pinned)
     if isinstance(plan, SlotRefusal):
         raise DeployError(
             f"both {name} slots still run older builds with pinned executions "
             f"({plan.describe()}), so the new build has no slot. Let those executions finish, "
             "or resume the parked ones, and deploy again."
         )
-    return plan.start, plan.drain
+    taking = slots[plan.start]
+    replaced = taking.build if taking.replicas and taking.build != target else None
+    return plan.start, plan.drain, replaced
+
+
+def refuse_stranded(pinned: PinnedRuns, replaced: dict[str, str]) -> None:
+    """Fail the deploy when runs pinned during the roll to a build it replaced in place.
+
+    That build stayed the current version until the new workers started, so intake could start
+    runs on it, and no slot serves it any longer.
+    """
+    stranded = sorted({build for build in replaced.values() if pinned(build)})
+    if stranded:
+        workers = ", ".join(sorted(name for name, build in replaced.items() if build in stranded))
+        raise DeployError(
+            f"Runs pinned to build {', '.join(stranded)} while {workers} replaced it in place, so "
+            "no worker serves them. List them with `python -m scripts.pinned_executions <build>` "
+            "in the schedule-bootstrap log group, and restart each with "
+            "`inv restart --issue <issue>`."
+        )
 
 
 def drain(ecs: Any, deploy: dict[str, Any], name: str, slot: str, pinned: PinnedRuns) -> None:
@@ -213,7 +236,7 @@ def roll_data_services(ecs: Any, deploy: dict[str, Any]) -> None:
 
 def plan_slots(
     ecs: Any, deploy: dict[str, Any], pinned: PinnedRuns
-) -> dict[str, tuple[str, str | None]]:
+) -> dict[str, tuple[str, str | None, str | None]]:
     return {
         name: plan_versioned(ecs, deploy, name, pinned)
         for name in deploy.get("versioned_services", {})
@@ -221,7 +244,7 @@ def plan_slots(
 
 
 def roll_services(
-    ecs: Any, deploy: dict[str, Any], plans: dict[str, tuple[str, str | None]]
+    ecs: Any, deploy: dict[str, Any], plans: dict[str, tuple[str, str | None, str | None]]
 ) -> dict[str, str]:
     """Move every service to its current task definition, returning the slots left to drain."""
     versioned = deploy.get("versioned_services", {})
@@ -229,17 +252,17 @@ def roll_services(
     single = _single_services(deploy)
     for service in single:
         _move(ecs, cluster, service["service"], service["task_definition"], service["count"])
-    for name, (slot, _) in plans.items():
+    for name, (slot, *_) in plans.items():
         worker = versioned[name]
         _move(ecs, cluster, worker["slots"][slot], worker["task_definition"], worker["count"])
     # The slot left to drain is not waited on, because its build's image may already be gone.
     services = [service["service"] for service in single] + [
-        versioned[name]["slots"][slot] for name, (slot, _) in plans.items()
+        versioned[name]["slots"][slot] for name, (slot, *_) in plans.items()
     ]
     ecs.get_waiter("services_stable").wait(
         cluster=cluster, services=services, WaiterConfig=SERVICE_WAIT
     )
-    return {name: old for name, (_, old) in plans.items() if old is not None}
+    return {name: old for name, (_, old, _) in plans.items() if old is not None}
 
 
 def deploy(ecs: Any, settings: dict[str, Any]) -> None:
@@ -257,6 +280,9 @@ def deploy(ecs: Any, settings: dict[str, Any]) -> None:
     pinned_after_roll = pinned_runs(ecs, settings)
     for name, slot in left_to_drain.items():
         drain(ecs, settings, name, slot, pinned_after_roll)
+    refuse_stranded(
+        pinned_after_roll, {name: old for name, (*_, old) in plans.items() if old is not None}
+    )
     run_task(ecs, settings, "schedule-bootstrap")
     run_task(ecs, settings, "schedule-bootstrap", PRUNE_COMMAND)
 

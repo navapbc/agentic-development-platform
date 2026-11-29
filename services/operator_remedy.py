@@ -16,8 +16,13 @@ from enum import StrEnum
 from typing import assert_never
 
 NEXT_STEP_PREFIX = "Next step:"
+OPERATOR_ACTOR_TYPE = "operator"
 
 WORKER_DEPLOYMENT = "activity-worker"
+# A kubectl exec process starts without the variables the entrypoint exports for the worker,
+# among them TEMPORAL_TLS_CA, so an operator module runs through the entrypoint. The operator
+# variable names the account in the command's audit events in place of the image user.
+WORKER_EXEC_PREFIX = 'env ADP_OPERATOR="$USER" platform-entrypoint'
 LITELLM_NAMESPACE = "agentic-dev-platform"
 LITELLM_DEPLOYMENT = "litellm"
 DEPLOYED_OPERATOR_TOOLS = frozenset({"aws", "kubectl"})
@@ -220,7 +225,7 @@ def _deployed_command(kind: StepKind, step: RemedyStep) -> str:
     namespace = f"tenant-{_value(step.tenant, '<tenant>')}"
     return (
         f"kubectl -n {namespace} exec -i deploy/{WORKER_DEPLOYMENT} -c {WORKER_DEPLOYMENT} -- "
-        f"python -m {module}"
+        f"{WORKER_EXEC_PREFIX} python -m {module}"
     )
 
 

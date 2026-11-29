@@ -85,7 +85,10 @@ from services.orchestration.temporal_activities import (
     verify_acceptance,
     verify_authorship_merge,
 )
-from services.orchestration.temporal_activities.alert_action import apply_alert_action
+from services.orchestration.temporal_activities.alert_action import (
+    apply_alert_action,
+    renew_alert_action,
+)
 from services.orchestration.temporal_workflows.implementation import (
     STAGE_ACTIVITY_TIMEOUT_SECONDS,
 )
@@ -168,6 +171,7 @@ _ACTIVITIES = [
     period_alert_thread,
     validate_tenant,
     apply_alert_action,
+    renew_alert_action,
 ]
 
 

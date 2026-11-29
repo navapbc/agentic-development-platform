@@ -925,6 +925,22 @@ def test_the_probe_source_runs_without_the_platform_packages(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
+def test_a_pod_command_read_from_stdin_imports_none_of_the_platform_packages(tmp_path):
+    from services import process
+
+    result = process.run(
+        [sys.executable, "-I", "-S", "-", "env-names"],
+        input=verify.probe_source(),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+    # A host has no readable /proc/1/environ, so the command may fail there, past every import.
+    assert result.returncode == 0 or "in environment_report" in result.stderr, result.stderr
+
+
 def test_a_repository_both_tenants_register_is_not_probed_for_403():
     own = verify.Probed("shared", frozenset({"shared", "adp-only"}))
 
@@ -1066,6 +1082,19 @@ def test_main_reads_terraform_outputs_without_a_file(monkeypatch):
 
     assert verify.main(["--only", "iam"], run=world) == 0
     assert world.calls[0][2:] == ["output", "-json"]
+
+
+def test_main_without_a_context_queries_the_context_eks_api_writes(tmp_path):
+    from scripts.eks_api import CONTEXT
+
+    world = World()
+    path = tmp_path / "outputs.json"
+    path.write_text(json.dumps(outputs()), encoding="utf-8")
+
+    verify.main(["--outputs", str(path), "--only", "review"], run=world)
+
+    kubectl = [argv for argv in world.calls if argv[0] == "kubectl"]
+    assert kubectl and all(argv[1:3] == ["--context", CONTEXT] for argv in kubectl)
 
 
 def test_main_dispatches_pod_commands(monkeypatch, capsys):
@@ -1314,3 +1343,17 @@ def test_a_refused_registry_credential_fails_naming_the_tenant_and_the_host():
     assert [(check.subject, check.name, check.observed) for check in failures] == [
         ("tenant-beta/activity-worker", "registry auth artifactory.example.gov", "401")
     ]
+
+
+@pytest.mark.filterwarnings("ignore:'scripts.tenant_verify_aws' found in sys.modules")
+def test_running_the_module_uses_the_copy_whose_errors_the_slack_checks_catch(monkeypatch):
+    import runpy
+
+    import scripts.tenant_verify_aws as module
+
+    monkeypatch.setattr(module, "main", lambda: 7)
+
+    with pytest.raises(SystemExit) as exited:
+        runpy.run_module("scripts.tenant_verify_aws", run_name="__main__")
+
+    assert exited.value.code == 7

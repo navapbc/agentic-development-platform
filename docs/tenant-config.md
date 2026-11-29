@@ -245,7 +245,7 @@ EOF
 In AWS, run the statements from the activity worker of the tenant, which holds the platform `DATABASE_URL`, through the same `kubectl exec` path the `inv` worker tasks use.
 
 ```bash
-kubectl -n tenant-<tenant> exec -i deploy/activity-worker -c activity-worker -- python - <<'EOF'
+kubectl -n tenant-<tenant> exec -i deploy/activity-worker -c activity-worker -- platform-entrypoint python - <<'EOF'
 import asyncio
 
 from database.engine import create_platform_engine

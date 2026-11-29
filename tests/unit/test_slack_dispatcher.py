@@ -743,11 +743,18 @@ async def test_an_expired_click_on_a_run_of_another_tenant_refreshes_nothing():
 class _RecordingAlerts:
     def __init__(self) -> None:
         self.requests: list = []
+        self.renewals: list = []
 
     async def act(self, request):
         from services.integration.slack.dispatcher import AlertOutcome
 
         self.requests.append(request)
+        return AlertOutcome(reply="acted")
+
+    async def renew(self, request):
+        from services.integration.slack.dispatcher import AlertOutcome
+
+        self.renewals.append(request)
         return AlertOutcome(reply="renewed")
 
 
@@ -783,7 +790,8 @@ async def test_an_expired_tenant_jobs_click_renews_its_button_only_for_an_admitt
     result = await dispatcher.dispatch(_expired_jobs_click(**overrides))
 
     assert result.refusal is Refusal.EXPIRED
-    assert [request.refresh for request in alerts.requests] == ([True] if renewed else [])
+    assert alerts.requests == []
+    assert len(alerts.renewals) == (1 if renewed else 0)
     assert (result.reply == "renewed") is renewed
     assert [entry.reason for entry in records.refusals] == [Refusal.EXPIRED]
 

@@ -11,7 +11,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from services import temporal_client
-from services.orchestration.worker_versioning import pinned_executions
+from services.orchestration.worker_versioning import pinned_execution_queues
 
 from scripts.config import get_settings, to_host_hostport
 
@@ -48,11 +48,15 @@ async def settled(
 
 
 async def _pinned(build_id: str) -> list[str]:
+    """Return each settled pinned execution as ``<workflow id> <task queue>``."""
     settings = get_settings()
     client = await temporal_client.connect(to_host_hostport(settings.temporal_host), settings)
-    return await settled(
-        lambda: pinned_executions(client, settings.worker_deployment_name, build_id)
-    )
+
+    async def entries() -> list[str]:
+        queues = await pinned_execution_queues(client, settings.worker_deployment_name, build_id)
+        return [f"{workflow_id} {queue}" for workflow_id, queue in queues.items()]
+
+    return await settled(entries)
 
 
 def main(argv: list[str] | None = None) -> int:

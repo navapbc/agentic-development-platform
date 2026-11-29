@@ -474,8 +474,6 @@ def _toggle_token(blocks: list[dict[str, Any]]):
 
 @pytest.mark.parametrize(("paused", "renewed"), [(True, RESUME_JOBS), (False, PAUSE_JOBS)])
 async def test_an_expired_toggle_click_renews_the_button_for_the_pause_state(paused, renewed):
-    from dataclasses import replace
-
     jobs = _Jobs()
     blocks = await _alert_blocks()
     if paused:
@@ -483,7 +481,7 @@ async def test_an_expired_toggle_click_renews_the_button_for_the_pause_state(pau
         blocks = jobs.posts.updates[-1]
     audits = len(jobs.audits)
 
-    outcome = await jobs.jobs.act(replace(_jobs_click(PAUSE_JOBS, blocks), refresh=True))
+    outcome = await jobs.jobs.renew(_jobs_click(PAUSE_JOBS, blocks))
 
     action, token = _toggle_token(jobs.posts.updates[-1])
     assert action == renewed
@@ -492,6 +490,32 @@ async def test_an_expired_toggle_click_renews_the_button_for_the_pause_state(pau
     assert (jobs.pauses.current is not None) is paused
     assert len(jobs.audits) == audits
     assert _action_ids(jobs.posts.updates[-1])[-1] == renewed
+
+
+async def test_a_renewal_that_slack_refuses_names_the_command_in_place_of_a_button():
+    jobs = _Jobs()
+    await jobs.jobs.act(_jobs_click(PAUSE_JOBS, await _alert_blocks()))
+
+    async def refused(post, *, text, blocks):
+        return False
+
+    jobs.posts.update = refused
+    outcome = await jobs.jobs.renew(_jobs_click(PAUSE_JOBS, await _alert_blocks()))
+
+    assert outcome.reply.startswith("These buttons expired, and fresh ones could not be posted.")
+    assert "`inv tenant-jobs --resume --tenant acme`" in outcome.reply
+
+
+async def test_a_toggle_click_on_a_second_post_while_parked_puts_resume_jobs_on_it():
+    jobs = _Jobs()
+    await jobs.jobs.act(_jobs_click(PAUSE_JOBS, await _alert_blocks()))
+    audits = len(jobs.audits)
+
+    outcome = await jobs.jobs.act(_jobs_click(PAUSE_JOBS, await _alert_blocks()))
+
+    assert not outcome.applied
+    assert _action_ids(jobs.posts.updates[-1])[-1] == RESUME_JOBS
+    assert len(jobs.audits) == audits
 
 
 class _ThreadPosts(_Posts):
@@ -519,7 +543,7 @@ async def test_the_period_reset_edits_the_previous_period_alert_once_and_replies
     )
 
     grants = _Grants([_period_grant(10.0)])
-    settle = {"grants": grants, "configured": 100.0}
+    settle = {"grants": grants, "configured": 100.0, "settings": _settings()}
 
     first = await settle_period_alert(ledger, "acme", current, "1mo", posts, **settle)
     second = await settle_period_alert(ledger, "acme", current, "1mo", posts, **settle)
@@ -604,6 +628,7 @@ async def test_an_operator_pause_and_resume_audit_the_operator_and_start_intake(
     resumed = await jobs.jobs.resume_jobs(operator)
 
     assert paused.applied and resumed.applied and not again.applied
+    assert "Run `inv tenant-jobs --resume --tenant acme` to start intake again." in paused.reply
     assert jobs.pauses.current is None
     assert jobs.intake_triggers == 1
     assert [(event.event_type, event.actor_type, event.actor_id) for event in jobs.audits] == [
@@ -611,3 +636,46 @@ async def test_an_operator_pause_and_resume_audit_the_operator_and_start_intake(
         (TENANT_JOBS_RESUMED, "operator", "jrobinson"),
     ]
     assert jobs.posts.updates == []
+
+
+@pytest.mark.parametrize(
+    ("flag", "applied", "code"), [("--pause", True, 0), ("--resume", False, 1)]
+)
+def test_the_operator_command_acts_as_the_operator_under_the_tenant_bundle(
+    monkeypatch, capsys, flag, applied, code
+):
+    from scripts import tenant_jobs
+    from services.integration.slack.dispatcher import AlertOutcome
+
+    settings = SimpleNamespace(tenant="acme", temporal_host="temporal:7233")
+    activated: list[Any] = []
+    calls: list[tuple[str, Any]] = []
+
+    class _Jobs:
+        async def pause_jobs(self, operator):
+            calls.append(("pause", operator))
+            return AlertOutcome(reply="Paused.", applied=applied)
+
+        async def resume_jobs(self, operator):
+            calls.append(("resume", operator))
+            return AlertOutcome(reply="Resumed.", applied=applied)
+
+    async def connect(host, settings):
+        return "client"
+
+    monkeypatch.setattr("scripts.config.get_settings", lambda: settings)
+    monkeypatch.setattr("scripts.config.to_host_hostport", lambda host: host)
+    monkeypatch.setattr("scripts.tenant_bundle.activate_tenant_bundle", activated.append)
+    monkeypatch.setattr("scripts.operator_identity.local_operator", lambda: "jdoe")
+    monkeypatch.setattr("services.temporal_client.connect", connect)
+    monkeypatch.setattr(
+        "services.orchestration.alert_actions.build_tenant_jobs", lambda settings, client: _Jobs()
+    )
+
+    assert tenant_jobs.main([flag]) == code
+
+    [(action, operator)] = calls
+    assert action == flag.removeprefix("--")
+    assert (operator.actor, operator.actor_type, operator.basis) == ("jdoe", "operator", "command")
+    assert activated == [settings]
+    assert capsys.readouterr().out.startswith("[tenant-jobs] ")

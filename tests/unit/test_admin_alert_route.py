@@ -243,7 +243,7 @@ class _Client:
         self.started: list[dict[str, Any]] = []
 
     async def start_workflow(self, workflow, request, **options):
-        self.started.append({"request": request, **options})
+        self.started.append({"workflow": workflow, "request": request, **options})
         return _Handle(AlertOutcome(reply="Resolved.", applied=True))
 
 
@@ -274,6 +274,37 @@ async def test_the_webhook_forwards_an_admitted_click_to_the_tenant_task_queue()
     assert started["task_queue"] == tenant_task_queue(settings, "beta")
     assert started["request"] is request
     assert outcome.reply == "Resolved."
+
+
+async def test_an_expired_click_is_forwarded_as_a_renewal_an_earlier_worker_does_not_run():
+    from services.integration.slack.dispatcher import AlertRequest
+    from services.orchestration.alert_actions import ForwardedAlertActions
+    from services.orchestration.temporal_workflows.alert_action import (
+        AlertActionWorkflow,
+        AlertRenewalWorkflow,
+    )
+    from services.orchestration.workflow_registry import WORKFLOWS
+
+    client = _Client()
+    request = AlertRequest(
+        tenant="beta",
+        subject="tenant_jobs",
+        alert_id="1795",
+        action="resume_jobs",
+        actor=f"slack:{ORG}/U1",
+        user="U1",
+        basis="channel",
+        channel="CBETA",
+        message_ts="200.1",
+        message_blocks=(),
+    )
+
+    await ForwardedAlertActions(client, hermetic_settings(tenants="acme,beta")).renew(request)
+
+    [started] = client.started
+    assert started["workflow"] == AlertRenewalWorkflow.run
+    assert started["workflow"] != AlertActionWorkflow.run
+    assert AlertRenewalWorkflow in WORKFLOWS
 
 
 class _PendingHandle:

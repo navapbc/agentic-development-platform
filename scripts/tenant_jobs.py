@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 
-OPERATOR_ACTOR_TYPE = "operator"
+from services.operator_remedy import OPERATOR_ACTOR_TYPE
 
 
 async def _run(*, pause: bool, actor: str) -> int:
@@ -20,8 +20,10 @@ async def _run(*, pause: bool, actor: str) -> int:
     from services.orchestration.tenant_jobs import JobsOperator
 
     from scripts.config import get_settings, to_host_hostport
+    from scripts.tenant_bundle import activate_tenant_bundle
 
     settings = get_settings()
+    activate_tenant_bundle(settings)
     client = await temporal_client.connect(to_host_hostport(settings.temporal_host), settings)
     jobs = build_tenant_jobs(settings, client)
     operator = JobsOperator(actor, OPERATOR_ACTOR_TYPE, "command")

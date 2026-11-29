@@ -12,6 +12,7 @@ from services.orchestration.gates.registry_mirrors import RegistryConfig
 from services.orchestration.gates.trivy_db import (
     ARCHIVE,
     REFRESH_SECONDS,
+    RETRY_SECONDS,
     STALE_LIMIT_SECONDS,
     TrivyDatabase,
     TrivyDatabaseError,
@@ -115,3 +116,26 @@ def test_a_failed_refresh_scans_with_the_recorded_layer_until_it_is_stale(
     else:
         with pytest.raises(TrivyDatabaseError, match="answered 503"):
             later.current()
+
+
+def test_a_failed_refresh_skips_the_mirror_until_the_retry_window_passes(tmp_path):
+    recorded = _database(_Registry(b"layer-one"), tmp_path, clock=lambda: 1_000_000.0).current()
+    os.utime(tmp_path / "current", (1_000_000.0, 1_000_000.0))
+    outage = _Registry(b"layer-two")
+
+    def unavailable(request: httpx.Request) -> httpx.Response:
+        outage.requests.append(request.url.path)
+        return httpx.Response(503)
+
+    outage.handler = unavailable
+    failed_at = 1_000_000.0 + REFRESH_SECONDS + 1
+
+    assert _database(outage, tmp_path, clock=lambda: failed_at).current() == recorded
+    assert _database(outage, tmp_path, clock=lambda: failed_at + 60).current() == recorded
+    assert len(outage.requests) == 1
+
+    recovered = _Registry(b"layer-two")
+    later = _database(recovered, tmp_path, clock=lambda: failed_at + RETRY_SECONDS)
+
+    assert (later.current() / ARCHIVE).read_bytes() == b"layer-two"
+    assert not (tmp_path / "refresh-failed").exists()

@@ -26,6 +26,7 @@ from services.integration.slack.tokens import (
 )
 from services.orchestration import notifications
 from services.orchestration.alert_actions import TenantAlertActions
+from services.orchestration.escalation import DEFAULT_TOKEN_TTL_HOURS
 from services.orchestration.limit_grants import (
     DENIED,
     GRANTED,
@@ -36,6 +37,7 @@ from services.orchestration.limit_grants import (
     REQUESTED,
     RUN_SCOPE,
     BudgetPeriod,
+    DecisionRefused,
     LimitGrant,
     LimitGrantDecisions,
     LimitIncreaseRequest,
@@ -66,10 +68,14 @@ class InMemoryLimitGrants:
         grant = self.rows.get(request_id)
         return grant if grant is not None and grant.tenant == tenant else None
 
-    async def decide(self, tenant, request_id, *, state, approver, at):
+    async def decide(self, tenant, request_id, *, state, approver, at, refusal=None):
         grant = await self.get(tenant, request_id)
         if grant is None or grant.state != REQUESTED:
             return None
+        if refusal is not None and (
+            reason := refusal(grant, await self.for_limit(tenant, grant.limit_name))
+        ):
+            raise DecisionRefused(reason)
         self.rows[request_id] = replace(grant, state=state, approver=approver, decided_at=at)
         return self.rows[request_id]
 
@@ -274,6 +280,18 @@ async def test_a_pending_request_counts_against_the_band_of_the_next_request(mon
     assert "4 already granted or requested" in over.reply
 
 
+async def test_a_pending_request_past_its_button_lifetime_stops_holding_the_band(monkeypatch):
+    stale = NOW - timedelta(hours=DEFAULT_TOKEN_TTL_HOURS)
+    pending = [
+        _grant(request_id=f"r{n}", amount=1.0, state=REQUESTED, created_at=stale) for n in range(4)
+    ]
+    harness = _Harness(monkeypatch, pending)
+
+    outcome = await harness.request("IMPLEMENTATION_MAX_COST_USD", 1.0, execution_id="exec-1")
+
+    assert outcome.accepted
+
+
 async def test_an_approval_that_would_overrun_the_band_is_refused_and_leaves_it_pending():
     granted = [_grant(request_id=f"r{n}", amount=1.0) for n in range(4)]
     store = InMemoryLimitGrants([*granted, _grant(request_id="late", state=REQUESTED)])
@@ -285,6 +303,35 @@ async def test_an_approval_that_would_overrun_the_band_is_refused_and_leaves_it_
     assert "period band of 4" in outcome.reply and "Deny this request" in outcome.reply
     assert store.rows["late"].state == REQUESTED
     assert audits == []
+
+
+async def test_an_approval_counts_granted_requests_and_not_a_second_pending_one():
+    store = InMemoryLimitGrants(
+        [
+            *(_grant(request_id=f"r{n}", amount=1.0) for n in range(3)),
+            _grant(request_id="first", amount=1.0, state=REQUESTED),
+            _grant(request_id="second", amount=1.0, state=REQUESTED),
+        ]
+    )
+
+    outcome = await _decisions(store, [], RecordingPosts()).act(_click("first", GRANT_LIMIT))
+
+    assert outcome.applied
+    assert store.rows["first"].state == GRANTED
+
+
+async def test_the_requester_cannot_approve_their_own_request_but_can_deny_it():
+    store = InMemoryLimitGrants([_grant(request_id="own", state=REQUESTED, requester=ADMIN)])
+    decisions = _decisions(store, [], RecordingPosts())
+
+    approval = await decisions.act(_click("own", GRANT_LIMIT))
+    assert not approval.applied
+    assert "another administrator must approve it" in approval.reply
+    assert store.rows["own"].state == REQUESTED
+
+    denial = await decisions.act(_click("own", DENY_LIMIT))
+    assert denial.applied
+    assert store.rows["own"].state == DENIED
 
 
 async def test_a_request_above_the_budget_period_band_is_refused(monkeypatch):
@@ -353,6 +400,7 @@ async def test_an_administrator_decision_is_recorded_audited_and_shown_on_the_po
     again = await _decisions(store, audits, posts).act(_click("req-1", GRANT_LIMIT))
 
     assert outcome.applied
+    assert outcome.reply.startswith(line.split()[0])
     assert (store.rows["req-1"].state, store.rows["req-1"].approver) == (state, ADMIN)
     [audit] = audits
     assert (audit.event_type, audit.actor_id, audit.actor_type) == (event, ADMIN, "slack_admin")
@@ -508,9 +556,19 @@ def _select_click(blocks: list[dict[str, Any]], amount: str) -> AlertRequest:
     )
 
 
-@pytest.mark.parametrize(("granted", "offered"), [(0.0, (0.4, 1.0)), (3.5, (0.4, 0.5)), (4.0, ())])
-async def test_request_increase_offers_only_amounts_inside_the_band(monkeypatch, granted, offered):
-    prior = [_grant(request_id="old", amount=granted)] if granted else []
+@pytest.mark.parametrize(
+    ("granted", "state", "offered"),
+    [
+        (0.0, GRANTED, (0.4, 1.0)),
+        (3.5, GRANTED, (0.4, 0.5)),
+        (3.5, REQUESTED, (0.4, 0.5)),
+        (4.0, GRANTED, ()),
+    ],
+)
+async def test_request_increase_offers_only_amounts_inside_the_band(
+    monkeypatch, granted, state, offered
+):
+    prior = [_grant(request_id="old", amount=granted, state=state)] if granted else []
     harness = _Harness(monkeypatch, prior)
 
     amounts = await request_amounts(
@@ -617,7 +675,8 @@ async def test_a_deny_keeps_abandon_on_the_tenant_post_and_tells_the_tenant_in_i
     assert "The run stays parked. Press Abandon to end it." in text
 
 
-async def test_an_operator_decision_edits_the_administrators_post_and_audits_the_operator():
+@pytest.mark.parametrize("state", [GRANTED, DENIED])
+async def test_an_operator_decision_edits_the_administrators_post_and_audits_the_operator(state):
     from services.orchestration.limit_grants import GrantDecision
 
     store = InMemoryLimitGrants(
@@ -630,7 +689,7 @@ async def test_an_operator_decision_edits_the_administrators_post_and_audits_the
         GrantDecision(
             tenant="acme",
             request_id="req-1",
-            state=DENIED,
+            state=state,
             actor="jrobinson",
             actor_type="operator",
             basis="command",
@@ -638,7 +697,11 @@ async def test_an_operator_decision_edits_the_administrators_post_and_audits_the
     )
 
     assert outcome.applied
-    [(post, _, _)] = posts.updates
+    assert store.rows["req-1"].state == state
+    [(post, _, _), *_] = posts.updates
     assert (post.ts, post.admin, post.owner_token) == ("171.1", True, "owner-1")
     [audit] = audits
     assert (audit.actor_type, audit.actor_id) == ("operator", "jrobinson")
+    assert audit.event_type == (
+        LIMIT_INCREASE_GRANTED if state == GRANTED else LIMIT_INCREASE_DENIED
+    )

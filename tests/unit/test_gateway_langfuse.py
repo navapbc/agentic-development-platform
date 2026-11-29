@@ -348,10 +348,24 @@ def test_review_gate_metadata_carries_usage():
 
 
 def test_the_plan_stage_max_tokens_source_names_the_constant_the_plan_stage_sends() -> None:
+    import ast
+    import inspect
+
     from services.orchestration.temporal_activities.bedrock import STAGE_MAX_TOKENS_SOURCES
     from services.orchestration.temporal_workflows import review
 
     name, path = STAGE_MAX_TOKENS_SOURCES["plan"].split(" in ")
-
     assert review.__file__.endswith(path)
-    assert getattr(review, name) == review.PLAN_MAX_TOKENS
+    plan_requests = [
+        {keyword.arg: keyword.value for keyword in node.keywords}
+        for node in ast.walk(ast.parse(inspect.getsource(review)))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "ModelRequest"
+        and any(
+            keyword.arg == "stage" and getattr(keyword.value, "value", "") == "plan"
+            for keyword in node.keywords
+        )
+    ]
+
+    assert plan_requests
+    assert all(getattr(request.get("max_tokens"), "id", "") == name for request in plan_requests)

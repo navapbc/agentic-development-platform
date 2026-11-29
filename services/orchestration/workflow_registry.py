@@ -21,7 +21,10 @@ from services.orchestration.temporal_workflows import (
     ReapWorkflow,
     TenantValidationWorkflow,
 )
-from services.orchestration.temporal_workflows.alert_action import AlertActionWorkflow
+from services.orchestration.temporal_workflows.alert_action import (
+    AlertActionWorkflow,
+    AlertRenewalWorkflow,
+)
 
 WORKFLOWS = [
     DurableTaskWorkflow,
@@ -36,6 +39,7 @@ WORKFLOWS = [
     JiraIssueIntakeWorkflow,
     TenantValidationWorkflow,
     AlertActionWorkflow,
+    AlertRenewalWorkflow,
 ]
 
 

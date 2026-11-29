@@ -40,7 +40,7 @@ In AWS each tenant's review worker runs on EKS in the `tenant-<tenant>-review` n
 2. Write the private key to the tenant's secret. `aws secretsmanager put-secret-value --secret-id agentic-platform/tenants/adp/review-signing-key --secret-string file://adp-review-key`
 3. Add the public key from `adp-review-key.pub` to `review-trust-root.yaml` in the platform config directory, `container_config_dir` of the `private-bedrock` root, as a key entry with `tenant: adp`, and apply the root so the deployment carries the bundle at `REVIEW_TRUST_ROOT_PATH`.
 4. Delete `adp-review-key` and `adp-review-key.pub`, and run `inv eks-deploy`, or `inv eks-deploy --command "restart tenant-review-workers"` after a later key change.
-5. Run `inv tenant-verify-aws --context <eks context> --only review`, which reports each tenant's review worker readiness and fails a review worker whose key is not an active key of its tenant in the trust root. It names the key by its SHA-256 fingerprint and its trust root key ID, never the key.
+5. Run `inv tenant-verify-aws --only review`, which reports each tenant's review worker readiness and fails a review worker whose key is not an active key of its tenant in the trust root. It names the key by its SHA-256 fingerprint and its trust root key ID, never the key.
 
 `inv eks-deploy` names each tenant whose review signing key has no value, because that tenant's review worker refuses to start while signing is enabled. The trust-root bundle holds only public keys, so it ships as a non-secret configuration artifact, with one or more keys for each tenant. Rebuild or repull the platform image so it carries `openssh-client`.
 

@@ -9,12 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from services.operator_remedy import OPERATOR_ACTOR_TYPE
 from services.orchestration.parks import ParkedRunFinder, resume_park
 from services.orchestration.suspension import RESUME_MODEL_PATH_UPDATE, SuspendReason
 
 INTAKE_ACTOR = "intake"
 MODEL_PATH_PROBE_ACTOR = "model_path_probe"
-OPERATOR_ACTOR = "operator"
 _AWAITING_HUMAN = "AWAITING_HUMAN"
 
 
@@ -110,7 +110,7 @@ async def resume_parked_runs(
     resumed = [
         parked_id
         for parked_id in parked
-        if await resumer.resume(parked_id, actor=actor, actor_type=OPERATOR_ACTOR)
+        if await resumer.resume(parked_id, actor=actor, actor_type=OPERATOR_ACTOR_TYPE)
     ]
     return ParkResumeResult(issue_key or workflow_id, tuple(parked), tuple(resumed))
 

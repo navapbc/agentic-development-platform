@@ -306,7 +306,11 @@ class AlertRequest:
     option: str = ""
     """The option a select click chose, such as the amount of a Request increase."""
     refresh: bool = False
-    """The click's token expired, so the alert renews its buttons and takes no action."""
+    """Set by a webhook of an earlier build for an expired click, which the alert renews.
+
+    This build forwards a renewal through `RenewableAlertActions.renew`, and keeps the field so a
+    worker on this build still renews, and does not act on, the click an earlier webhook sends.
+    """
 
     @property
     def actor_type(self) -> str:
@@ -322,6 +326,12 @@ class AlertOutcome:
 
 class AlertActions(Protocol):
     async def act(self, request: AlertRequest) -> AlertOutcome: ...
+
+
+class RenewableAlertActions(AlertActions, Protocol):
+    async def renew(self, request: AlertRequest) -> AlertOutcome:
+        """Renew the buttons of an alert whose click expired, taking no action."""
+        ...
 
 
 def update_id(tenant: str, park_key: str) -> str:
@@ -344,7 +354,7 @@ class SlackDispatcher:
         decisions: WorkflowDecisions,
         records: DecisionRecords,
         bound_seconds: float = DEFAULT_BOUND_SECONDS,
-        alert_actions: AlertActions | None = None,
+        alert_actions: RenewableAlertActions | None = None,
     ) -> None:
         self._tenant = tenant
         self._action_key = action_key
@@ -398,13 +408,7 @@ class SlackDispatcher:
         admitted = (
             token is not None
             and bool(park_key)
-            and token.tenant == self._tenant
-            and click.organization == settings.organization_id
-            and click.channel in channels
-            and click.action in token.actions
-            and not isinstance(
-                await self._approval_basis(settings.approvers(token.kind), click), Refusal
-            )
+            and not isinstance(await self._expired_basis(click, token, settings, channels), Refusal)
             and await self._records.workflow_tenant(token.execution_id, token.workflow_id)
             == self._tenant
         )
@@ -512,33 +516,30 @@ class SlackDispatcher:
         The click is admitted on the same evidence as an unexpired one, and the renewal takes no
         action, so a second click on the renewed button is still needed.
         """
-        basis = await self._approval_basis(settings.approvers(token.kind), click)
-        admitted = (
-            self._alert_actions is not None
-            and token.tenant == self._tenant
-            and click.organization == settings.organization_id
-            and click.channel in channels
-            and click.action in token.actions
-            and not isinstance(basis, Refusal)
-        )
-        if not admitted or self._alert_actions is None or isinstance(basis, Refusal):
+        basis = await self._expired_basis(click, token, settings, channels)
+        if self._alert_actions is None or isinstance(basis, Refusal):
             return await self._refuse(click, Refusal.EXPIRED)
-        outcome = await self._alert_actions.act(
-            self._alert_request(click, token, basis, refresh=True)
-        )
+        outcome = await self._alert_actions.renew(self._alert_request(click, token, basis))
         if outcome.refusal is not None:
             return await self._refuse(click, outcome.refusal, token)
         await self._record(click, Refusal.EXPIRED, token)
         return DispatchResult(reply=outcome.reply or RENEWED_REPLY, refusal=Refusal.EXPIRED)
 
+    async def _expired_basis(
+        self, click: SlackClick, token: ActionToken, settings: SlackSettings, channels: set[str]
+    ) -> str | Refusal:
+        """Admit an expired click on the evidence an unexpired one needs, returning its basis."""
+        if not (
+            token.tenant == self._tenant
+            and click.organization == settings.organization_id
+            and click.channel in channels
+            and click.action in token.actions
+        ):
+            return Refusal.EXPIRED
+        return await self._approval_basis(settings.approvers(token.kind), click)
+
     def _alert_request(
-        self,
-        click: SlackClick,
-        token: ActionToken,
-        basis: str,
-        *,
-        admin: bool = False,
-        refresh: bool = False,
+        self, click: SlackClick, token: ActionToken, basis: str, *, admin: bool = False
     ) -> AlertRequest:
         return AlertRequest(
             tenant=self._tenant,
@@ -555,7 +556,6 @@ class SlackDispatcher:
             workflow_id=token.workflow_id,
             admin=admin,
             option=click.option,
-            refresh=refresh,
         )
 
     async def _apply_alert(

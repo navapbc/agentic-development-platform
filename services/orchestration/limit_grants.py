@@ -41,6 +41,8 @@ from services.integration.slack.tokens import (
     LimitRequestRef,
     alert_ref,
 )
+from services.orchestration import notifications
+from services.orchestration.escalation import DEFAULT_TOKEN_TTL_HOURS
 from services.orchestration.notifications import (
     AlertMessage,
     SlackPostRef,
@@ -122,15 +124,34 @@ class LimitGrant:
         return self.expires_at is not None and now < self.expires_at
 
 
+class DecisionRefused(Exception):
+    """A store refused a decision because the refusal check named a reason."""
+
+
+GrantRefusal = Callable[[LimitGrant, Sequence[LimitGrant]], str]
+"""Why a requested grant must not move to its decision, given every grant of its limit."""
+
+
 class LimitGrants(Protocol):
     async def create(self, grant: LimitGrant) -> None: ...
 
     async def get(self, tenant: str, request_id: str) -> LimitGrant | None: ...
 
     async def decide(
-        self, tenant: str, request_id: str, *, state: str, approver: str, at: datetime
+        self,
+        tenant: str,
+        request_id: str,
+        *,
+        state: str,
+        approver: str,
+        at: datetime,
+        refusal: GrantRefusal | None = None,
     ) -> LimitGrant | None:
-        """Move a requested grant to ``state`` and return it, or None when it is not requested."""
+        """Move a requested grant to ``state`` and return it, or None when it is not requested.
+
+        ``refusal`` runs while no other decision of the same tenant and limit can run, and a
+        reason it returns raises DecisionRefused without changing the grant.
+        """
         ...
 
     async def record_post(self, tenant: str, request_id: str, post: SlackPostRef) -> None: ...
@@ -183,22 +204,53 @@ class PostgresLimitGrants:
         return _grant(row) if row is not None else None
 
     async def decide(
-        self, tenant: str, request_id: str, *, state: str, approver: str, at: datetime
+        self,
+        tenant: str,
+        request_id: str,
+        *,
+        state: str,
+        approver: str,
+        at: datetime,
+        refusal: GrantRefusal | None = None,
     ) -> LimitGrant | None:
         from database.models.schema import limit_grants
-        from sqlalchemy import update
+        from sqlalchemy import func, select, update
 
+        requested = (
+            limit_grants.c.tenant == tenant,
+            limit_grants.c.request_id == request_id,
+            limit_grants.c.state == REQUESTED,
+        )
         stmt = (
             update(limit_grants)
-            .where(
-                limit_grants.c.tenant == tenant,
-                limit_grants.c.request_id == request_id,
-                limit_grants.c.state == REQUESTED,
-            )
+            .where(*requested)
             .values(state=state, approver=approver[:128], decided_at=at)
             .returning(*limit_grants.c)
         )
         async with self._get_engine().begin() as conn:
+            if refusal is not None:
+                locked = (
+                    await conn.execute(select(limit_grants).where(*requested).with_for_update())
+                ).first()
+                if locked is None:
+                    return None
+                grant = _grant(locked)
+                lock_key = f"limit_grants:{tenant}:{grant.limit_name}"
+                await conn.execute(
+                    select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0)))
+                )
+                rows = (
+                    await conn.execute(
+                        select(limit_grants).where(
+                            limit_grants.c.tenant == tenant,
+                            limit_grants.c.limit_name == grant.limit_name,
+                            limit_grants.c.state != DENIED,
+                        )
+                    )
+                ).all()
+                reason = refusal(grant, [_grant(row) for row in rows])
+                if reason:
+                    raise DecisionRefused(reason)
             row = (await conn.execute(stmt)).first()
         return _grant(row) if row is not None else None
 
@@ -391,29 +443,49 @@ def _quantum(limit_name: str) -> float:
     return 0.01 if limit_name.endswith("_USD") else 1.0
 
 
-def _reserved_to_run(grants: Sequence[LimitGrant], execution_id: str) -> float:
+def pending_lifetime(settings: Any) -> timedelta:
+    """How long a pending request holds its part of the band, the lifetime of its Approve button."""
+    slack = notifications.tenant_slack(settings)
+    return timedelta(hours=slack.token_ttl_hours if slack else DEFAULT_TOKEN_TTL_HOURS)
+
+
+def _held(
+    grants: Sequence[LimitGrant],
+    scope: str,
+    *,
+    execution_id: str = "",
+    period_start: datetime | None = None,
+    states: frozenset[str] = RESERVED_STATES,
+    exclude: str = "",
+    stale_before: datetime | None = None,
+) -> float:
+    """Sum the amounts ``grants`` hold in one run or one budget period, in ``states``.
+
+    A pending request created before ``stale_before`` holds nothing.
+    """
     return sum(
         grant.amount
         for grant in grants
-        if grant.state in RESERVED_STATES
-        and grant.scope == RUN_SCOPE
-        and grant.execution_id == execution_id
+        if grant.state in states
+        and not (
+            stale_before is not None
+            and grant.state == REQUESTED
+            and grant.created_at is not None
+            and grant.created_at <= stale_before
+        )
+        and grant.scope == scope
+        and grant.request_id != exclude
+        and (
+            grant.execution_id == execution_id
+            if scope == RUN_SCOPE
+            else grant.period_start == period_start
+        )
     )
 
 
 def period_request_key(tenant: str, period: BudgetPeriod) -> str:
     """Return the key a Request increase on the period budget signs, which names the period."""
     return f"period:{tenant}:TENANT_MODEL_BUDGET_USD:{int(period.start.timestamp())}"
-
-
-def _reserved_to_period(grants: Sequence[LimitGrant], period: BudgetPeriod) -> float:
-    return sum(
-        grant.amount
-        for grant in grants
-        if grant.state in RESERVED_STATES
-        and grant.scope == PERIOD_SCOPE
-        and grant.period_start == period.start
-    )
 
 
 async def request_amounts(
@@ -423,6 +495,7 @@ async def request_amounts(
     *,
     execution_id: str,
     period: BudgetPeriod | None = None,
+    now: datetime | None = None,
 ) -> tuple[float, ...]:
     """Return the amounts of ``limit_name`` a Request increase offers.
 
@@ -433,10 +506,12 @@ async def request_amounts(
     if scope == PERIOD_SCOPE and period is None:
         return ()
     grants = await store.for_limit(settings.tenant.strip(), limit_name)
-    reserved = (
-        _reserved_to_run(grants, execution_id)
-        if scope == RUN_SCOPE
-        else _reserved_to_period(grants, period)  # type: ignore[arg-type]
+    reserved = _held(
+        grants,
+        scope,
+        execution_id=execution_id,
+        period_start=period.start if period is not None else None,
+        stale_before=(now or datetime.now(UTC)) - pending_lifetime(settings),
     )
     return Band.from_settings(settings).options(
         configured_limit(settings, limit_name), reserved, _quantum(limit_name)
@@ -494,10 +569,12 @@ async def request_limit_increase(
     band = Band.from_settings(settings)
     grants = await store.for_limit(request.tenant, request.limit_name)
     effective = effective_limit(configured, grants, execution_id=request.execution_id, now=at)
-    reserved = sum(
-        grant.amount
-        for grant in grants
-        if grant.state in RESERVED_STATES and _same_scope(grant, request, scope)
+    reserved = _held(
+        grants,
+        scope,
+        execution_id=request.execution_id,
+        period_start=request.period.start if request.period is not None else None,
+        stale_before=at - pending_lifetime(settings),
     )
     if request.amount <= 0:
         refusal = "The requested amount must be greater than zero."
@@ -544,20 +621,6 @@ async def request_limit_increase(
         "recorded, but no administrator destination received it."
     )
     return LimitRequestOutcome(accepted=True, reply=reply, request_id=grant.request_id)
-
-
-def _same_grant_scope(grant: LimitGrant, other: LimitGrant) -> bool:
-    if grant.scope != other.scope:
-        return False
-    if grant.scope == RUN_SCOPE:
-        return grant.execution_id == other.execution_id
-    return grant.period_start == other.period_start
-
-
-def _same_scope(grant: LimitGrant, request: LimitIncreaseRequest, scope: str) -> bool:
-    if scope == RUN_SCOPE:
-        return grant.execution_id == request.execution_id
-    return request.period is not None and grant.period_start == request.period.start
 
 
 def limit_alert_message(
@@ -690,19 +753,17 @@ class LimitGrantDecisions:
 
     async def decide(self, decision: GrantDecision) -> AlertOutcome:
         at = self._clock()
-        if decision.state == GRANTED:
-            refusal = await self._band_refusal(decision.tenant, decision.request_id)
-            if refusal:
-                return AlertOutcome(
-                    reply=f"{refusal} Deny this request, or change the configured limit."
-                )
-        decided = await self._store.decide(
-            decision.tenant,
-            decision.request_id,
-            state=decision.state,
-            approver=decision.actor,
-            at=at,
-        )
+        try:
+            decided = await self._store.decide(
+                decision.tenant,
+                decision.request_id,
+                state=decision.state,
+                approver=decision.actor,
+                at=at,
+                refusal=self._grant_refusal(decision.actor) if decision.state == GRANTED else None,
+            )
+        except DecisionRefused as exc:
+            return AlertOutcome(reply=str(exc))
         if decided is None:
             existing = await self._store.get(decision.tenant, decision.request_id)
             if existing is None:
@@ -717,7 +778,7 @@ class LimitGrantDecisions:
                 refusal=Refusal.ALREADY_DECIDED,
             )
         await self._record(decision, decided)
-        if decision.state == GRANTED and self._resume is not None:
+        if decision.state == GRANTED:
             resumed, failure = await self._resume_parked(decided)
             return await self._granted(decision, decided, at, resumed, failure)
         await self._edit_post(decision, decided, at)
@@ -728,28 +789,38 @@ class LimitGrantDecisions:
             applied=True,
         )
 
-    async def _band_refusal(self, tenant: str, request_id: str) -> str:
-        """Return why granting a pending request would overrun its band, or an empty string.
+    def _grant_refusal(self, actor: str) -> GrantRefusal:
+        """Refuse an approval by the request's own requester, or one that overruns its band.
 
         Two requests can each pass the band while both are pending, so the grant counts only
         what the same scope already holds as granted.
         """
-        grant = await self._store.get(tenant, request_id)
-        if grant is None or grant.state != REQUESTED:
-            return ""
-        granted = sum(
-            other.amount
-            for other in await self._store.for_limit(tenant, grant.limit_name)
-            if other.state == GRANTED
-            and other.request_id != grant.request_id
-            and _same_grant_scope(other, grant)
-        )
-        return Band.from_settings(self._settings).refusal(
-            configured_limit(self._settings, grant.limit_name), grant.amount, granted
-        )
+
+        def refusal(grant: LimitGrant, grants: Sequence[LimitGrant]) -> str:
+            if actor[:128] == grant.requester:
+                return (
+                    f"{actor_words(actor)} requested this increase, so another administrator "
+                    "must approve it. Deny this request to withdraw it."
+                )
+            granted = _held(
+                grants,
+                grant.scope,
+                execution_id=grant.execution_id,
+                period_start=grant.period_start,
+                states=frozenset({GRANTED}),
+                exclude=grant.request_id,
+            )
+            band = Band.from_settings(self._settings).refusal(
+                configured_limit(self._settings, grant.limit_name), grant.amount, granted
+            )
+            return f"{band} Deny this request, or change the configured limit." if band else ""
+
+        return refusal
 
     async def _resume_parked(self, grant: LimitGrant) -> tuple[Sequence[str], str]:
         """The runs the grant resumed, or why resuming them failed."""
+        if self._resume is None:
+            return (), ""
         try:
             return await self._resume(grant), ""
         except Exception as exc:

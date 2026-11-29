@@ -22,7 +22,7 @@ with workflow.unsafe.imports_passed_through():
         TENANT_MODEL_BUDGET_EXCEEDED,
     )
     from services.integration.slack.messages import PostState
-    from services.operator_remedy import Remedy
+    from services.operator_remedy import OPERATOR_ACTOR_TYPE, Remedy
     from services.orchestration.branch_sync import RESYNC_CURRENT, RESYNC_MERGED
     from services.orchestration.change_narrative import (
         PullRequestNarrative,
@@ -332,7 +332,6 @@ _RUN_LIMIT_NAMES = {
 
 _FAILURE_SUMMARY_LIMIT = 1000
 
-_OPERATOR_ACTOR = "operator"
 _SLACK_ACTOR = "slack"
 _RESUME_DECISION = "resume"
 APPROVAL_BASIS = "approval_basis"
@@ -463,7 +462,7 @@ class _PrClosed:
 class _RepairDecision:
     retry: bool
     actor: str = ""
-    actor_type: str = _OPERATOR_ACTOR
+    actor_type: str = OPERATOR_ACTOR_TYPE
     basis: str = ""
 
     @property
@@ -476,7 +475,7 @@ class _GateDecision:
     gate: str
     approved: bool
     actor: str = ""
-    actor_type: str = _OPERATOR_ACTOR
+    actor_type: str = OPERATOR_ACTOR_TYPE
     basis: str = ""
 
     @property
@@ -848,7 +847,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
 
     @workflow.update(name=RESUME_MODEL_PATH_UPDATE)
     async def resume_model_path(
-        self, park_key: str, actor: str, actor_type: str = _OPERATOR_ACTOR
+        self, park_key: str, actor: str, actor_type: str = OPERATOR_ACTOR_TYPE
     ) -> ParkDecisionOutcome:
         if workflow.patched(_MODEL_PATH_RESUME_WAIT_PATCH):
             try:
@@ -873,7 +872,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
 
     @resume_model_path.validator
     def _validate_model_path_resume(
-        self, park_key: str, actor: str, actor_type: str = _OPERATOR_ACTOR
+        self, park_key: str, actor: str, actor_type: str = OPERATOR_ACTOR_TYPE
     ) -> None:
         # A worker without a cached run applies an update before the activity results that
         # bring the run to its park, so the park itself is checked in the handler. Only checks
@@ -883,7 +882,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
 
     @workflow.update(name=RESUME_LIMIT_PARK_UPDATE)
     async def resume_limit_park(
-        self, park_key: str, actor: str, actor_type: str = _OPERATOR_ACTOR
+        self, park_key: str, actor: str, actor_type: str = OPERATOR_ACTOR_TYPE
     ) -> ParkDecisionOutcome:
         try:
             await workflow.wait_condition(
@@ -905,7 +904,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
 
     @resume_limit_park.validator
     def _validate_limit_park_resume(
-        self, park_key: str, actor: str, actor_type: str = _OPERATOR_ACTOR
+        self, park_key: str, actor: str, actor_type: str = OPERATOR_ACTOR_TYPE
     ) -> None:
         if not park_key or park_key in self._limit_resumed_keys:
             raise ValueError(STALE_DECISION)

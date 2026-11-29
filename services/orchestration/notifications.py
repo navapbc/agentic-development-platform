@@ -175,9 +175,10 @@ class SlackChannel:
 
 @dataclass(frozen=True)
 class PostingServiceTransport:
-    """The Slack posting service, which posts for the shared app and edits every admin post."""
+    """The Slack posting service, which posts for the shared app and holds every admin post."""
 
     settings: Settings
+    admin: bool = False
 
     def post(
         self,
@@ -189,6 +190,7 @@ class PostingServiceTransport:
     ) -> bool:
         from services.integration.slack.poster_client import PostingFailed, post_message
 
+        audience = "administrator alert" if self.admin else "alert"
         try:
             posted = post_message(
                 self.settings,
@@ -196,11 +198,20 @@ class PostingServiceTransport:
                 blocks=blocks,
                 timeout=timeout,
                 thread_ts=message.thread_ts,
+                admin=self.admin,
+                owner_token=message.thread_owner_token if self.admin else "",
             )
         except PostingFailed as exc:
-            log.warning("the alert was not posted to Slack, because %s", exc)
+            log.warning("the %s was not posted to Slack, because %s", audience, exc)
             return False
-        _record_post(message, channel, posted.ts, blocks=blocks)
+        _record_post(
+            message,
+            channel,
+            posted.ts,
+            admin=self.admin,
+            owner_token=posted.owner_token if self.admin else "",
+            blocks=blocks,
+        )
         return True
 
     def update(self, post: SlackPostRef, text: str, blocks: list[dict[str, Any]]) -> None:
@@ -754,35 +765,14 @@ def _send_admin_email(message: AlertMessage, settings: Settings, emails: tuple[s
 
 
 def _post_admin_slack(message: AlertMessage, settings: Settings) -> bool:
-    from services.integration.slack.poster_client import PostingFailed, post_message
-
     if not settings.slack_posting_url:
         return False
     timeout = _slack_timeout(message)
     if timeout is None:
         return False
-    try:
-        posted = post_message(
-            settings,
-            text=message.slack_text or message.subject,
-            blocks=message.slack_blocks,
-            timeout=timeout,
-            thread_ts=message.thread_ts,
-            admin=True,
-            owner_token=message.thread_owner_token,
-        )
-    except PostingFailed as exc:
-        log.warning("the administrator alert was not posted to Slack, because %s", exc)
-        return False
-    _record_post(
-        message,
-        "",
-        posted.ts,
-        admin=True,
-        owner_token=posted.owner_token,
-        blocks=message.slack_blocks,
+    return PostingServiceTransport(settings, admin=True).post(
+        message, "", message.slack_text or message.subject, message.slack_blocks, timeout
     )
-    return True
 
 
 def send_intake_unroutable_alert(
@@ -849,7 +839,9 @@ def update_slack_post(
     """
     transport: PostingServiceTransport | TenantBotTransport | None
     if post.admin:
-        transport = PostingServiceTransport(settings) if settings.slack_posting_url else None
+        transport = (
+            PostingServiceTransport(settings, admin=True) if settings.slack_posting_url else None
+        )
     else:
         transport = slack_transport(settings, tenant_slack(settings))
     if transport is None:

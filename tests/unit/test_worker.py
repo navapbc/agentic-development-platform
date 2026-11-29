@@ -473,7 +473,13 @@ def test_only_a_worker_that_polls_workflow_queues_moves_the_current_version(
 
 class _Run:
     def __init__(
-        self, pinned: str, override: str = "", *, busy: bool = False, grows: bool = False
+        self,
+        pinned: str,
+        override: str = "",
+        *,
+        busy: bool = False,
+        child: bool = False,
+        grows: bool = False,
     ) -> None:
         from temporalio.api.workflow.v1 import WorkflowExecutionVersioningInfo
 
@@ -482,6 +488,7 @@ class _Run:
         if override:
             self._info.versioning_override.pinned.version.build_id = override
         self._pending = ["activity"] if busy else []
+        self._children = ["child"] if child else []
         self._grows = grows
         self._length = 10
         self.history_fetched = False
@@ -495,7 +502,7 @@ class _Run:
                     versioning_info=self._info, history_length=self._length
                 ),
                 pending_activities=self._pending,
-                pending_children=[],
+                pending_children=self._children,
             )
         )
 
@@ -528,6 +535,7 @@ OLD, CURRENT, NEWER = "0.3.0.20261127211833", "0.3.0.20261128011248", "0.3.0.202
         (CURRENT, CURRENT, OLD, None, "", True, True),
         (CURRENT, OLD, CURRENT, None, "", False, False),
         (CURRENT, OLD, "", None, "busy", False, False),
+        (CURRENT, OLD, "", None, "child", False, False),
         (CURRENT, OLD, "", None, "grows", False, True),
     ],
     ids=[
@@ -539,6 +547,7 @@ OLD, CURRENT, NEWER = "0.3.0.20261127211833", "0.3.0.20261128011248", "0.3.0.202
         "override pins an older build",
         "override pins the current build",
         "an activity is in flight",
+        "a child workflow is in flight",
         "history grows during the replay",
     ],
 )
@@ -580,10 +589,56 @@ async def test_a_parked_run_moves_to_the_current_build_only_when_that_build_repl
     settings = get_settings().model_copy(
         update={"worker_versioning_enabled": True, "agent_build_id": local}
     )
-    run = _Run(pinned, override, busy=state == "busy", grows=state == "grows")
+    run = _Run(
+        pinned, override, busy=state == "busy", child=state == "child", grows=state == "grows"
+    )
 
     result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
 
     assert result is moved
     assert moves == (["wf-1"] if moved else [])
     assert run.history_fetched is fetched
+
+
+async def test_a_run_whose_history_grows_before_the_move_moves_back_when_it_does_not_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import temporalio.worker
+    from services.orchestration import worker_versioning
+
+    run = _Run(OLD)
+    failures = iter([None, "nondeterminism"])
+    pins: list[tuple[str, str]] = []
+
+    async def describe(client, name):
+        return name
+
+    async def move(client, settings, workflow_id):
+        pins.append((workflow_id, settings.agent_build_id))
+        run._length += 2
+
+    async def pin(client, settings, workflow_id, build_id):
+        pins.append((workflow_id, build_id))
+
+    class _Replayer:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def replay_workflow(self, history, *, raise_on_replay_failure):
+            return SimpleNamespace(replay_failure=next(failures))
+
+    monkeypatch.setattr(worker_versioning, "_describe_deployment", describe)
+    monkeypatch.setattr(worker_versioning, "_current_build_id", lambda described: CURRENT)
+    monkeypatch.setattr(worker_versioning, "move_to_current_version", move)
+    monkeypatch.setattr(worker_versioning, "_pin_to_build", pin)
+    monkeypatch.setattr(temporalio.worker, "Replayer", _Replayer)
+    settings = get_settings().model_copy(
+        update={"worker_versioning_enabled": True, "agent_build_id": CURRENT}
+    )
+
+    result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
+
+    assert result is False
+    assert pins == [("wf-1", CURRENT), ("wf-1", OLD)]

@@ -370,3 +370,16 @@ def test_the_rollout_waits_on_the_moved_slot_and_not_the_slot_left_to_drain() ->
     waited = next(call[2]["services"] for call in ecs.calls if call[1] == "services_stable")
     assert SLOT.format("green") in waited
     assert SLOT.format("blue") not in waited
+
+
+def test_a_run_pinned_during_the_roll_to_the_build_replaced_in_place_fails_the_deploy() -> None:
+    ecs = _PinnedDuringRoll(
+        PINNED_CHECK.format("0.3.0.0"),
+        exit_codes={PINNED_CHECK.format("0.3.0.1"): deployer.PINNED_EXIT_CODE},
+        slots={"blue": ("workflow:1", 2), "green": ("workflow:2", 2)},
+    )
+
+    with pytest.raises(deployer.DeployError, match=r"build 0\.3\.0\.0 while workflow-worker"):
+        deployer.deploy(ecs, SETTINGS)
+
+    assert _counts(ecs) == {"blue": ("workflow:4", 2), "green": ("workflow:2", 2)}

@@ -583,7 +583,8 @@ def test_every_deployed_command_uses_a_deployed_tool_and_a_module_the_image_carr
             if "--" not in argv:
                 continue
             inner = argv[argv.index("--") + 1 :]
-            assert inner[:2] == ["python", "-m"], argv
+            assert inner[:5] == ["env", "ADP_OPERATOR=$USER", "platform-entrypoint", "python", "-m"]
+            inner = inner[3:]
             module = ROOT / (inner[2].replace(".", "/") + ".py")
             source = module.read_text() if module.exists() else ""
             flags = [arg for arg in inner[3:] if arg.startswith("--")]
@@ -595,6 +596,7 @@ def test_every_deployed_command_uses_a_deployed_tool_and_a_module_the_image_carr
                 failures.append((name, argv))
 
     assert failures == []
+    assert "/usr/local/bin/platform-entrypoint" in (ROOT / "docker" / "Dockerfile").read_text()
 
 
 def test_the_deployed_rendering_names_no_checkout_location():
