@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from temporalio import workflow
@@ -129,13 +129,7 @@ with workflow.unsafe.imports_passed_through():
     from services.orchestration.temporal_activities.notify import (
         AlertHumanInterventionRequest,
         AlertHumanInterventionResult,
-        ParkPost,
-        RefreshParkButtonsRequest,
-        RefreshParkButtonsResult,
-        SettleParkPostsRequest,
         alert_human_intervention,
-        refresh_park_buttons,
-        settle_park_posts,
     )
     from services.orchestration.temporal_activities.persistence import (
         PARK_KEY,
@@ -236,7 +230,6 @@ with workflow.unsafe.imports_passed_through():
 from adapters.interfaces.policy_engine import PolicyGate
 
 from services.orchestration.suspension import (
-    REFRESH_PARK_BUTTONS_UPDATE,
     RESUME_LIMIT_PARK_UPDATE,
     RESUME_MODEL_PATH_UPDATE,
     ResumeOn,
@@ -244,10 +237,10 @@ from services.orchestration.suspension import (
     Suspension,
     park_event_id,
 )
+from services.orchestration.temporal_workflows.park_buttons import ParkButtonsWorkflow
 from services.orchestration.temporal_workflows.suspendable import (
     REPAIR_STAGE,
     STALE_DECISION,
-    SuspendableWorkflow,
     is_code_defect,
 )
 
@@ -310,8 +303,8 @@ _IMPLEMENTATION_TASK_DESCRIPTION_PATCH = "implementation-task-description"
 _RUN_FAILED_ALERT_PATCH = "run-failed-alert"
 _MODEL_PATH_PARK_PATCH = "model-path-park"
 _MODEL_PATH_RESUME_WAIT_PATCH = "model-path-resume-wait"
+_SUSPENSION_TIMEOUT = timedelta(seconds=30)
 _MODEL_PATH_RESUME_WAIT = timedelta(seconds=5)
-_PARK_BUTTON_REFRESH_PATCH = "park-button-refresh"
 _LIMIT_GRANTS_PATCH = "limit-grants"
 _LIMIT_PARK_PATCH = "limit-park"
 _PERIOD_BUDGET_PARK_PATCH = "period-budget-park"
@@ -336,8 +329,6 @@ _RUN_LIMIT_NAMES = {
     RUN_MODEL_BUDGET_EXCEEDED: "RUN_MODEL_BUDGET_USD",
     TENANT_MODEL_BUDGET_EXCEEDED: "TENANT_MODEL_BUDGET_USD",
 }
-_PARK_REMINDER_LEAD = timedelta(hours=4)
-_PARK_REFRESH_DEBOUNCE = timedelta(minutes=1)
 
 _FAILURE_SUMMARY_LIMIT = 1000
 
@@ -665,7 +656,7 @@ def _commit_park(issue_key: str, result: CommitPushResult) -> tuple[str, str, Re
 
 
 @workflow.defn
-class DraftPullRequestWorkflow(SuspendableWorkflow):
+class DraftPullRequestWorkflow(ParkButtonsWorkflow):
     def __init__(self) -> None:
         super().__init__()
         self._sync: BranchSyncOutput | None = None
@@ -704,13 +695,29 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         self._model_path_resumed_keys: set[str] = set()
         self._limit_resume: ParkDecisionOutcome | None = None
         self._limit_resumed_keys: set[str] = set()
-        self._park_alert: AlertHumanInterventionRequest | None = None
-        self._park_posts: list[ParkPost] = []
-        self._park_ttl_hours: int = 0
-        self._park_remind_at: datetime | None = None
-        self._park_refresher_key: str = ""
-        self._park_refresh_requested: bool = False
-        self._park_buttons_at: datetime | None = None
+
+    async def _record_suspension(self, workflow_id: str, suspension: Suspension) -> None:
+        await workflow.execute_activity(
+            record_suspension,
+            RecordSuspensionRequest(
+                workflow_id=workflow_id,
+                reason=suspension.reason.value,
+                resume_on=suspension.resume_on.value,
+                parked_build_id=suspension.parked_build_id,
+                stage=suspension.stage,
+                detail=suspension.detail,
+            ),
+            start_to_close_timeout=_SUSPENSION_TIMEOUT,
+            retry_policy=RetryPolicy(maximum_attempts=3),
+        )
+
+    async def _clear_suspension(self, workflow_id: str) -> None:
+        await workflow.execute_activity(
+            clear_suspension,
+            ClearSuspensionRequest(workflow_id=workflow_id),
+            start_to_close_timeout=_SUSPENSION_TIMEOUT,
+            retry_policy=RetryPolicy(maximum_attempts=3),
+        )
 
     async def _sign_authorship(
         self,
@@ -838,28 +845,6 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         basis: str = "",
     ) -> None:
         self._require_waiting_park(park_key, repair=True)
-
-    @workflow.update(name=REFRESH_PARK_BUTTONS_UPDATE)
-    def refresh_park_buttons(self, park_key: str) -> bool:
-        """Ask the park's refresher to post fresh buttons, and return whether this call asked.
-
-        A call within _PARK_REFRESH_DEBOUNCE of the last fresh buttons asks nothing.
-        """
-        now = workflow.now()
-        recent = self._park_buttons_at and now - self._park_buttons_at < _PARK_REFRESH_DEBOUNCE
-        if self._park_refresh_requested or recent:
-            return False
-        self._park_refresh_requested = True
-        self._park_buttons_at = now
-        return True
-
-    @refresh_park_buttons.validator
-    def _validate_refresh_park_buttons(self, park_key: str) -> None:
-        suspension = self._suspension
-        if not park_key or park_key != self._park_refresher_key:
-            raise ValueError(STALE_DECISION)
-        if suspension is None or suspension.park_key != park_key:
-            raise ValueError(STALE_DECISION)
 
     @workflow.update(name=RESUME_MODEL_PATH_UPDATE)
     async def resume_model_path(
@@ -1267,19 +1252,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
                     parked_build_id=params.build_id,
                     detail=str(exc),
                 )
-                await workflow.execute_activity(
-                    record_suspension,
-                    RecordSuspensionRequest(
-                        workflow_id=workflow_id,
-                        reason=suspension.reason.value,
-                        resume_on=suspension.resume_on.value,
-                        parked_build_id=suspension.parked_build_id,
-                        stage=suspension.stage,
-                        detail=suspension.detail,
-                    ),
-                    start_to_close_timeout=short,
-                    retry_policy=retry,
-                )
+                await self._record_suspension(workflow_id, suspension)
                 if workflow.patched(_CODE_DEFECT_ALERT_PATCH):
                     await self._terminal_alert(
                         params,
@@ -1312,12 +1285,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
                         start_to_close_timeout=short,
                         retry_policy=retry,
                     )
-                await workflow.execute_activity(
-                    clear_suspension,
-                    ClearSuspensionRequest(workflow_id=workflow_id),
-                    start_to_close_timeout=short,
-                    retry_policy=retry,
-                )
+                await self._clear_suspension(workflow_id)
 
         if outcome.status == BRANCH_READY:
             self._stage = "checks"
@@ -2099,99 +2067,6 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         )
         return decision.approved
 
-    def _track_park_posts(
-        self, request: AlertHumanInterventionRequest, alert: AlertHumanInterventionResult
-    ) -> None:
-        self._park_alert = request
-        self._park_posts = [alert.park_post] if alert.park_post else []
-        self._park_ttl_hours = alert.ttl_hours
-        self._park_remind_at = self._reminder_time(alert.issued_at)
-        self._park_refresh_requested = False
-        self._park_buttons_at = None
-
-    def _park_reminder_lead(self) -> timedelta:
-        return min(_PARK_REMINDER_LEAD, timedelta(hours=self._park_ttl_hours) / 4)
-
-    def _reminder_time(self, issued_at: int) -> datetime:
-        expires_at = datetime.fromtimestamp(issued_at, UTC) + timedelta(hours=self._park_ttl_hours)
-        return expires_at - self._park_reminder_lead()
-
-    async def _await_park_decision(
-        self, suspension: Suspension, *, until: Callable[[], bool] | None
-    ) -> bool:
-        """Return whether the run tracks the park's posts, which the decision then settles."""
-        tracked = bool(
-            until is not None
-            and suspension.park_key
-            and self._park_posts
-            and self._park_ttl_hours > 0
-            and workflow.patched(_PARK_BUTTON_REFRESH_PATCH)
-        )
-        if not tracked or until is None:
-            await self.await_resume(suspension, until=until)
-            return False
-        self._park_refresher_key = suspension.park_key
-        refresher = asyncio.create_task(self._refresh_park_buttons_until(until))
-        try:
-            await self.await_resume(suspension, until=until)
-        except BaseException:
-            refresher.cancel()
-            raise
-        finally:
-            self._park_refresher_key = ""
-        await refresher
-        return True
-
-    async def _refresh_park_buttons_until(self, decided: Callable[[], bool]) -> None:
-        while not decided():
-            remind_at = self._park_remind_at or workflow.now()
-            wait = remind_at - workflow.now()
-            if wait > timedelta(0) and not self._park_refresh_requested:
-                with contextlib.suppress(TimeoutError):
-                    await workflow.wait_condition(
-                        lambda: decided() or self._park_refresh_requested, timeout=wait
-                    )
-            if decided():
-                return
-            reminder = not self._park_refresh_requested
-            self._park_refresh_requested = False
-            await self._post_fresh_park_buttons(reminder=reminder)
-
-    async def _post_fresh_park_buttons(self, *, reminder: bool) -> None:
-        if self._park_alert is None:
-            return
-        self._park_buttons_at = workflow.now()
-        result: RefreshParkButtonsResult | None = None
-        try:
-            result = await workflow.execute_activity(
-                refresh_park_buttons,
-                RefreshParkButtonsRequest(
-                    alert=self._park_alert, posts=list(self._park_posts), reminder=reminder
-                ),
-                start_to_close_timeout=timedelta(seconds=30),
-                retry_policy=RetryPolicy(maximum_attempts=3),
-            )
-        except ActivityError:
-            workflow.logger.warning("the park's fresh buttons were not posted")
-        if result is None or not result.issued_at:
-            self._park_remind_at = workflow.now() + self._park_reminder_lead()
-            return
-        self._park_posts = list(result.posts)
-        self._park_ttl_hours = result.ttl_hours or self._park_ttl_hours
-        self._park_remind_at = self._reminder_time(result.issued_at)
-
-    async def _settle_park_posts(self, decision: str, actor: str) -> None:
-        posts, self._park_posts, self._park_alert = self._park_posts, [], None
-        try:
-            await workflow.execute_activity(
-                settle_park_posts,
-                SettleParkPostsRequest(posts=posts, decision=decision, actor=actor),
-                start_to_close_timeout=timedelta(seconds=60),
-                retry_policy=RetryPolicy(maximum_attempts=3),
-            )
-        except ActivityError:
-            workflow.logger.warning("the park's posts were not edited to the decision")
-
     def _model_path_parks_enabled(self) -> bool:
         return workflow.patched(_MODEL_PATH_PARK_PATCH)
 
@@ -2233,19 +2108,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
             detail=hop,
             park_key=park_key,
         )
-        await workflow.execute_activity(
-            record_suspension,
-            RecordSuspensionRequest(
-                workflow_id=workflow_id,
-                reason=suspension.reason.value,
-                resume_on=suspension.resume_on.value,
-                parked_build_id=suspension.parked_build_id,
-                stage=suspension.stage,
-                detail=suspension.detail,
-            ),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        await self._record_suspension(workflow_id, suspension)
         rendered_remedy = await self._terminal_alert(
             params,
             workflow_id,
@@ -2271,12 +2134,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
         await self.await_resume(suspension, until=lambda: self._model_path_resume is not None)
         resumed = self._model_path_resume
         self._model_path_resume = None
-        await workflow.execute_activity(
-            clear_suspension,
-            ClearSuspensionRequest(workflow_id=workflow_id),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        await self._clear_suspension(workflow_id)
         await self._audit(
             AuditEvent(
                 event_id=park_event_id(park_key, "MODEL_PATH_RESUMED"),
@@ -2464,19 +2322,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
             detail=limit_name,
             park_key=park_key,
         )
-        await workflow.execute_activity(
-            record_suspension,
-            RecordSuspensionRequest(
-                workflow_id=workflow_id,
-                reason=suspension.reason.value,
-                resume_on=suspension.resume_on.value,
-                parked_build_id=suspension.parked_build_id,
-                stage=suspension.stage,
-                detail=suspension.detail,
-            ),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        await self._record_suspension(workflow_id, suspension)
         rendered_remedy = await self._terminal_alert(
             params,
             workflow_id,
@@ -2523,12 +2369,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
                 await self._settle_park_posts(settled, resumed.actor)
             elif decision is not None:
                 await self._settle_park_posts(decision.label, decision.actor)
-        await workflow.execute_activity(
-            clear_suspension,
-            ClearSuspensionRequest(workflow_id=workflow_id),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        await self._clear_suspension(workflow_id)
         actor = resumed or decision
         await self._audit(
             AuditEvent(
@@ -3294,19 +3135,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
             stage="dependency",
             detail=finding.blocking_task_id,
         )
-        await workflow.execute_activity(
-            record_suspension,
-            RecordSuspensionRequest(
-                workflow_id=workflow_id,
-                reason=suspension.reason.value,
-                resume_on=suspension.resume_on.value,
-                parked_build_id=suspension.parked_build_id,
-                stage=suspension.stage,
-                detail=suspension.detail,
-            ),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        await self._record_suspension(workflow_id, suspension)
         self._dependency_seq += 1
         await self._audit(
             AuditEvent(
@@ -3322,12 +3151,7 @@ class DraftPullRequestWorkflow(SuspendableWorkflow):
             )
         )
         await self.await_resume(suspension)
-        await workflow.execute_activity(
-            clear_suspension,
-            ClearSuspensionRequest(workflow_id=workflow_id),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        await self._clear_suspension(workflow_id)
         self._dependency_seq += 1
         await self._audit(
             AuditEvent(

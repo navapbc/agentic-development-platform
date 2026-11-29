@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -68,6 +68,10 @@ from services.orchestration.notifications import (
     update_slack_post,
 )
 from services.orchestration.temporal_activities.persistence import AuditEvent
+
+if TYPE_CHECKING:
+    from services.orchestration.limit_grants import LimitGrantDecisions
+    from services.orchestration.tenant_jobs import TenantJobs
 
 log = structlog.get_logger("alert_actions")
 
@@ -147,6 +151,10 @@ class TenantAlertActions:
         self._clock = clock
 
     async def act(self, request: AlertRequest) -> AlertOutcome:
+        if request.refresh:
+            if request.subject == TENANT_JOBS_ALERT and not request.admin and self._tenant_jobs:
+                return await self._tenant_jobs.act(request)
+            return AlertOutcome(refusal=Refusal.EXPIRED)
         if request.subject == MODEL_PATH_ALERT:
             return await self._model_path(request)
         if request.subject == RUN_ALERT and request.alert_id == request.execution_id:
@@ -334,12 +342,12 @@ class TenantAlertActions:
             AuditEvent(
                 event_id=f"{execution}:{ALERT_ACTION_EVENT}:{uuid.uuid4().hex}",
                 task_id="",
-                execution_id=execution[:64],
+                execution_id=execution,
                 event_type=ALERT_ACTION_EVENT,
                 workflow_id=request.workflow_id or None,
                 decision=decision,
                 actor_type=request.actor_type,
-                actor_id=request.actor[:128],
+                actor_id=request.actor,
                 correlation_ids={
                     "tenant": self._tenant,
                     "alert": f"{request.subject}:{request.alert_id}",
@@ -363,20 +371,12 @@ def build_tenant_alert_actions(settings: Any, client: Any) -> TenantAlertActions
     from services.orchestration.intake_runtime import build_model_path_gate
     from services.orchestration.limit_grants import (
         BudgetPeriod,
-        LimitGrantDecisions,
         LimitRequests,
         PostgresLimitGrants,
-    )
-    from services.orchestration.limit_parks import (
-        LimitParkResumption,
-        PostgresLimitParkedRuns,
-        TemporalLimitParkResumer,
     )
     from services.orchestration.model_path import PostgresModelPathEpisodes
     from services.orchestration.temporal_activities.persistence import record_audit_event
     from services.orchestration.tenant_jobs import (
-        PostgresTenantPauses,
-        TenantJobs,
         read_period_budget,
     )
 
@@ -398,16 +398,7 @@ def build_tenant_alert_actions(settings: Any, client: Any) -> TenantAlertActions
         report = await validate_tenant(settings, TenantValidationRequest(), client=client)
         return render_tenant_report(report, posture(settings))
 
-    async def _trigger_intake() -> None:
-        from scripts.intake import intake_schedule_id
-
-        from services.integration.tickets import resolve_ticket_backend_name
-
-        schedule = intake_schedule_id(settings, resolve_ticket_backend_name(settings))
-        try:
-            await client.get_schedule_handle(schedule).trigger()
-        except Exception:
-            log.warning("intake_schedule_trigger_failed", schedule=schedule, exc_info=True)
+    _trigger_intake = intake_trigger(settings, client)
 
     async def _validate_platform() -> str:
         from services.validation.platform import validate_deployment
@@ -434,25 +425,62 @@ def build_tenant_alert_actions(settings: Any, client: Any) -> TenantAlertActions
         validate=_validate,
         trigger_intake=_trigger_intake,
         validate_platform=_validate_platform,
-        limits=LimitGrantDecisions(
-            store=PostgresLimitGrants(),
-            audit=record_audit_event,
-            posts=SlackPosts(settings),
-            resume=LimitParkResumption(PostgresLimitParkedRuns(), TemporalLimitParkResumer(client)),
-        ),
+        limits=build_limit_grant_decisions(settings, client),
         limit_requests=LimitRequests(
             settings=settings,
             store=PostgresLimitGrants(),
             audit=record_audit_event,
             period=_period,
         ),
-        tenant_jobs=TenantJobs(
-            settings=settings,
-            pauses=PostgresTenantPauses(),
-            audit=record_audit_event,
-            posts=SlackPosts(settings),
-            trigger_intake=_trigger_intake,
-        ),
+        tenant_jobs=build_tenant_jobs(settings, client),
+    )
+
+
+def intake_trigger(settings: Any, client: Any) -> Callable[[], Awaitable[None]]:
+    """Return a call that starts the tenant's intake schedule now, logging a failure."""
+
+    async def _trigger() -> None:
+        from scripts.intake import intake_schedule_id
+
+        from services.integration.tickets import resolve_ticket_backend_name
+
+        schedule = intake_schedule_id(settings, resolve_ticket_backend_name(settings))
+        try:
+            await client.get_schedule_handle(schedule).trigger()
+        except Exception:
+            log.warning("intake_schedule_trigger_failed", schedule=schedule, exc_info=True)
+
+    return _trigger
+
+
+def build_tenant_jobs(settings: Any, client: Any) -> TenantJobs:
+    from services.orchestration.temporal_activities.persistence import record_audit_event
+    from services.orchestration.tenant_jobs import PostgresTenantPauses, TenantJobs
+
+    return TenantJobs(
+        settings=settings,
+        pauses=PostgresTenantPauses(),
+        audit=record_audit_event,
+        posts=SlackPosts(settings),
+        trigger_intake=intake_trigger(settings, client),
+    )
+
+
+def build_limit_grant_decisions(settings: Any, client: Any) -> LimitGrantDecisions:
+    from services.orchestration.limit_grants import LimitGrantDecisions, PostgresLimitGrants
+    from services.orchestration.limit_parks import (
+        LimitParkResumption,
+        PostgresLimitParkedRuns,
+        TemporalLimitParkResumer,
+    )
+    from services.orchestration.temporal_activities.persistence import record_audit_event
+
+    return LimitGrantDecisions(
+        settings=settings,
+        store=PostgresLimitGrants(),
+        audit=record_audit_event,
+        posts=SlackPosts(settings),
+        resume=LimitParkResumption(PostgresLimitParkedRuns(), TemporalLimitParkResumer(client)),
     )
 
 

@@ -472,25 +472,37 @@ def test_only_a_worker_that_polls_workflow_queues_moves_the_current_version(
 
 
 class _Run:
-    def __init__(self, pinned: str) -> None:
-        from types import SimpleNamespace
-
+    def __init__(
+        self, pinned: str, override: str = "", *, busy: bool = False, grows: bool = False
+    ) -> None:
         from temporalio.api.workflow.v1 import WorkflowExecutionVersioningInfo
 
-        info = WorkflowExecutionVersioningInfo()
-        info.deployment_version.build_id = pinned
-        self._description = SimpleNamespace(
-            raw_description=SimpleNamespace(
-                workflow_execution_info=SimpleNamespace(versioning_info=info)
-            )
-        )
+        self._info = WorkflowExecutionVersioningInfo()
+        self._info.deployment_version.build_id = pinned
+        if override:
+            self._info.versioning_override.pinned.version.build_id = override
+        self._pending = ["activity"] if busy else []
+        self._grows = grows
+        self._length = 10
         self.history_fetched = False
 
     async def describe(self):
-        return self._description
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            raw_description=SimpleNamespace(
+                workflow_execution_info=SimpleNamespace(
+                    versioning_info=self._info, history_length=self._length
+                ),
+                pending_activities=self._pending,
+                pending_children=[],
+            )
+        )
 
     async def fetch_history(self):
         self.history_fetched = True
+        if self._grows:
+            self._length += 3
         return "history"
 
 
@@ -502,24 +514,50 @@ class _RunClient:
         return self._run
 
 
+OLD, CURRENT, NEWER = "0.3.0.20261127211833", "0.3.0.20261128011248", "0.3.0.20261129000000"
+
+
 @pytest.mark.parametrize(
-    ("local", "pinned", "failure", "moved"),
+    ("local", "pinned", "override", "failure", "state", "moved", "fetched"),
     [
-        ("0.3.0.20261128011248", "0.3.0.20261127211833", None, True),
-        ("0.3.0.20261128011248", "0.3.0.20261127211833", "nondeterminism", False),
-        ("0.3.0.20261127211833", "0.3.0.20261127211833", None, False),
-        ("0.3.0.20261127211833", "0.3.0.20261126000000", None, False),
+        (CURRENT, OLD, "", None, "", True, True),
+        (CURRENT, OLD, "", "nondeterminism", "", False, True),
+        (CURRENT, CURRENT, "", None, "", False, False),
+        (CURRENT, NEWER, "", None, "", False, False),
+        (OLD, OLD, "", None, "", False, False),
+        (CURRENT, CURRENT, OLD, None, "", True, True),
+        (CURRENT, OLD, CURRENT, None, "", False, False),
+        (CURRENT, OLD, "", None, "busy", False, False),
+        (CURRENT, OLD, "", None, "grows", False, True),
+    ],
+    ids=[
+        "older build replays",
+        "older build fails replay",
+        "already on the current build",
+        "pinned to a newer build",
+        "process not on the current build",
+        "override pins an older build",
+        "override pins the current build",
+        "an activity is in flight",
+        "history grows during the replay",
     ],
 )
 async def test_a_parked_run_moves_to_the_current_build_only_when_that_build_replays_it(
-    monkeypatch: pytest.MonkeyPatch, local: str, pinned: str, failure: str | None, moved: bool
+    monkeypatch: pytest.MonkeyPatch,
+    local: str,
+    pinned: str,
+    override: str,
+    failure: str | None,
+    state: str,
+    moved: bool,
+    fetched: bool,
 ) -> None:
     from types import SimpleNamespace
 
     import temporalio.worker
     from services.orchestration import worker_versioning
 
-    current = "0.3.0.20261128011248"
+    current = CURRENT
     moves: list[str] = []
 
     async def describe(client, name):
@@ -542,10 +580,10 @@ async def test_a_parked_run_moves_to_the_current_build_only_when_that_build_repl
     settings = get_settings().model_copy(
         update={"worker_versioning_enabled": True, "agent_build_id": local}
     )
-    run = _Run(pinned)
+    run = _Run(pinned, override, busy=state == "busy", grows=state == "grows")
 
     result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
 
     assert result is moved
     assert moves == (["wf-1"] if moved else [])
-    assert run.history_fetched is (local == current and pinned != current)
+    assert run.history_fetched is fetched

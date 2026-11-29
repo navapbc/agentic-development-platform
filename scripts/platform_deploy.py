@@ -250,11 +250,13 @@ def deploy(ecs: Any, settings: dict[str, Any]) -> None:
             "load balancer certificate, and apply private-bedrock."
         )
     run_task(ecs, settings, "db-migrate")
-    pinned = pinned_runs(ecs, settings)
-    plans = plan_slots(ecs, settings, pinned)
+    plans = plan_slots(ecs, settings, pinned_runs(ecs, settings))
     roll_data_services(ecs, settings)
-    for name, slot in roll_services(ecs, settings, plans).items():
-        drain(ecs, settings, name, slot, pinned)
+    left_to_drain = roll_services(ecs, settings, plans)
+    # A run that starts during the roll pins to the old build, so the drain checks again.
+    pinned_after_roll = pinned_runs(ecs, settings)
+    for name, slot in left_to_drain.items():
+        drain(ecs, settings, name, slot, pinned_after_roll)
     run_task(ecs, settings, "schedule-bootstrap")
     run_task(ecs, settings, "schedule-bootstrap", PRUNE_COMMAND)
 

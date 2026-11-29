@@ -41,6 +41,10 @@ MODEL_RETRY_POLICY = RetryPolicy(
 
 _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 TRUNCATED_FINISH_REASON = "length"
+# Keyed by ModelRequest.stage. Each value names where that stage's max_tokens is set.
+STAGE_MAX_TOKENS_SOURCES = {
+    "plan": "PLAN_MAX_TOKENS in services/orchestration/temporal_workflows/review.py",
+}
 
 
 @dataclass
@@ -178,10 +182,11 @@ async def invoke_model(req: ModelRequest) -> ModelResponse:
             output_tokens=usage.get("completion_tokens"),
         )
     if choice.get("finish_reason") == TRUNCATED_FINISH_REASON:
+        source = STAGE_MAX_TOKENS_SOURCES.get(req.stage or "", "the max_tokens of the call")
         raise ApplicationError(
             f"{req.logical_model} stopped at max_tokens {req.max_tokens} during stage "
-            f"{req.stage or 'model'}, so its answer is incomplete and is not used. Raise the "
-            "stage's max_tokens, which also holds the model's thinking.",
+            f"{req.stage or 'model'}, so its answer is incomplete and is not used. Raise "
+            f"{source}, which also holds the model's thinking.",
             type="ModelOutputTruncated",
             non_retryable=True,
         )

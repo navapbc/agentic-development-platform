@@ -307,8 +307,8 @@ async def commit_and_push(req: CommitPushRequest) -> CommitPushResult:
     from services.coordination.claims import path_within
     from services.coordination.orphans import PostgresOrphanRegistry
     from services.orchestration.change_narrative import read_pull_request_template
+    from services.orchestration.detail_text import bounded_detail
     from services.orchestration.materialization import WorkspaceMaterializer
-    from services.orchestration.notifications import bounded_detail
 
     materializer = WorkspaceMaterializer.from_settings(PostgresOrphanRegistry())
     workspace = await materializer.materialize(

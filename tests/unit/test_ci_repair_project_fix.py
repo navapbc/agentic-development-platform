@@ -442,6 +442,7 @@ class _FakeRuntime:
         from openhands.runtime.conversation import ImplementationOutcome
 
         self.task = task
+        self.context = context
         return ImplementationOutcome(
             status=self._status,
             terminal_reason="completed" if self._status == "finished" else "error",
@@ -482,6 +483,7 @@ def _run_repair(
     runtime_repos=None,
     admitted=None,
     admit=None,
+    note="",
 ):
     from services.orchestration.gates import image_admission
     from services.orchestration.temporal_activities import implementation as impl_module
@@ -510,6 +512,7 @@ def _run_repair(
             admitted.append(image)
 
     monkeypatch.setattr(repair_module, "_project_autofix", no_autofix)
+    monkeypatch.setattr(impl_module, "platform_steps_note", lambda repo, settings: note)
     monkeypatch.setattr(impl_module, "_build_materializer", lambda *a, **k: materializer)
     monkeypatch.setattr(impl_module, "_build_runtime", build_runtime)
     monkeypatch.setattr(impl_module, "_run_model_key", run_model_key)
@@ -545,6 +548,22 @@ def test_the_repair_agent_is_told_which_task_it_must_not_undo(monkeypatch):
 
     assert "Fix the failing test." in runtime.task
     assert "Remove the Heading size prop" in runtime.task
+
+
+@pytest.mark.parametrize(
+    ("note", "context"),
+    [
+        ("Checks run in a checks pod.", "portal/a.tsx broken\n\nChecks run in a checks pod."),
+        ("", "portal/a.tsx broken"),
+    ],
+)
+def test_the_repair_agent_is_told_what_the_platform_runs_after_it(monkeypatch, note, context):
+    runtime = _FakeRuntime()
+    materializer = _FakeMaterializer(changed=("portal/a.tsx",), surviving=("portal/a.tsx",))
+
+    _run_repair(monkeypatch, materializer, runtime, note=note)
+
+    assert runtime.context == context
 
 
 def test_the_repair_sandbox_is_given_the_run_key(monkeypatch):

@@ -274,16 +274,25 @@ def sleep_node_groups(events, context, eks=None, ssm=None):
 
 
 def wake_node_groups(events, context, eks=None, ssm=None):
+    """Restore each recorded node group size, forgetting it only once its update has succeeded.
+
+    A failed update raises and a slow one is still updating, and both keep their recorded size,
+    so the next wake applies it again rather than leaving the node group at zero.
+    """
     eks = eks or boto3.client("eks")
     ssm = ssm or boto3.client("ssm")
-    updates = _restore(
-        ssm,
-        events["Parameter"],
-        set(events["NodeGroups"]),
-        lambda arn, size: _resize(eks, arn, size),
-    )
+    parameter = events["Parameter"]
+    wanted = set(events["NodeGroups"])
+    targets = {arn: size for arn, size in _load(ssm, parameter).items() if arn in wanted}
+    updates = {arn: _resize(eks, arn, size) for arn, size in targets.items()}
     pending = _await_updates(eks, updates, events.get("WaitSeconds", 0))
+    _forget(ssm, parameter, set(targets) - set(pending))
     return {"scaled_up": sorted(updates), "still_updating": pending}
+
+
+def _forget(ssm, parameter, keys):
+    recorded = _load(ssm, parameter)
+    _save(ssm, parameter, {key: size for key, size in recorded.items() if key not in keys})
 
 
 def _log_lines(logs, group, stream):

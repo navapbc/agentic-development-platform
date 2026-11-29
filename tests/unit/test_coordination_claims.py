@@ -431,3 +431,21 @@ async def test_a_postgres_claim_query_reads_active_claims_and_keeps_those_coveri
     ]
     assert CLAIMED in engine.params.values()
     assert "alpha" in engine.params.values()
+
+
+def test_a_work_unit_field_this_build_does_not_know_is_ignored(caplog):
+    from services.coordination.service import _work_unit
+
+    unit = _work_unit(
+        {
+            "task_id": "ADP-1",
+            "work_unit": "implementation",
+            "execution_id": "exec-1",
+            "agent_id": "agent-1",
+            "file_impact": ["a.py"],
+            "priority": 3,
+        }
+    )
+
+    assert unit.file_impact == ("a.py",)
+    assert "priority" in caplog.text

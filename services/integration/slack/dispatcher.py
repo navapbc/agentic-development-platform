@@ -43,6 +43,7 @@ from services.integration.slack.messages import (
 from services.integration.slack.tokens import (
     ACKNOWLEDGE,
     LIMIT_REQUEST_ALERT,
+    TENANT_JOBS_ALERT,
     ActionToken,
     LimitRequestRef,
     TokenRefusal,
@@ -120,6 +121,9 @@ _REPLIES = {
 }
 _UNCONFIRMED = "The decision is not yet confirmed. Click again to see the outcome."
 REFRESHED_REPLY = "These buttons expired. Fresh buttons are posted in this message's thread."
+RENEWED_REPLY = "These buttons expired. The button on this message is renewed, so press it again."
+RENEWED_ALERTS = frozenset({TENANT_JOBS_ALERT})
+"""The alerts whose expired buttons are renewed in place rather than through a parked run."""
 
 
 @dataclass(frozen=True)
@@ -301,6 +305,8 @@ class AlertRequest:
     """Admitted under the administrator allowlist from the administrator channel."""
     option: str = ""
     """The option a select click chose, such as the amount of a Request increase."""
+    refresh: bool = False
+    """The click's token expired, so the alert renews its buttons and takes no action."""
 
     @property
     def actor_type(self) -> str:
@@ -386,6 +392,8 @@ class SlackDispatcher:
         settings: SlackSettings,
         channels: set[str],
     ) -> DispatchResult:
+        if token is not None and token.alert_subject in RENEWED_ALERTS:
+            return await self._expired_alert(click, token, settings, channels)
         park_key = _refreshed_park(token)
         admitted = (
             token is not None
@@ -492,6 +500,64 @@ class SlackDispatcher:
             post=_decided_post(click, decision, actor),
         )
 
+    async def _expired_alert(
+        self,
+        click: SlackClick,
+        token: ActionToken,
+        settings: SlackSettings,
+        channels: set[str],
+    ) -> DispatchResult:
+        """Renew the buttons of an alert whose click expired, which the alert's state decides.
+
+        The click is admitted on the same evidence as an unexpired one, and the renewal takes no
+        action, so a second click on the renewed button is still needed.
+        """
+        basis = await self._approval_basis(settings.approvers(token.kind), click)
+        admitted = (
+            self._alert_actions is not None
+            and token.tenant == self._tenant
+            and click.organization == settings.organization_id
+            and click.channel in channels
+            and click.action in token.actions
+            and not isinstance(basis, Refusal)
+        )
+        if not admitted or self._alert_actions is None or isinstance(basis, Refusal):
+            return await self._refuse(click, Refusal.EXPIRED)
+        outcome = await self._alert_actions.act(
+            self._alert_request(click, token, basis, refresh=True)
+        )
+        if outcome.refusal is not None:
+            return await self._refuse(click, outcome.refusal, token)
+        await self._record(click, Refusal.EXPIRED, token)
+        return DispatchResult(reply=outcome.reply or RENEWED_REPLY, refusal=Refusal.EXPIRED)
+
+    def _alert_request(
+        self,
+        click: SlackClick,
+        token: ActionToken,
+        basis: str,
+        *,
+        admin: bool = False,
+        refresh: bool = False,
+    ) -> AlertRequest:
+        return AlertRequest(
+            tenant=self._tenant,
+            subject=token.alert_subject,
+            alert_id=token.alert_id,
+            action=click.action,
+            actor=click.actor,
+            user=click.user,
+            basis=basis,
+            channel=click.channel,
+            message_ts=click.message_ts,
+            message_blocks=click.message_blocks,
+            execution_id=token.execution_id,
+            workflow_id=token.workflow_id,
+            admin=admin,
+            option=click.option,
+            refresh=refresh,
+        )
+
     async def _apply_alert(
         self, click: SlackClick, token: ActionToken, basis: str, *, admin: bool = False
     ) -> DispatchResult:
@@ -502,22 +568,7 @@ class SlackDispatcher:
             if owner != self._tenant:
                 return await self._refuse(click, Refusal.UNVERIFIED, admin=admin)
         outcome = await self._alert_actions.act(
-            AlertRequest(
-                tenant=self._tenant,
-                subject=token.alert_subject,
-                alert_id=token.alert_id,
-                action=click.action,
-                actor=click.actor,
-                user=click.user,
-                basis=basis,
-                channel=click.channel,
-                message_ts=click.message_ts,
-                message_blocks=click.message_blocks,
-                execution_id=token.execution_id,
-                workflow_id=token.workflow_id,
-                admin=admin,
-                option=click.option,
-            )
+            self._alert_request(click, token, basis, admin=admin)
         )
         if outcome.refusal is not None:
             return await self._refuse(click, outcome.refusal, token, admin=admin)
@@ -629,6 +680,11 @@ def _outcome_reply(decision: str, actor: str, *, already: bool = False) -> str:
 
 log = logging.getLogger("slack-dispatcher")
 
+DELIVERY_TIMEOUT_SECONDS = 300
+"""How long a shielded decision keeps trying after the click's own bound, before it ends pending.
+
+The Update ID derives from the park, so a click after this retries the same decision."""
+
 
 class TemporalWorkflowDecisions:
     """Apply decision Updates through a Temporal client the process already holds.
@@ -647,7 +703,7 @@ class TemporalWorkflowDecisions:
         self._delivering: set[asyncio.Task[Any]] = set()
 
     async def apply(self, workflow_id: str, update: str, args: list[Any], update_id: str) -> Any:
-        task = asyncio.ensure_future(self._deliver(workflow_id, update, args, update_id))
+        task = asyncio.ensure_future(self._bounded(workflow_id, update, args, update_id))
         self._delivering.add(task)
         task.add_done_callback(self._settle)
         return await asyncio.shield(task)
@@ -657,6 +713,14 @@ class TemporalWorkflowDecisions:
         self._delivering.discard(task)
         if not task.cancelled():
             task.exception()
+
+    async def _bounded(self, workflow_id: str, update: str, args: list[Any], update_id: str) -> Any:
+        """Deliver within DELIVERY_TIMEOUT_SECONDS, so an Update no worker accepts ends pending."""
+        try:
+            async with asyncio.timeout(DELIVERY_TIMEOUT_SECONDS):
+                return await self._deliver(workflow_id, update, args, update_id)
+        except TimeoutError as exc:
+            raise DecisionPending from exc
 
     async def _deliver(self, workflow_id: str, update: str, args: list[Any], update_id: str) -> Any:
         if self._repin is not None:

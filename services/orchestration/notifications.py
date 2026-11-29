@@ -18,10 +18,8 @@ import logging
 import re
 import smtplib
 import time
-from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from email.message import EmailMessage
-from itertools import accumulate
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -37,6 +35,7 @@ from services.operator_remedy import (
     render_tenant_step,
     with_remedy,
 )
+from services.orchestration.detail_text import bounded_detail
 from services.orchestration.escalation import (
     DEFAULT_TOKEN_TTL_HOURS,
     EMAIL,
@@ -157,10 +156,13 @@ class SlackChannel:
 
     def deliver(self, message: AlertMessage, settings: Settings, config: EscalationConfig) -> bool:
         slack = config.slack
-        if slack is not None and slack.app == SHARED_APP:
-            return self._post_through_posting_service(message, settings, slack)
-        if settings.slack_bot_token and slack is not None:
-            return self._post_with_bot(message, settings, slack)
+        transport = slack_transport(settings, slack)
+        if transport is not None and slack is not None:
+            timeout = _slack_timeout(message)
+            if timeout is None:
+                return False
+            text, blocks = _slack_message(message, settings, slack)
+            return transport.post(message, slack.channel, text, blocks, timeout)
         if not settings.slack_webhook_url:
             return False
         if urlsplit(settings.slack_webhook_url).scheme != "https":
@@ -170,50 +172,103 @@ class SlackChannel:
         ).raise_for_status()
         return True
 
-    def _post_with_bot(
-        self, message: AlertMessage, settings: Settings, slack: SlackSettings
+
+@dataclass(frozen=True)
+class PostingServiceTransport:
+    """The Slack posting service, which posts for the shared app and edits every admin post."""
+
+    settings: Settings
+
+    def post(
+        self,
+        message: AlertMessage,
+        channel: str,
+        text: str,
+        blocks: list[dict[str, Any]],
+        timeout: float,
     ) -> bool:
+        from services.integration.slack.poster_client import PostingFailed, post_message
+
+        try:
+            posted = post_message(
+                self.settings,
+                text=text,
+                blocks=blocks,
+                timeout=timeout,
+                thread_ts=message.thread_ts,
+            )
+        except PostingFailed as exc:
+            log.warning("the alert was not posted to Slack, because %s", exc)
+            return False
+        _record_post(message, channel, posted.ts, blocks=blocks)
+        return True
+
+    def update(self, post: SlackPostRef, text: str, blocks: list[dict[str, Any]]) -> None:
+        from services.integration.slack.poster_client import update_message
+
+        update_message(
+            self.settings,
+            ts=post.ts,
+            text=text,
+            blocks=blocks,
+            timeout=SLACK_TIMEOUT_SECONDS,
+            admin=post.admin,
+            owner_token=post.owner_token,
+        )
+
+
+@dataclass(frozen=True)
+class TenantBotTransport:
+    """The tenant's own Slack app, called with its bot token."""
+
+    settings: Settings
+    slack: SlackSettings
+
+    def _client(self, timeout: float) -> Any:
         from services.integration.slack.client import tenant_web_client
 
-        timeout = _slack_timeout(message)
-        if timeout is None:
-            return False
-        text, blocks = _slack_message(message, settings, slack)
-        client = tenant_web_client(
-            settings.slack_bot_token, slack.api_base_url, timeout=int(timeout), retry_handlers=[]
+        return tenant_web_client(
+            self.settings.slack_bot_token,
+            self.slack.api_base_url,
+            timeout=int(timeout),
+            retry_handlers=[],
         )
+
+    def post(
+        self,
+        message: AlertMessage,
+        channel: str,
+        text: str,
+        blocks: list[dict[str, Any]],
+        timeout: float,
+    ) -> bool:
         thread = {"thread_ts": message.thread_ts} if message.thread_ts else {}
-        response = client.chat_postMessage(
-            channel=slack.channel,
+        response = self._client(timeout).chat_postMessage(
+            channel=channel,
             text=text,
             blocks=blocks,
             unfurl_links=False,
             unfurl_media=False,
             **thread,
         )
-        _record_post(
-            message, slack.channel, response.get("ts") if response else None, blocks=blocks
+        _record_post(message, channel, response.get("ts") if response else None, blocks=blocks)
+        return True
+
+    def update(self, post: SlackPostRef, text: str, blocks: list[dict[str, Any]]) -> None:
+        self._client(SLACK_TIMEOUT_SECONDS).chat_update(
+            channel=post.channel, ts=post.ts, text=text, blocks=blocks
         )
-        return True
 
-    def _post_through_posting_service(
-        self, message: AlertMessage, settings: Settings, slack: SlackSettings
-    ) -> bool:
-        from services.integration.slack.poster_client import PostingFailed, post_message
 
-        timeout = _slack_timeout(message)
-        if timeout is None:
-            return False
-        text, blocks = _slack_message(message, settings, slack)
-        try:
-            posted = post_message(
-                settings, text=text, blocks=blocks, timeout=timeout, thread_ts=message.thread_ts
-            )
-        except PostingFailed as exc:
-            log.warning("the alert was not posted to Slack, because %s", exc)
-            return False
-        _record_post(message, slack.channel, posted.ts, blocks=blocks)
-        return True
+def slack_transport(
+    settings: Settings, slack: SlackSettings | None
+) -> PostingServiceTransport | TenantBotTransport | None:
+    """The transport a tenant's Slack posts and edits take, or None when it has no Slack app."""
+    if slack is not None and slack.app == SHARED_APP:
+        return PostingServiceTransport(settings)
+    if slack is not None and settings.slack_bot_token:
+        return TenantBotTransport(settings, slack)
+    return None
 
 
 def _record_post(
@@ -459,121 +514,6 @@ def render_remedy_commands(remedy: Remedy, settings: Settings) -> tuple[str, ...
     return tuple(
         render_tenant_step(step) for step in remedy.for_tenant(settings.tenant.strip()).actions
     )
-
-
-DETAIL_LINE_LIMIT = 40
-DETAIL_CHAR_LIMIT = 4000
-
-
-_OMISSION_NOTE = re.compile(r"\[(\d+) lines and (\d+) characters omitted\]")
-
-
-def _omission_note(lines: int, characters: int) -> str:
-    return f"[{lines} lines and {characters} characters omitted]"
-
-
-def _split_at_note(lines: list[str], line_limit: int) -> tuple[list[str], list[str], int, int]:
-    """Split ``lines`` into a head and a tail with the counts an earlier omission note carries.
-
-    Detail bounded once and bounded again, as a Slack section does, keeps its one note and adds
-    the second cut to its counts.
-    """
-    for index, line in enumerate(lines):
-        if note := _OMISSION_NOTE.fullmatch(line.rstrip("\r\n")):
-            return lines[:index], lines[index + 1 :], int(note[1]), int(note[2])
-    head = min(line_limit // 4, len(lines) // 2)
-    return lines[:head], lines[head:], 0, 0
-
-
-def _longest_fit(text: str, budget: int, measure: Callable[[str], int], *, from_end: bool) -> int:
-    """Return the most characters of ``text``, from its start or end, that measure within budget."""
-    low, high = 0, len(text)
-    while low < high:
-        mid = (low + high + 1) // 2
-        if measure(text[len(text) - mid :] if from_end else text[:mid]) <= budget:
-            low = mid
-        else:
-            high = mid - 1
-    return low
-
-
-MASKED = "[masked]"
-
-_CREDENTIALS = (
-    re.compile(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S
-    ),
-    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-    re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
-    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}|\bxapp-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-)
-_LABELLED = (
-    re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic|token)\s+)[^\s\"']+"),
-    re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+(?=@)"),
-    re.compile(
-        r"(\b[A-Z][A-Z0-9_]*(?:PASSWORD|SECRET|TOKEN|API_KEY|ACCESS_KEY)[A-Z0-9_]*\s*[=:]\s*)[^\s\"']+"
-    ),
-)
-
-
-def mask_credentials(text: str) -> str:
-    """Replace each credential-shaped value in alert text, keeping any label that precedes it.
-
-    Alert detail carries tool output, plans, and diffs to Slack and the ticket, and none of those
-    destinations may hold a secret that a command or a model happened to print.
-    """
-    for pattern in _CREDENTIALS:
-        text = pattern.sub(MASKED, text)
-    for pattern in _LABELLED:
-        text = pattern.sub(lambda match: f"{match[1]}{MASKED}", text)
-    return text
-
-
-def bounded_detail(
-    detail: str,
-    *,
-    line_limit: int = DETAIL_LINE_LIMIT,
-    char_limit: int = DETAIL_CHAR_LIMIT,
-    measure: Callable[[str], int] = len,
-) -> str:
-    """Keep the head and the tail of a long detail block, with one note counting what is left out.
-
-    A check stage can carry a whole CI log here. Rendered in full it pushes the remedy hundreds
-    of lines down a Jira comment, which defeats the point of attaching one. Both bounds are
-    needed because a log can be long in lines and a single line can hold a whole minified payload.
-    The head holds the cause a command such as ``npm ci`` prints first, and the tail holds the
-    end of a test run. ``measure`` gives the rendered length the character limit applies to.
-    Credentials are masked first, as `mask_credentials` describes.
-    """
-    detail = mask_credentials(detail)
-    lines = detail.splitlines(keepends=True)
-    head, tail, prior_lines, prior_chars = _split_at_note(lines, line_limit)
-    tail_keep = min(len(tail), line_limit - min(len(head), line_limit // 4))
-    head_keep = min(len(head), line_limit - tail_keep)
-    dropped = head[head_keep:] + tail[: len(tail) - tail_keep]
-    if not dropped and measure(detail) <= char_limit:
-        return detail
-    head, tail = head[:head_keep], tail[len(tail) - tail_keep :]
-    head_text, tail_text = "".join(head), "".join(tail)
-
-    note_bound = _omission_note(prior_lines + len(lines), prior_chars + len(detail))
-    budget = char_limit - measure(note_bound) - 2
-    head_budget = min(measure(head_text), max(budget // 4, budget - measure(tail_text)))
-    head_size = _longest_fit(head_text, head_budget, measure, from_end=False)
-    tail_cut = len(tail_text) - _longest_fit(
-        tail_text, budget - head_budget, measure, from_end=True
-    )
-
-    head_starts = list(accumulate(map(len, head), initial=0))[:-1]
-    cut_lines = sum(start >= head_size for start in head_starts)
-    cut_lines += sum(end <= tail_cut for end in accumulate(map(len, tail)))
-    note = _omission_note(
-        prior_lines + len(dropped) + cut_lines,
-        prior_chars + sum(map(len, dropped)) + len(head_text) - head_size + tail_cut,
-    )
-    kept = (head_text[:head_size].rstrip("\r\n"), note, tail_text[tail_cut:].rstrip("\r\n"))
-    return "\n".join(part for part in kept if part)
 
 
 def _intervention_message(
@@ -907,33 +847,15 @@ def update_slack_post(
     An administrator post is edited through the Slack posting service, whichever app the tenant
     uses, since only the shared app posts in the administrator channel.
     """
-    slack = None if post.admin else tenant_slack(settings)
-    if slack is None and not (post.admin and settings.slack_posting_url):
+    transport: PostingServiceTransport | TenantBotTransport | None
+    if post.admin:
+        transport = PostingServiceTransport(settings) if settings.slack_posting_url else None
+    else:
+        transport = slack_transport(settings, tenant_slack(settings))
+    if transport is None:
         return False
     try:
-        if slack is None or slack.app == SHARED_APP:
-            from services.integration.slack.poster_client import update_message
-
-            update_message(
-                settings,
-                ts=post.ts,
-                text=text,
-                blocks=blocks,
-                timeout=SLACK_TIMEOUT_SECONDS,
-                admin=post.admin,
-                owner_token=post.owner_token,
-            )
-        elif settings.slack_bot_token:
-            from services.integration.slack.client import tenant_web_client
-
-            tenant_web_client(
-                settings.slack_bot_token,
-                slack.api_base_url,
-                timeout=SLACK_TIMEOUT_SECONDS,
-                retry_handlers=[],
-            ).chat_update(channel=post.channel, ts=post.ts, text=text, blocks=blocks)
-        else:
-            return False
+        transport.update(post, text, blocks)
     except Exception:  # noqa: BLE001
         log.warning("the Slack post %s was not edited", post.ts, exc_info=True)
         return False

@@ -13,17 +13,17 @@ workflow worker makes the new build current.
 
 After the preflight, the release runs `inv db-bootstrap-roles` with the root's
 role_bootstrap_function_name, so a database role the apply added exists before `db-migrate` and
-the services log in. The bootstrap resets each role's password to the AWSCURRENT value of its
-secret, so a release that finds a rotation in progress on one of them stops before the bootstrap.
+the services log in. A root without that output, or with no function in it, creates no role. The
+bootstrap function refuses while a rotation is in progress on a role secret, which stops the
+release before the platform deploy.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -36,8 +36,6 @@ ROOT = IMAGES_FILE.parent
 PLAN = "release.tfplan"
 NO_CHANGES, CHANGES = 0, 2
 ROLE_BOOTSTRAP_OUTPUT = "role_bootstrap_function_name"
-ROLE_SECRETS_OUTPUT = "database_secret_arns"
-AWSCURRENT, AWSPENDING = "AWSCURRENT", "AWSPENDING"
 
 Runner = Callable[..., process.CompletedProcess[Any]]
 
@@ -126,50 +124,26 @@ def release(
     return deploy()
 
 
-def rotating_secrets(arns: Iterable[str], describe: Callable[..., dict[str, Any]]) -> list[str]:
-    """Return the secrets that hold an AWSPENDING version not yet promoted to AWSCURRENT."""
-    rotating: list[str] = []
-    for arn in arns:
-        stages = describe(SecretId=arn).get("VersionIdsToStages") or {}
-        if any(AWSPENDING in names and AWSCURRENT not in names for names in stages.values()):
-            rotating.append(arn)
-    return rotating
+def root_outputs(run: Runner = process.run) -> dict[str, Any]:
+    """Return the value of each output of the composition root."""
+    result = run(
+        ["terraform", f"-chdir={ROOT}", "output", "-json"],
+        timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise ReleaseError(f"terraform output failed: {result.stderr.strip()}")
+    return {name: entry.get("value") for name, entry in json.loads(result.stdout or "{}").items()}
 
 
-def _secret_name(arn: str) -> str:
-    return arn.split(":secret:", 1)[-1]
-
-
-def _secrets_client(deploy_args: list[str]) -> Any:
-    from scripts.aws_clients import configure_aws_fips
-    from scripts.config import get_settings
-
-    settings = get_settings()
-    configure_aws_fips(settings)
-    import boto3
-
-    region = deploy_args[deploy_args.index("--region") + 1] if "--region" in deploy_args else ""
-    return boto3.client("secretsmanager", region_name=region or settings.aws_region)
-
-
-def bootstrap_roles(deploy_args: list[str]) -> int:
+def bootstrap_roles(deploy_args: list[str], run: Runner = process.run) -> int:
     from scripts import db_bootstrap_roles
-    from scripts.temporal_certs import terraform_output
 
-    env = dict(os.environ)
-    function_name = json.loads(terraform_output(ROLE_BOOTSTRAP_OUTPUT, env, ReleaseError) or "null")
+    function_name = root_outputs(run).get(ROLE_BOOTSTRAP_OUTPUT)
     if not function_name:
         print(f"{LOG} the composition root has no role bootstrap function, so no role is created")
         return 0
-    arns = json.loads(terraform_output(ROLE_SECRETS_OUTPUT, env, ReleaseError) or "null") or {}
-    rotating = rotating_secrets(arns.values(), _secrets_client(deploy_args).describe_secret)
-    if rotating:
-        names = ", ".join(_secret_name(arn) for arn in rotating)
-        raise ReleaseError(
-            f"A rotation is in progress on {names}, and the role bootstrap would reset each "
-            "rotating password to its outgoing value. Run inv aws-release again once the rotation "
-            "finishes."
-        )
     return db_bootstrap_roles.main(["--function-name", function_name, *deploy_args])
 
 

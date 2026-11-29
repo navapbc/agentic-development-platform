@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import os
 import shlex
 import shutil
@@ -20,6 +21,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError
 
 from services.orchestration.gates import registry_auth, registry_mirrors
 
@@ -29,6 +31,7 @@ TAG = "2"
 POD_DIR = "/trivy-cache"
 ARCHIVE = "db.tar.gz"
 REFRESH_SECONDS = 6 * 3600
+STALE_LIMIT_SECONDS = 24 * 3600
 _KEPT = 2
 _LAYER_TYPE = "application/vnd.aquasec.trivy.db.layer.v1.tar+gzip"
 _MANIFEST_TYPE = "application/vnd.oci.image.manifest.v1+json"
@@ -94,10 +97,31 @@ class TrivyDatabase:
         )
 
     def current(self) -> Path:
+        """The layer to scan with, refreshed when the recorded one is older than REFRESH_SECONDS.
+
+        A refresh that fails falls back to the recorded layer while it is younger than
+        STALE_LIMIT_SECONDS, so a mirror outage does not stop every scan, and fails the scan once
+        the layer is older.
+        """
         self._root.mkdir(parents=True, exist_ok=True)
-        cached = self._recent()
-        if cached is not None:
-            return cached
+        recorded = self._recorded()
+        if recorded is not None and recorded[1] < REFRESH_SECONDS:
+            return recorded[0]
+        try:
+            return self._refresh()
+        except (TrivyDatabaseError, httpx.HTTPError, BotoCoreError, ClientError) as exc:
+            if recorded is None or recorded[1] >= STALE_LIMIT_SECONDS:
+                raise
+            logging.getLogger("gates").warning(
+                "could not refresh trivy-db through %s, so the scan uses the layer recorded %d "
+                "minutes ago: %s",
+                self._host,
+                recorded[1] // 60,
+                exc,
+            )
+            return recorded[0]
+
+    def _refresh(self) -> Path:
         with httpx.Client(
             headers={"Authorization": f"Basic {self._registry_token()}"},
             timeout=httpx.Timeout(60, read=300),
@@ -112,7 +136,8 @@ class TrivyDatabase:
         self._prune(keep=target.name)
         return target
 
-    def _recent(self) -> Path | None:
+    def _recorded(self) -> tuple[Path, float] | None:
+        """The recorded layer and its age in seconds, or None when no whole layer is recorded."""
         marker = self._root / _CURRENT
         try:
             age = self._clock() - marker.stat().st_mtime
@@ -120,8 +145,8 @@ class TrivyDatabase:
         except OSError:
             return None
         target = self._root / name
-        if name and age < REFRESH_SECONDS and (target / ARCHIVE).is_file():
-            return target
+        if name and (target / ARCHIVE).is_file():
+            return target, age
         return None
 
     def _registry_token(self) -> str:

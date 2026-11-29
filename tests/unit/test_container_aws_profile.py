@@ -14,7 +14,7 @@ CONTAINER_PROFILE = "${PLATFORM_AWS_PROFILE:-${AWS_PROFILE}}"
 
 
 def _tracked_compose_files() -> list[Path]:
-    """The platform compose files in the order `tasks.py` passes them to compose."""
+    """The platform compose files in the order the `tasks` package passes them to compose."""
     listing = subprocess.run(
         ["git", "ls-files", "compose*.yaml"],
         cwd=REPO_ROOT,

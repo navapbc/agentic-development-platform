@@ -5636,3 +5636,131 @@ async def test_a_commit_inside_the_file_impact_records_no_outside_files_event():
     assert result.status == PR_PROMOTED
     assert not any(event.event_type == "FILES_OUTSIDE_FILE_IMPACT" for event in audits)
     assert "file impact" not in pr_opens[0].body
+
+
+async def _record_before_patch(monkeypatch, patch_id: str, activities, params, drive=None):
+    """Run a workflow whose ``workflow.patched`` answers False for ``patch_id`` without recording
+    its marker, as a build before the patch ran it, and replay its history on this build."""
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+
+    patched = workflow.patched
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        with monkeypatch.context() as pre_patch:
+            pre_patch.setattr(
+                workflow, "patched", lambda patch: patch != patch_id and patched(patch)
+            )
+            async with _unsandboxed_worker(env, task_queue, activities, DraftPullRequestWorkflow):
+                handle = await env.client.start_workflow(
+                    DraftPullRequestWorkflow.run,
+                    params,
+                    id=f"wf-{uuid.uuid4().hex[:8]}",
+                    task_queue=task_queue,
+                )
+                if drive is not None:
+                    await drive(handle)
+                result = await handle.result()
+                history = await handle.fetch_history()
+
+    assert not any(patch_id in marker for marker in _patch_markers(history))
+    replayed = await Replayer(
+        workflows=[DraftPullRequestWorkflow, *_CHILD_WORKFLOWS],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history, raise_on_replay_failure=False)
+    assert replayed.replay_failure is None
+    return result
+
+
+async def test_a_model_path_resume_before_the_resume_wait_patch_replays(monkeypatch):
+    from services.orchestration.suspension import RESUME_MODEL_PATH_UPDATE
+
+    activities = _model_path_outages(_make_activities(None, 1, [], [], []), ["bedrock_path"], [])
+
+    async def resume(handle) -> None:
+        key = await _await_model_path_park(handle)
+        await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
+
+    result = await _record_before_patch(
+        monkeypatch, "model-path-resume-wait", activities, _ci_input(run_planning=True), resume
+    )
+
+    assert result.status == PR_PROMOTED
+
+
+async def test_a_repaired_run_before_the_file_impact_report_patch_replays(monkeypatch):
+    commits: list[CommitPushRequest] = []
+    repairs: list[ApplyCIRepairRequest] = []
+    activities = _make_activities(
+        None, 1, commits, [], [], ci_results=[FAILURE, SUCCESS], repairs=repairs
+    )
+
+    await _record_before_patch(monkeypatch, "file-impact-report", activities, _ci_input())
+
+    assert repairs
+    assert commits and not any(commit.check_claims for commit in commits)
+
+
+async def test_a_plan_rejected_before_the_persist_patch_replays_without_cancelling(monkeypatch):
+    persisted: list[ExecutionState] = []
+    activities = _make_activities(
+        None, 1, [], [], [], plan_verdict="block", persisted_states=persisted
+    )
+
+    result = await _record_before_patch(
+        monkeypatch,
+        "plan-rejected-persist",
+        activities,
+        _ci_input(run_reviews=True, run_planning=True),
+    )
+
+    assert result.status == PLAN_REJECTED
+    assert "CANCELLED" not in [state.state for state in persisted]
+
+
+async def test_an_abandon_before_the_restart_alert_patch_replays_without_the_alert(monkeypatch):
+    alerts: list[AlertHumanInterventionRequest] = []
+    activities = _make_activities(None, 1, [], [], [], ci_result=FAILURE, alerts=alerts)
+
+    async def abandon(handle) -> None:
+        await _await_human_park(handle)
+        await handle.signal("submit_repair_decision", args=[False, "release-manager"])
+
+    result = await _record_before_patch(
+        monkeypatch,
+        "abandoned-restart-alert",
+        activities,
+        _ci_input(max_repair_attempts=1),
+        abandon,
+    )
+
+    assert result.terminal_reason == "human_abandoned"
+    assert "human_abandoned" not in [alert.reason for alert in alerts]
+
+
+async def test_a_period_park_before_the_thread_patch_replays_at_the_top_level(monkeypatch):
+    from services.orchestration.suspension import RESUME_LIMIT_PARK_UPDATE
+
+    alerts: list[AlertHumanInterventionRequest] = []
+    budget = {"spent": True}
+    activities = _make_activities(
+        None,
+        1,
+        [],
+        [],
+        [],
+        alerts=alerts,
+        tenant_budget=budget,
+        period_thread=PeriodAlertThread(channel="CT", ts="100.1"),
+    )
+
+    async def resume(handle) -> None:
+        parked = await _await_limit_park(handle)
+        budget["spent"] = False
+        await handle.execute_update(
+            RESUME_LIMIT_PARK_UPDATE, args=[parked["park_key"], "U1", "slack"]
+        )
+
+    await _record_before_patch(monkeypatch, "period-budget-thread", activities, _ci_input(), resume)
+
+    [park_alert] = [alert for alert in alerts if alert.park_key]
+    assert park_alert.thread_ts == ""

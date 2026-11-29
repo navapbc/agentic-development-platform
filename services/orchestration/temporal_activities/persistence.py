@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from database.engine import shared_platform_engine
@@ -109,8 +109,18 @@ class AuditEvent:
     evidence record."""
 
 
+def _fitted(event: AuditEvent) -> AuditEvent:
+    """Cut the identifiers a caller builds from a Slack user or a tenant to their column widths."""
+    return replace(
+        event,
+        execution_id=event.execution_id[: audit_events.c.execution_id.type.length],
+        actor_id=event.actor_id[: audit_events.c.actor_id.type.length] if event.actor_id else None,
+    )
+
+
 @activity.defn
 async def record_audit_event(event: AuditEvent) -> str:
+    event = _fitted(event)
     stmt = (
         insert(audit_events)
         .values(

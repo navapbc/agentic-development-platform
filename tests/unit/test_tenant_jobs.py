@@ -457,6 +457,43 @@ async def test_a_period_alert_in_flight_past_the_wait_bound_names_why_the_park_p
     assert len(sleeps) == PERIOD_ALERT_WAIT_ATTEMPTS - 1
 
 
+def _toggle_token(blocks: list[dict[str, Any]]):
+    from services.integration.slack.tokens import verify_action_token
+
+    [button] = [
+        element
+        for block in blocks
+        if block.get("type") == "actions"
+        for element in block["elements"]
+        if element.get("action_id") in (PAUSE_JOBS, RESUME_JOBS)
+    ]
+    return button["action_id"], verify_action_token(
+        button["value"], ACTION_KEY.encode(), now=NOW.timestamp()
+    )
+
+
+@pytest.mark.parametrize(("paused", "renewed"), [(True, RESUME_JOBS), (False, PAUSE_JOBS)])
+async def test_an_expired_toggle_click_renews_the_button_for_the_pause_state(paused, renewed):
+    from dataclasses import replace
+
+    jobs = _Jobs()
+    blocks = await _alert_blocks()
+    if paused:
+        await jobs.jobs.act(_jobs_click(PAUSE_JOBS, blocks))
+        blocks = jobs.posts.updates[-1]
+    audits = len(jobs.audits)
+
+    outcome = await jobs.jobs.act(replace(_jobs_click(PAUSE_JOBS, blocks), refresh=True))
+
+    action, token = _toggle_token(jobs.posts.updates[-1])
+    assert action == renewed
+    assert token.expires_at > NOW.timestamp()
+    assert not outcome.applied and outcome.reply.startswith("These buttons expired.")
+    assert (jobs.pauses.current is not None) is paused
+    assert len(jobs.audits) == audits
+    assert _action_ids(jobs.posts.updates[-1])[-1] == renewed
+
+
 class _ThreadPosts(_Posts):
     def __init__(self) -> None:
         super().__init__()
@@ -496,6 +533,38 @@ async def test_the_period_reset_edits_the_previous_period_alert_once_and_replies
     assert text.startswith("The budget period reset.")
 
 
+async def test_a_period_reset_during_a_pause_keeps_resume_jobs_and_says_jobs_stay_parked():
+    from services.orchestration.tenant_jobs import period_alert_ref, settle_period_alert
+
+    ledger = InMemorySideEffectLedger()
+    await ledger.record(
+        period_alert_ref("acme", PERIOD, 100.0),
+        {"channel": "CTENANT", "ts": "100.1", "blocks": json.dumps(await _alert_blocks())},
+    )
+    posts = _ThreadPosts()
+    current = await read_period_budget(
+        _settings(), grants=_Grants(), client=_Team(0.0, reset=NEXT_PERIOD.reset), now=NOW
+    )
+
+    await settle_period_alert(
+        ledger,
+        "acme",
+        current,
+        "1mo",
+        posts,
+        grants=_Grants(),
+        configured=100.0,
+        pause=TenantPause("acme", TENANT_USER, NOW),
+        settings=_settings(),
+    )
+
+    [edited] = posts.updates
+    assert any(block.get("block_id") == "adp-period_reset" for block in edited)
+    assert _action_ids(edited) == [RESUME_JOBS]
+    [(_, text)] = posts.replies
+    assert "Jobs stay parked" in text and "intake starts again only when" in text
+
+
 async def test_an_unspent_budget_settles_the_previous_period_alert_after_the_resume():
     settled: list[Any] = []
     calls: list[str] = []
@@ -522,3 +591,23 @@ async def test_an_unspent_budget_settles_the_previous_period_alert_after_the_res
 
     assert await hold.admit() == ""
     assert calls == ["resume", "settle"]
+
+
+async def test_an_operator_pause_and_resume_audit_the_operator_and_start_intake():
+    from services.orchestration.tenant_jobs import JobsOperator
+
+    jobs = _Jobs()
+    operator = JobsOperator("jrobinson", "operator", "command")
+
+    paused = await jobs.jobs.pause_jobs(operator)
+    again = await jobs.jobs.pause_jobs(operator)
+    resumed = await jobs.jobs.resume_jobs(operator)
+
+    assert paused.applied and resumed.applied and not again.applied
+    assert jobs.pauses.current is None
+    assert jobs.intake_triggers == 1
+    assert [(event.event_type, event.actor_type, event.actor_id) for event in jobs.audits] == [
+        (TENANT_JOBS_PAUSED, "operator", "jrobinson"),
+        (TENANT_JOBS_RESUMED, "operator", "jrobinson"),
+    ]
+    assert jobs.posts.updates == []

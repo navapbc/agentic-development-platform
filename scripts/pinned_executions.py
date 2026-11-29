@@ -31,7 +31,9 @@ async def settled(
 
     Scheduled runs such as intake start every minute pinned to the current build and finish in a
     second or two, so a single check can catch one that needs no drained worker. Past the limit,
-    the executions the last check still shares with the one before it are returned.
+    the executions the last check shares with the one before it are returned. When the two share
+    none, the last check's executions are returned, because each of them may be a run that
+    started during the last poll and will outlive the drain.
     """
     previous = await query()
     waited = 0.0

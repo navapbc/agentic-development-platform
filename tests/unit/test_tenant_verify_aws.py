@@ -146,6 +146,9 @@ class World:
         bucket_arn = f"arn:aws:s3:::{BUCKET}"
         services = [role(name) for name in TASK_ROLES.values()]
         for tenant in REPOSITORIES:
+            self.role_tags[publisher(tenant).rsplit("/", 1)[-1]] = {
+                tenant_verify_slack.PUBLISHER_TAG_KEY: tenant
+            }
             record = tenant_output(tenant)
             for arn in record["secret_arns"].values():
                 readers = [worker(tenant)]
@@ -557,6 +560,12 @@ def _fingerprint_not_mounted(world: World) -> None:
     del world.poster_fingerprints["beta"]
 
 
+def _publisher_tagged_for_another_tenant(world: World) -> None:
+    world.role_tags[publisher("adp").rsplit("/", 1)[-1]] = {
+        tenant_verify_slack.PUBLISHER_TAG_KEY: "beta"
+    }
+
+
 @pytest.mark.parametrize(
     ("breach", "subjects"),
     [
@@ -572,6 +581,7 @@ def _fingerprint_not_mounted(world: World) -> None:
         (_tagging_denied, {"adp/claims tagging"}),
         (_fingerprint_from_another_key, {"tenant-adp/activity-worker"}),
         (_fingerprint_not_mounted, {"tenant-beta/activity-worker"}),
+        (_publisher_tagged_for_another_tenant, {"adp/claims"}),
     ],
 )
 def test_each_broken_claims_or_posting_guarantee_fails_its_check(breach, subjects):

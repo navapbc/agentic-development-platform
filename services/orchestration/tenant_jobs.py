@@ -314,11 +314,15 @@ async def settle_period_alert(
     *,
     grants: LimitGrants,
     configured: float,
+    pause: TenantPause | None = None,
+    settings: Any = None,
 ) -> bool:
     """Edit the previous period's last alert to show the reset and reply in its thread, once.
 
     The last alert is the one keyed on the configured budget plus every grant of that period.
     An earlier alert of the period was moved to Granted by the grant that followed it.
+    A ``pause`` outlives the reset, so the edit keeps a Resume jobs button signed with
+    ``settings`` and the reply says intake stays parked.
     Returns whether this call edited it.
     """
     if budget.period is None:
@@ -342,15 +346,28 @@ async def settle_period_alert(
     edited: list[bool] = []
 
     async def _edit() -> dict[str, bool]:
+        at = datetime.now(UTC)
         if blocks:
+            reset = status_blocks(blocks, PostState.PERIOD_RESET, at=at)
+            if pause is not None and settings is not None:
+                context = alert_context(
+                    settings,
+                    alert_ref(TENANT_JOBS_ALERT, str(int(previous.start.timestamp()))),
+                    issued_at=int(at.timestamp()),
+                )
+                reset = renewed_toggle(reset, alert_buttons(context, (RESUME_JOBS,)))
             await posts.update(
-                post,
-                text=f"{PERIOD_BUDGET_ALERT_TITLE}. The budget period reset",
-                blocks=status_blocks(blocks, PostState.PERIOD_RESET, at=datetime.now(UTC)),
+                post, text=f"{PERIOD_BUDGET_ALERT_TITLE}. The budget period reset", blocks=reset
             )
-        await posts.reply(
-            post, text="The budget period reset. The parked runs resume and intake starts again."
-        )
+        if pause is None:
+            text = "The budget period reset. The parked runs resume and intake starts again."
+        else:
+            text = (
+                "The budget period reset, and the parked runs resume. Jobs stay parked by "
+                f"{actor_words(pause.paused_by)}, so intake starts again only when someone "
+                "presses Resume jobs."
+            )
+        await posts.reply(post, text=text)
         edited.append(True)
         return {"edited": True}
 
@@ -451,11 +468,12 @@ def build_tenant_hold(settings: Any, ledger: SideEffectLedger, *, client: Any) -
         PostgresLimitParkedRuns,
         TemporalLimitParkResumer,
     )
-    from services.orchestration.model_path_parks import resume_each
+    from services.orchestration.parks import resume_each
 
     grants = PostgresLimitGrants()
     runs = PostgresLimitParkedRuns()
     resumer = TemporalLimitParkResumer(client)
+    pauses = PostgresTenantPauses()
 
     async def _alert(budget: PeriodBudget) -> dict[str, Any]:
         return await send_period_alert(settings, budget, grants=grants)
@@ -471,14 +489,8 @@ def build_tenant_hold(settings: Any, ledger: SideEffectLedger, *, client: Any) -
             ),
         )
 
-    return TenantHold(
-        tenant=tenant,
-        pauses=PostgresTenantPauses(),
-        budget=lambda: read_period_budget(settings, grants=grants),
-        alert=_alert,
-        resume=_resume,
-        ledger=ledger,
-        settle=lambda budget: settle_period_alert(
+    async def _settle(budget: PeriodBudget) -> bool:
+        return await settle_period_alert(
             ledger,
             tenant,
             budget,
@@ -486,8 +498,41 @@ def build_tenant_hold(settings: Any, ledger: SideEffectLedger, *, client: Any) -
             SlackPosts(settings),
             grants=grants,
             configured=float(settings.tenant_model_budget_usd),
-        ),
+            pause=await pauses.active(tenant),
+            settings=settings,
+        )
+
+    return TenantHold(
+        tenant=tenant,
+        pauses=pauses,
+        budget=lambda: read_period_budget(settings, grants=grants),
+        alert=_alert,
+        resume=_resume,
+        ledger=ledger,
+        settle=_settle,
     )
+
+
+def renewed_toggle(blocks: Sequence[dict[str, Any]], button: list) -> list[dict[str, Any]]:
+    """Return ``blocks`` with their Park all jobs or Resume jobs button replaced by ``button``."""
+    renewed = [
+        {
+            **block,
+            "elements": [
+                element
+                for element in block.get("elements") or ()
+                if element.get("action_id") not in _TOGGLE
+            ],
+        }
+        if block.get("type") == "actions"
+        else dict(block)
+        for block in blocks
+    ]
+    for index, block in enumerate(renewed):
+        if block.get("type") == "actions":
+            renewed[index] = {**block, "elements": [*block["elements"], *button]}
+            return renewed
+    return [*renewed, *actions_block(button)]
 
 
 def _toggled(
@@ -501,8 +546,18 @@ def _toggled(
     return [*moved, *actions_block(button)]
 
 
+@dataclass(frozen=True)
+class JobsOperator:
+    """Who pauses or resumes a tenant's jobs, from a Slack click or an operator command."""
+
+    actor: str
+    actor_type: str
+    basis: str
+    alert_id: str = ""
+
+
 class TenantJobs:
-    """Take a tenant's Park all jobs or Resume jobs click on a period budget alert."""
+    """Pause or resume a tenant's jobs, from a period budget alert click or a command."""
 
     def __init__(
         self,
@@ -525,30 +580,69 @@ class TenantJobs:
     async def act(self, request: AlertRequest) -> AlertOutcome:
         if request.admin or request.subject != TENANT_JOBS_ALERT or request.action not in _TOGGLE:
             return AlertOutcome(refusal=Refusal.NOT_PERMITTED)
-        at = self._clock()
+        if request.refresh:
+            return await self._renew(request)
+        operator = JobsOperator(request.actor, request.actor_type, request.basis, request.alert_id)
         if request.action == PAUSE_JOBS:
-            pause, created = await self._pauses.pause(self._tenant, request.actor, at)
-            if not created:
-                return AlertOutcome(
-                    reply=f"Jobs are already parked by {actor_words(pause.paused_by)}."
-                )
-            await self._record(request, TENANT_JOBS_PAUSED, "paused")
-            await self._edit_post(request, PostState.JOBS_PAUSED, at)
-            return AlertOutcome(
-                reply=f"Jobs parked by {actor_words(request.actor)}. Intake defers every ticket "
-                "and running runs finish. Press Resume jobs to start intake again.",
-                applied=True,
-            )
-        cleared = await self._pauses.clear(self._tenant, request.actor, at)
+            outcome = await self.pause_jobs(operator)
+            state = PostState.JOBS_PAUSED
+        else:
+            outcome = await self.resume_jobs(operator)
+            state = PostState.JOBS_RESUMED
+        if outcome.applied:
+            await self._edit_post(request, state, self._clock())
+        return outcome
+
+    async def pause_jobs(self, operator: JobsOperator) -> AlertOutcome:
+        """Record a pause for the tenant, so intake defers every ticket until it is cleared."""
+        pause, created = await self._pauses.pause(self._tenant, operator.actor, self._clock())
+        if not created:
+            return AlertOutcome(reply=f"Jobs are already parked by {actor_words(pause.paused_by)}.")
+        await self._record(operator, TENANT_JOBS_PAUSED, "paused")
+        return AlertOutcome(
+            reply=f"Jobs parked by {actor_words(operator.actor)}. Intake defers every ticket "
+            "and running runs finish. Press Resume jobs to start intake again.",
+            applied=True,
+        )
+
+    async def resume_jobs(self, operator: JobsOperator) -> AlertOutcome:
+        """Clear the tenant's pause and start intake again."""
+        cleared = await self._pauses.clear(self._tenant, operator.actor, self._clock())
         if cleared is None:
             return AlertOutcome(reply="Jobs are not parked.")
-        await self._record(request, TENANT_JOBS_RESUMED, "resumed")
-        await self._edit_post(request, PostState.JOBS_RESUMED, at)
+        await self._record(operator, TENANT_JOBS_RESUMED, "resumed")
         if self._trigger_intake is not None:
             await self._trigger_intake()
         return AlertOutcome(
-            reply=f"Jobs resumed by {actor_words(request.actor)}. Intake starts again.",
+            reply=f"Jobs resumed by {actor_words(operator.actor)}. Intake starts again.",
             applied=True,
+        )
+
+    async def _renew(self, request: AlertRequest) -> AlertOutcome:
+        """Put a freshly signed toggle for the tenant's pause state on the clicked post.
+
+        A pause outlasts the button lifetime, so its Resume jobs button would otherwise expire
+        with the jobs still parked.
+        """
+        if not request.message_ts or not request.message_blocks:
+            return AlertOutcome(refusal=Refusal.EXPIRED)
+        at = self._clock()
+        paused = await self._pauses.active(self._tenant) is not None
+        action = RESUME_JOBS if paused else PAUSE_JOBS
+        context = alert_context(
+            self._settings,
+            alert_ref(TENANT_JOBS_ALERT, request.alert_id),
+            issued_at=int(at.timestamp()),
+        )
+        await self._posts.update(
+            SlackPostRef(request.channel, request.message_ts),
+            text=PERIOD_BUDGET_ALERT_TITLE,
+            blocks=renewed_toggle(request.message_blocks, alert_buttons(context, (action,))),
+        )
+        state = "parked, so press Resume jobs to start intake" if paused else "running"
+        return AlertOutcome(
+            reply=f"These buttons expired. Jobs are {state}, and the renewed button on this "
+            "message is signed until it expires again."
         )
 
     async def _edit_post(self, request: AlertRequest, state: PostState, at: datetime) -> None:
@@ -567,20 +661,20 @@ class TenantJobs:
             blocks=_toggled(request.message_blocks, state, request.actor, at, button),
         )
 
-    async def _record(self, request: AlertRequest, event: str, decision: str) -> None:
+    async def _record(self, operator: JobsOperator, event: str, decision: str) -> None:
         await self._audit(
             AuditEvent(
                 event_id=f"{self._tenant}:{event}:{uuid.uuid4().hex}",
                 task_id="",
-                execution_id=f"tenant:{self._tenant}"[:64],
+                execution_id=f"tenant:{self._tenant}",
                 event_type=event,
                 decision=decision,
-                actor_type=request.actor_type,
-                actor_id=request.actor[:128],
+                actor_type=operator.actor_type,
+                actor_id=operator.actor,
                 correlation_ids={
                     "tenant": self._tenant,
-                    "alert": request.alert_id,
-                    "basis": request.basis,
+                    "alert": operator.alert_id,
+                    "basis": operator.basis,
                 },
             )
         )
@@ -595,6 +689,7 @@ __all__ = [
     "PeriodBudget",
     "PostgresTenantPauses",
     "TenantHold",
+    "JobsOperator",
     "TenantJobs",
     "TenantPause",
     "build_tenant_hold",

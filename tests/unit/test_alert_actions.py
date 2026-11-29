@@ -522,3 +522,31 @@ async def test_an_acknowledgement_then_a_resolution_keeps_the_post_and_both_line
     assert line.startswith(f"Resolved by <@{APPROVER}> at ")
     assert line.endswith(". Fix done pressed.")
     assert "&lt;@" not in line and "slack:" not in line
+
+
+async def test_a_refresh_of_an_alert_other_than_tenant_jobs_is_refused_and_edits_nothing(
+    monkeypatch,
+):
+    from dataclasses import replace
+
+    from services.integration.slack.dispatcher import AlertRequest
+
+    world = _World(monkeypatch)
+    episode = await world.open_outage()
+    request = AlertRequest(
+        tenant="acme",
+        subject="model_path",
+        alert_id=episode,
+        action="acknowledge",
+        actor="slack:E1/U1",
+        user="U1",
+        basis="channel",
+        channel=CHANNEL,
+        message_ts="100.1",
+        message_blocks=(),
+    )
+
+    outcome = await world.dispatcher._alert_actions.act(replace(request, refresh=True))
+
+    assert outcome.refusal is Refusal.EXPIRED
+    assert world.edits == [] and world.posts.replies == []

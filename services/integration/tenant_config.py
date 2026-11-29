@@ -401,6 +401,32 @@ def _loaders(settings: Settings) -> list[tuple[str, Callable[[], object]]]:
     return loaders
 
 
+def _admin_channel_problems(settings: Settings) -> list[str]:
+    """Refuse a shared app channel that is the platform administrators' channel.
+
+    The shared app's click route decides every click in the admin channel under the
+    administrator approvers, so a tenant posting there would hand its decisions to them.
+    """
+    from services.orchestration.escalation import SHARED_APP, load_escalation_config
+    from services.orchestration.platform_escalation import process_admin_destination
+
+    if not _present("escalation"):
+        return []
+    try:
+        slack = load_escalation_config(settings).slack
+    except ConfigError, ValueError, KeyError, TypeError:
+        return []
+    if slack is None or slack.app != SHARED_APP:
+        return []
+    destination = process_admin_destination()
+    if destination is None or destination.slack_channel.upper() != slack.channel.strip().upper():
+        return []
+    return [
+        f"escalation.yaml: slack.channel {slack.channel.strip()} is the platform administrators' "
+        "channel. Name a channel of the tenant's own."
+    ]
+
+
 def validate_bundle(directory: Path, settings: Settings) -> None:
     """Refuse a bundle whose effective config, its files over the platform defaults, is unusable.
 
@@ -430,6 +456,7 @@ def validate_bundle(directory: Path, settings: Settings) -> None:
             problems.extend(_required_content(settings))
         except (ConfigError, ValueError) as exc:
             problems.append(str(exc))
+        problems.extend(_admin_channel_problems(settings))
         for name, load in _loaders(settings):
             try:
                 load()

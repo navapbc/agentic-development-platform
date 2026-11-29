@@ -158,6 +158,9 @@ async def test_invoke_model_refuses_an_answer_cut_off_at_max_tokens(monkeypatch)
 
     assert raised.value.non_retryable
     assert raised.value.type == "ModelOutputTruncated"
+    assert "Raise PLAN_MAX_TOKENS in services/orchestration/temporal_workflows/review.py" in str(
+        raised.value
+    )
 
 
 @pytest.mark.asyncio
@@ -342,3 +345,13 @@ def test_review_gate_metadata_carries_usage():
     assert result.metadata["llm_calls"] == 1
     assert result.metadata["cost_usd"] == 0.25
     assert result.metadata["model_id"] == "bedrock/us.amazon.nova-lite-v1:0"
+
+
+def test_the_plan_stage_max_tokens_source_names_the_constant_the_plan_stage_sends() -> None:
+    from services.orchestration.temporal_activities.bedrock import STAGE_MAX_TOKENS_SOURCES
+    from services.orchestration.temporal_workflows import review
+
+    name, path = STAGE_MAX_TOKENS_SOURCES["plan"].split(" in ")
+
+    assert review.__file__.endswith(path)
+    assert getattr(review, name) == review.PLAN_MAX_TOKENS

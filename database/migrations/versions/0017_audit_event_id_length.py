@@ -32,6 +32,16 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    longest = (
+        op.get_bind()
+        .execute(sa.text("SELECT max(length(event_id)) FROM agent_platform.audit_events"))
+        .scalar()
+    )
+    if longest is not None and longest > 64:
+        raise RuntimeError(
+            f"audit_events holds an event_id of {longest} characters, which varchar(64) cannot "
+            "store. Audit events are append-only evidence, so this downgrade refuses to run."
+        )
     op.alter_column(
         "audit_events",
         "event_id",

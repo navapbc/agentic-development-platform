@@ -34,7 +34,7 @@ Restoring is manual. Recreate each database from `postgres.sql`, restore the Lan
 | 2.7 | Apply every entry under Breaking changes in the 0.3.0 section of the [changelog](../CHANGELOG.md) to the copied `.env` and `config/local`. Move the platform settings of `.env` to `config/local/platform.env` and the tenant's settings to `config/local/tenants/<tenant>.env`, move each tenant-only file of `config/local/` into `config/local/tenants/<tenant>/`, and delete `.env`. Copy `config/local/image_policy.yaml.example`, add the Slack settings and the tenant's `escalation.yaml` as section 4 describes, and run `uv sync --locked --all-extras` | `inv config-check` reports every file current |
 | 2.8 | Run the one-time Langfuse cleanup the README names, then `inv runtime-images`, `inv gate-engine-images`, and `inv temporal-upgrade` | The images are written to `config/local/platform.env`, and Temporal reports 1.32.2 |
 | 2.9 | `inv local-up` | Every service starts, and the tenant's activity worker logs that it installed its intake schedule |
-| 2.10 | `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d agent_platform -tAc "select version_num from agent_platform.alembic_version"` | `0022_model_path_post_blocks` |
+| 2.10 | `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d agent_platform -tAc "select version_num from agent_platform.alembic_version"` | `0025_claim_repo` |
 | 2.11 | `inv config-check` and `inv smoke-test` | Both pass |
 | 2.12 | `docker compose exec -T postgres psql -U "$POSTGRES_USER" -d agent_platform -tAc "select count(*) from agent_platform.executions where tenant is null"` | The two v0.2.1 executions, with no tenant |
 | 2.13 | Watch one intake cycle | Intake admits only the tickets meant to run, and none of the v0.2.1 tickets moved to Done |
@@ -48,7 +48,7 @@ Restoring is manual. Recreate each database from `postgres.sql`, restore the Lan
 | 3.2 | `mv config/local config-local.upgrade && git checkout -- config/local` | Only the committed templates remain in `config/local`, with no tenant folder or settings file |
 | 3.3 | Follow the README first-time setup from `config/local/platform.env.example`, the `config/local` templates, and the tenant templates `config/local/tenants/tenant.example` and `config/local/tenants/tenant.example.env`, then add the Slack settings and the tenant's `escalation.yaml` as section 4 describes | `inv config-check` reports every file current |
 | 3.4 | `inv local-up` | Every service starts |
-| 3.5 | Repeat 2.10 and 2.11 | `0022_model_path_post_blocks`, and both checks pass |
+| 3.5 | Repeat 2.10 and 2.11 | `0025_claim_repo`, and both checks pass |
 | 3.6 | Run the Slack flows in section 4 | Every flow gives its expected result |
 
 After the fresh run, remove `config-local.upgrade` and the `../adp-v021` worktree with `git worktree remove ../adp-v021`.

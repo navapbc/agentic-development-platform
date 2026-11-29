@@ -7,7 +7,7 @@ import json
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -168,8 +168,19 @@ def build_handler(
     return Handler
 
 
+_WORK_UNIT_FIELDS = frozenset(field.name for field in fields(WorkUnit))
+
+
 def _work_unit(payload: dict[str, Any]) -> WorkUnit:
-    data = dict(payload)
+    """Read a work unit, ignoring the fields a newer worker sends that this build does not know.
+
+    Workers and the coordination service roll out separately, so a worker of a newer build can
+    reach this service first.
+    """
+    unknown = sorted(set(payload) - _WORK_UNIT_FIELDS)
+    if unknown:
+        log.warning("ignoring work unit fields this build does not know: %s", ", ".join(unknown))
+    data = {key: value for key, value in payload.items() if key in _WORK_UNIT_FIELDS}
     data["file_impact"] = tuple(data.get("file_impact") or ())
     return WorkUnit(**data)
 

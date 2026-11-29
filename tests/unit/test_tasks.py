@@ -54,6 +54,8 @@ EXPECTED_TASKS = {
     "terraform-test",
     "workflow-status",
     "resume-parked",
+    "tenant-jobs",
+    "limit-grant",
     "durability-proof",
     "prune-worker-versions",
     "cbm-build",
@@ -322,7 +324,8 @@ def test_host_tasks_run_the_interpreter_that_runs_invoke(project):
 
 
 def test_no_host_task_invokes_a_bare_python(project):
-    source = Path(tasks_module.__file__).read_text(encoding="utf-8")
+    package = Path(tasks_module.__file__).parent
+    source = "".join(path.read_text(encoding="utf-8") for path in package.glob("*.py"))
 
     assert 'c.run("python ' not in source
     assert 'c.run(f"python ' not in source
@@ -450,7 +453,7 @@ class _TerraformContext(Context):
 
 
 def _pinned_terraform_version() -> str:
-    path = Path(tasks_module.__file__).parent / ".terraform-version"
+    path = Path(tasks_module.__file__).parent.parent / ".terraform-version"
     return path.read_text(encoding="utf-8").strip()
 
 
@@ -499,7 +502,7 @@ def test_terraform_test_points_past_a_shadowing_binary_when_no_override_is_set(m
 
 
 def test_ci_installs_the_pinned_terraform_version():
-    workflow = Path(tasks_module.__file__).parent / ".github" / "workflows" / "ci.yml"
+    workflow = Path(tasks_module.__file__).parent.parent / ".github" / "workflows" / "ci.yml"
 
     assert f'terraform_version: "{_pinned_terraform_version()}"' in workflow.read_text(
         encoding="utf-8"
@@ -512,7 +515,7 @@ def test_terraform_test_runs_every_module_on_the_pinned_version():
     tasks_module.terraform_test(context)
 
     modules = tasks_module._terraform_modules(
-        str(Path(tasks_module.__file__).parent / "infra" / "terraform")
+        str(Path(tasks_module.__file__).parent.parent / "infra" / "terraform")
     )
     assert context.commands[0] == "terraform version -json"
     assert context.commands[1:] == [
@@ -537,7 +540,7 @@ def test_go_modules_finds_each_module_and_skips_vendored_copies(tmp_path):
 
 
 def test_ci_tests_go_with_the_version_the_images_build_with():
-    root = Path(tasks_module.__file__).parent
+    root = Path(tasks_module.__file__).parent.parent
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     pinned = re.search(r'go-version: "(\d+\.\d+)\.\d+"', workflow).group(1)
     builders = {
@@ -565,7 +568,7 @@ def test_go_test_vets_and_tests_every_module():
 
     tasks_module.go_test(context)
 
-    modules = tasks_module._go_modules(str(Path(tasks_module.__file__).parent / "docker"))
+    modules = tasks_module._go_modules(str(Path(tasks_module.__file__).parent.parent / "docker"))
     assert modules and context.commands[0] == "go version"
     assert [command for command in context.commands if "go test" in command] == [
         f"cd {module} && go vet ./... && go test ./..." for module in modules
@@ -654,3 +657,46 @@ def test_deployment_validate_refuses_no_scope_or_two(options):
         tasks_module.deployment_validate(context, **options)
 
     assert context.commands == []
+
+
+def test_tenant_jobs_pauses_or_resumes_in_the_activity_worker(project):
+    pause, resume = _RecordingContext(), _RecordingContext()
+
+    tasks_module.tenant_jobs(pause, pause=True)
+    tasks_module.tenant_jobs(resume, resume=True, local=True)
+
+    assert pause.commands == [_in_activity_worker("python -m scripts.tenant_jobs --pause")]
+    assert resume.commands == [f"{tasks_module.HOST_PYTHON} -m scripts.tenant_jobs --resume"]
+    with pytest.raises(Exit):
+        tasks_module.tenant_jobs(_RecordingContext())
+
+
+def test_limit_grant_passes_a_request_or_a_decision_to_the_activity_worker(project):
+    request, approve = _RecordingContext(), _RecordingContext()
+
+    tasks_module.limit_grant(
+        request,
+        request=True,
+        limit="IMPLEMENTATION_MAX_COST_USD",
+        amount="1",
+        execution_id="intake-1",
+        usage="3.9",
+    )
+    tasks_module.limit_grant(approve, approve=True, request_id="req-1")
+
+    assert request.commands == [
+        _in_activity_worker(
+            "python -m scripts.limit_grant --request --limit IMPLEMENTATION_MAX_COST_USD "
+            "--amount 1.0 --execution-id intake-1 --usage 3.9"
+        )
+    ]
+    assert approve.commands == [
+        _in_activity_worker("python -m scripts.limit_grant --approve --request-id req-1")
+    ]
+    with pytest.raises(Exit):
+        tasks_module.limit_grant(_RecordingContext(), approve=True, deny=True)
+
+
+def test_the_python_guard_reads_the_version_file_of_the_repository_root():
+    with pytest.raises(SystemExit, match=r"\.python-version requires"):
+        tasks_module.require_pinned_python(running=(3, 0))

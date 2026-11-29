@@ -132,7 +132,7 @@ async def _regenerate(
     settings,
 ) -> tuple[list[str], str]:
     """Run the lock command in each directory, returning the lockfiles written and any failure."""
-    from services.orchestration.notifications import bounded_detail
+    from services.orchestration.detail_text import bounded_detail
     from services.orchestration.temporal_activities.checks import _clean_checkout
 
     checkout = tempfile.mkdtemp(prefix="lock-")

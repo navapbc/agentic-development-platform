@@ -422,6 +422,11 @@ class PostingService:
             )
         if self._snapshot.channel_tenant(channel) != tenant:
             raise _Refused(403, "the tenant does not hold its channel", error="channel_not_held")
+        destination = self._admin()
+        if destination is not None and destination.slack_channel.upper() == channel.upper():
+            raise _Refused(
+                403, "the tenant's channel is the platform admin channel", error="admin_channel"
+            )
         return channel
 
     def read_group(

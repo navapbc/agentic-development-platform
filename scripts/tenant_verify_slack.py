@@ -33,7 +33,7 @@ from scripts.tenant_verify_aws import (
 
 LEAF_DAYS = 30
 PROTOCOL_DENY = "DenyBundleUploadsWithoutTheClaimsProtocolTag"
-PUBLISHER_TAG = "aws:PrincipalTag/tenant-config-publisher"
+PUBLISHER_TAG_KEY = "tenant-config-publisher"
 SAMPLE_CHANNEL = "C0TENANTVERIFY"
 MATCHES = "matches"
 
@@ -83,21 +83,28 @@ def claims_checks(deployment: Deployment, aws: Aws) -> list[Check]:
             checks.append(skipped("claims", subject, "publisher", "the tenant has no publisher"))
             continue
         publisher = Principal(f"{tenant.name} publisher", publisher_arn)
-        tagged = {PUBLISHER_TAG: (tenant.name, "string")}
-        own = bucket.request("s3:DeleteObject", f"{markers}{tenant.name}", **tagged)
+        try:
+            publisher_tag = aws.role_tags(publisher_arn).get(PUBLISHER_TAG_KEY, "")
+        except CommandError as exc:
+            checks.append(failed("claims", subject, "publisher tag", tenant.name, str(exc)))
+            continue
+        checks.append(
+            compare("claims", subject, f"{PUBLISHER_TAG_KEY} tag", tenant.name, publisher_tag)
+        )
+        own = bucket.request("s3:DeleteObject", f"{markers}{tenant.name}")
         checks += simulated(aws, subject, own, [(publisher, ALLOWED)], group="claims")
         for other in deployment.others(tenant.name):
-            foreign = bucket.request("s3:DeleteObject", f"{markers}{other.name}", **tagged)
+            foreign = bucket.request("s3:DeleteObject", f"{markers}{other.name}")
             checks += simulated(aws, subject, foreign, [(publisher, DENIED)], group="claims")
         upload = f"{bucket.bucket_arn}/tenants/{tenant.name}/escalation.yaml"
         if enforced:
             protocol_tag = {f"s3:RequestObjectTag/{tag_key}": (tag_value, "string")}
-            untagged = bucket.request("s3:PutObject", upload, **tagged)
-            with_tag = bucket.request("s3:PutObject", upload, **tagged, **protocol_tag)
+            untagged = bucket.request("s3:PutObject", upload)
+            with_tag = bucket.request("s3:PutObject", upload, **protocol_tag)
             checks += simulated(
                 aws, f"{subject} untagged", untagged, [(publisher, DENIED)], group="claims"
             )
-            tagging = bucket.request("s3:PutObjectTagging", upload, **tagged, **protocol_tag)
+            tagging = bucket.request("s3:PutObjectTagging", upload, **protocol_tag)
             checks += simulated(
                 aws, f"{subject} tagged", with_tag, [(publisher, ALLOWED)], group="claims"
             )

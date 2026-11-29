@@ -188,25 +188,20 @@ def _is_conflict(exc: RPCError) -> bool:
     return "conflict token" in str(exc).lower()
 
 
-async def pinned_executions(
-    client: Client, deployment_name: str, build_id: str, limit: int = 20
-) -> list[str]:
-    """Return the ids of the running executions pinned to one deployment version.
+async def pinned_executions(client: Client, deployment_name: str, build_id: str) -> list[str]:
+    """Return the ids of every running execution pinned to one deployment version.
 
     Stopping that version's workers leaves each of these with nowhere to run its next workflow
-    task, so the caller can report them before it replaces the workers.
+    task, so the caller can report them before it replaces the workers. The list is complete,
+    because a settle check compares two lists and two partial lists can differ in which
+    executions they hold.
     """
     query = (
         'ExecutionStatus = "Running" '
         'AND TemporalWorkflowVersioningBehavior = "Pinned" '
         f'AND TemporalWorkerDeploymentVersion = "{deployment_name}:{build_id}"'
     )
-    stranded: list[str] = []
-    async for execution in client.list_workflows(query):
-        stranded.append(execution.id)
-        if len(stranded) >= limit:
-            break
-    return stranded
+    return [execution.id async for execution in client.list_workflows(query)]
 
 
 def _pinned_build(description) -> str:
@@ -224,6 +219,10 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
     Only a process on the deployment's current build repins, so the replay checks the code that
     then runs the execution. A run whose history this build cannot replay, because a change since
     its build is not guarded by a patch, stays on its build, which its drain slot keeps serving.
+    So does a run with an activity or child workflow in flight, whose history keeps growing on
+    its build, and a run whose history grew while the replay ran, which the replay did not see.
+    The description that shows both comes from the server, so a run whose build no longer polls
+    can still move.
     """
     from temporalio.worker import Replayer
 
@@ -235,9 +234,17 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
     if not current or current != settings.agent_build_id:
         return False
     handle = client.get_workflow_handle(workflow_id)
-    pinned = _pinned_build(await handle.describe())
+    described = await handle.describe()
+    pinned = _pinned_build(described)
     if not pinned or not is_newer_build(current, pinned):
         return False
+    raw = described.raw_description
+    if raw.pending_activities or raw.pending_children:
+        log.info(
+            "%s stays on build %s, because it is running rather than parked", workflow_id, pinned
+        )
+        return False
+    length = raw.workflow_execution_info.history_length
     replayer = Replayer(workflows=WORKFLOWS, workflow_runner=workflow_runner())
     replayed = await replayer.replay_workflow(
         await handle.fetch_history(), raise_on_replay_failure=False
@@ -249,6 +256,11 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
             pinned,
             current,
             replayed.replay_failure,
+        )
+        return False
+    if (await handle.describe()).raw_description.workflow_execution_info.history_length != length:
+        log.info(
+            "%s stays on build %s, because its history grew during the replay", workflow_id, pinned
         )
         return False
     await move_to_current_version(client, settings, workflow_id)

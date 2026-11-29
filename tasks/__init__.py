@@ -9,7 +9,7 @@ import os
 import shlex
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -18,16 +18,21 @@ from scripts.build_id import recorded_build_id, resolve_build_id
 from scripts.env_file import PLATFORM_ENV_FILE
 from services import process
 
+from tasks._host import HOST_PYTHON, _aws_env, _optional_flags, _tenant
+from tasks.local_renew import local_renew, local_renew_install, local_renew_uninstall
+from tasks.tenant_config import tenant_config_claims, tenant_config_publish, tenant_config_validate
+
 COMPOSE = f"docker compose --env-file {PLATFORM_ENV_FILE.as_posix()}"
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 # A task that runs on the host must use the interpreter running invoke. A bare `python` resolves
 # to whatever the operator's PATH offers, which on a machine with a system or pyenv Python has
 # none of the project's dependencies and fails on an import rather than on a missing interpreter.
-HOST_PYTHON = shlex.quote(sys.executable)
-
-
 def require_pinned_python(
-    version_file: str = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".python-version"),
+    version_file: str = os.path.join(_REPO_ROOT, ".python-version"),
     running: tuple[int, int] = (sys.version_info.major, sys.version_info.minor),
 ) -> None:
     """Refuse to run on an interpreter older than the one .python-version names."""
@@ -116,19 +121,6 @@ def _on_host(command: str) -> str:
     if command == "python" or command.startswith("python "):
         return HOST_PYTHON + command[len("python") :]
     return command
-
-
-def _tenant(requested: str = "") -> str:
-    """Return the tenant a host task acts on, the one --tenant names or else the one local tenant.
-
-    With two or more local tenants, a task without --tenant is refused.
-    """
-    from scripts.local_tenants import TenantLayoutError, select_tenant
-
-    try:
-        return select_tenant(requested)
-    except TenantLayoutError as exc:
-        raise Exit(str(exc)) from exc
 
 
 def _tenant_env(requested: str = "") -> dict[str, str]:
@@ -286,32 +278,6 @@ def aws_login(c):
     c.run(f"{HOST_PYTHON} -m scripts.aws_login", pty=True)
 
 
-@task(
-    help={
-        "watch": "Check every interval until stopped, as the launchd agent does.",
-        "interval": "Seconds between checks under --watch, 60 by default.",
-    }
-)
-def local_renew(c, watch=False, interval=60):
-    """Renew a static-key AWS session near expiry and start the Bedrock tunnel when it stopped."""
-    if watch:
-        c.run(f"{HOST_PYTHON} -m scripts.local_renew watch --interval {int(interval)}")
-    else:
-        c.run(f"{HOST_PYTHON} -m scripts.local_renew run")
-
-
-@task(help={"interval": "Seconds between checks of the agent, 60 by default."})
-def local_renew_install(c, interval=60):
-    """Install a macOS launchd agent that keeps inv local-renew --watch running."""
-    c.run(f"{HOST_PYTHON} -m scripts.local_renew install --interval {int(interval)}")
-
-
-@task
-def local_renew_uninstall(c):
-    """Unload and remove the launchd agent that runs inv local-renew --watch."""
-    c.run(f"{HOST_PYTHON} -m scripts.local_renew uninstall")
-
-
 def _local_tenants() -> list[str]:
     from scripts.local_tenants import TenantLayoutError, local_tenant_names
 
@@ -351,91 +317,6 @@ def runtime_images(c):
     """Build the catalog, builder, and scanner images for the local cluster and write digests."""
     _start_local_registry(c)
     c.run(f"{HOST_PYTHON} -m scripts.runtime_images", pty=True)
-
-
-def _tenant_config_flags(tenant: str, bundle_dir: str, extra: dict[str, str]) -> str:
-    flags = f" --tenant {shlex.quote(tenant)}" if tenant else ""
-    flags += f" --dir {shlex.quote(bundle_dir)}" if bundle_dir else ""
-    return flags + _optional_flags(extra)
-
-
-def _optional_flags(pairs: Mapping[str, str]) -> str:
-    return "".join(f" --{name} {shlex.quote(value)}" for name, value in pairs.items() if value)
-
-
-@task(
-    help={
-        "tenant": "Tenant name. It may be omitted only when one local tenant exists.",
-        "bundle_dir": "Bundle directory (default config/local/tenants/<tenant>).",
-        "bucket": "Tenant config bucket the claims probe lists (default TENANT_CONFIG_BUCKET).",
-        "platform_dir": "Platform config directory whose replaceable files the bundle may omit.",
-    }
-)
-def tenant_config_validate(c, tenant="", bundle_dir="", bucket="", platform_dir=""):
-    """Validate a tenant config bundle against the platform config."""
-    from scripts.config import get_settings
-
-    flags = _tenant_config_flags(
-        tenant or _tenant(), bundle_dir, {"bucket": bucket, "platform-dir": platform_dir}
-    )
-    c.run(
-        f"{HOST_PYTHON} -m scripts.tenant_config validate{flags}",
-        pty=True,
-        env=_aws_env(get_settings()),
-    )
-
-
-@task(
-    help={
-        "tenant": "Tenant name. It may be omitted only when one local tenant exists.",
-        "bundle_dir": "Bundle directory (default config/local/tenants/<tenant>).",
-        "bucket": "Tenant config bucket (default TENANT_CONFIG_BUCKET).",
-        "platform_dir": "Platform config directory whose replaceable files the bundle may omit.",
-    }
-)
-def tenant_config_publish(c, tenant="", bundle_dir="", bucket="", platform_dir=""):
-    """Validate a tenant config bundle and publish it to the tenant config bucket."""
-    from scripts.config import get_settings
-
-    flags = _tenant_config_flags(
-        tenant or _tenant(), bundle_dir, {"bucket": bucket, "platform-dir": platform_dir}
-    )
-    c.run(
-        f"{HOST_PYTHON} -m scripts.tenant_config publish{flags}",
-        pty=True,
-        env=_aws_env(get_settings()),
-    )
-
-
-@task(
-    help={
-        "command": "backfill, report, release, or sweep.",
-        "tenant": "Tenant whose claim release removes, for release.",
-        "kind": (
-            "Claim kind, slack-channel, slack-own-channel, slack-app, jira-project, or "
-            "registry-username."
-        ),
-        "value": "Claim value, a Slack ID, or a Jira site, project key, and intake label.",
-        "bucket": "Tenant config bucket (default TENANT_CONFIG_BUCKET).",
-        "platform_dir": "Platform config directory whose replaceable files the bundles may omit.",
-    }
-)
-def tenant_config_claims(c, command, tenant="", kind="", value="", bucket="", platform_dir=""):
-    """Backfill, report, release, or sweep the claims of published tenant bundles, as an admin."""
-    from scripts.config import get_settings
-
-    if command not in ("backfill", "report", "release", "sweep"):
-        raise SystemExit("command must be backfill, report, release, or sweep")
-    flags = _tenant_config_flags(
-        tenant,
-        "",
-        {"kind": kind, "value": value, "bucket": bucket, "platform-dir": platform_dir},
-    )
-    c.run(
-        f"{HOST_PYTHON} -m scripts.tenant_config claims-{command}{flags}",
-        pty=True,
-        env=_aws_env(get_settings()),
-    )
 
 
 @task(help={"repo": "Fetch only this repository.", "tenant": _TENANT_HELP})
@@ -869,7 +750,7 @@ def _rebar_gate_env() -> dict[str, str]:
     locates `tasks.py` by walking up from the caller and then runs the command in the caller's
     directory.
     """
-    root = os.path.dirname(os.path.abspath(__file__))
+    root = _REPO_ROOT
     return {"REBAR_LLM_CONFIG_FILE": os.path.join(root, "config", "platform", "rebar-review.toml")}
 
 
@@ -1053,7 +934,7 @@ def _go_modules(root: str) -> list[str]:
 @task
 def go_test(c):
     """Check formatting, vet, and test every Go module under docker/."""
-    repo_root = os.path.dirname(os.path.abspath(__file__))
+    repo_root = _REPO_ROOT
     if not c.run("go version", hide=True, warn=True).ok:
         raise Exit("go is not on PATH. Install the Go version .github/workflows/ci.yml pins.")
     for module in _go_modules(os.path.join(repo_root, "docker")):
@@ -1084,7 +965,7 @@ def _terraform_modules(root: str) -> list[str]:
 @task
 def terraform_test(c):
     """Run terraform test in each module under infra/terraform that has a tests directory."""
-    repo_root = os.path.dirname(os.path.abspath(__file__))
+    repo_root = _REPO_ROOT
     with open(os.path.join(repo_root, ".terraform-version"), encoding="utf-8") as handle:
         pinned = handle.read().strip()
     result = c.run("terraform version -json", hide=True, warn=True)
@@ -1279,21 +1160,6 @@ def image_scan(c, image, arch="arm64", exceptions=""):
     flags += f" --arch {shlex.quote(arch)}"
     flags += f" --exceptions {shlex.quote(exceptions)}" if exceptions else ""
     c.run(f"{HOST_PYTHON} -m scripts.image_scan{flags}", pty=True, env=_aws_env(get_settings()))
-
-
-def _aws_env(settings) -> dict[str, str]:
-    """Sign with the configured profile, unless the environment already holds credentials.
-
-    A CI job receives role credentials in the environment, and naming a profile the runner
-    does not define would make the SDK refuse to start.
-    """
-    env = {"AWS_REGION": settings.aws_region}
-    if not any(os.environ.get(name) for name in _AWS_CREDENTIAL_VARIABLES):
-        env["AWS_PROFILE"] = settings.aws_profile
-    return env
-
-
-_AWS_CREDENTIAL_VARIABLES = ("AWS_ACCESS_KEY_ID", "AWS_WEB_IDENTITY_TOKEN_FILE")
 
 
 def _profile_env(settings) -> dict[str, str]:
@@ -1695,6 +1561,68 @@ def index_repo(c, repo, commit="", local=False, tenant="", context=""):
 
 @task(
     help={
+        "pause": "Park all of the tenant's jobs, so intake defers every ticket.",
+        "resume": "Resume the tenant's jobs and start intake again.",
+        "local": "Run on the host instead of the activity worker pod.",
+        "tenant": _TENANT_HELP,
+        "context": _CONTEXT_HELP,
+    }
+)
+def tenant_jobs(c, pause=False, resume=False, local=False, tenant="", context=""):
+    """Pause or resume a tenant's jobs, as Park all jobs and Resume jobs do in Slack."""
+    if pause == resume:
+        raise Exit("pass exactly one of --pause or --resume")
+    flag = "--pause" if pause else "--resume"
+    _run_scripted(
+        c, f"python -m scripts.tenant_jobs {flag}", local=local, tenant=tenant, context=context
+    )
+
+
+@task(
+    help={
+        "request": "Request a limit increase.",
+        "approve": "Approve the pending request --request-id names.",
+        "deny": "Deny the pending request --request-id names.",
+        "limit": "The limit to raise with --request, for example IMPLEMENTATION_MAX_COST_USD.",
+        "amount": "How much more of the limit to request.",
+        "execution_id": "The run a run limit raises.",
+        "usage": "The run's usage of a run limit, shown to the administrators.",
+        "request_id": "The request ID the administrators' alert names.",
+        "local": "Run on the host instead of the activity worker pod.",
+        "tenant": _TENANT_HELP,
+        "context": _CONTEXT_HELP,
+    }
+)
+def limit_grant(
+    c,
+    request=False,
+    approve=False,
+    deny=False,
+    limit="",
+    amount=0.0,
+    execution_id="",
+    usage="",
+    request_id="",
+    local=False,
+    tenant="",
+    context="",
+):
+    """Request a limit increase, or approve or deny one, as the Slack limit buttons do."""
+    if [request, approve, deny].count(True) != 1:
+        raise Exit("pass exactly one of --request, --approve, or --deny")
+    if request:
+        flags = f"--request --limit {shlex.quote(limit)} --amount {float(amount)}"
+        flags += f" --execution-id {shlex.quote(execution_id)}" if execution_id else ""
+        flags += f" --usage {float(usage)}" if usage != "" else ""
+    else:
+        flags = f"{'--approve' if approve else '--deny'} --request-id {shlex.quote(request_id)}"
+    _run_scripted(
+        c, f"python -m scripts.limit_grant {flags}", local=local, tenant=tenant, context=context
+    )
+
+
+@task(
+    help={
         "issue": "Jira issue key parked for human repair, for example ADSER-24.",
         "retry": "Re-run CI and repair on the current branch head.",
         "abandon": (
@@ -2021,6 +1949,8 @@ for _t in (
     ci,
     workflow_status,
     resume_parked,
+    tenant_jobs,
+    limit_grant,
     durability_proof,
     prune_worker_versions,
     sast,

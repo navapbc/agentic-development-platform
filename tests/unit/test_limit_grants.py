@@ -228,6 +228,7 @@ async def test_an_in_band_request_reaches_the_administrators_with_approve_and_de
         "*Requested:* 1",
         "*Band:* 1 per request, 4 per period",
         "*Requester:* Slack user UTENANT",
+        f"*Request ID:* `{outcome.request_id}`",
     ):
         assert line in text
     [actions] = [block for block in message.slack_blocks if block["type"] == "actions"]
@@ -261,6 +262,29 @@ async def test_a_request_above_the_run_period_band_is_refused(monkeypatch):
     assert within.accepted
     assert not over.accepted
     assert "period band of 4" in over.reply and "must change" in over.reply
+
+
+async def test_a_pending_request_counts_against_the_band_of_the_next_request(monkeypatch):
+    pending = [_grant(request_id=f"r{n}", amount=1.0, state=REQUESTED) for n in range(4)]
+    harness = _Harness(monkeypatch, pending)
+
+    over = await harness.request("IMPLEMENTATION_MAX_COST_USD", 1.0, execution_id="exec-1")
+
+    assert not over.accepted
+    assert "4 already granted or requested" in over.reply
+
+
+async def test_an_approval_that_would_overrun_the_band_is_refused_and_leaves_it_pending():
+    granted = [_grant(request_id=f"r{n}", amount=1.0) for n in range(4)]
+    store = InMemoryLimitGrants([*granted, _grant(request_id="late", state=REQUESTED)])
+    audits: list[Any] = []
+
+    outcome = await _decisions(store, audits, RecordingPosts()).act(_click("late", GRANT_LIMIT))
+
+    assert not outcome.applied
+    assert "period band of 4" in outcome.reply and "Deny this request" in outcome.reply
+    assert store.rows["late"].state == REQUESTED
+    assert audits == []
 
 
 async def test_a_request_above_the_budget_period_band_is_refused(monkeypatch):
@@ -304,7 +328,9 @@ def _decisions(store: InMemoryLimitGrants, audits: list[Any], posts: RecordingPo
     async def audit(event: Any) -> None:
         audits.append(event)
 
-    return LimitGrantDecisions(store=store, audit=audit, posts=posts, clock=lambda: NOW)
+    return LimitGrantDecisions(
+        settings=_settings(), store=store, audit=audit, posts=posts, clock=lambda: NOW
+    )
 
 
 @pytest.mark.parametrize(
@@ -377,7 +403,12 @@ async def test_a_grant_resumes_the_parked_run_and_a_deny_leaves_it_parked(action
         return None
 
     decisions = LimitGrantDecisions(
-        store=store, audit=audit, posts=RecordingPosts(), resume=resume, clock=lambda: NOW
+        settings=_settings(),
+        store=store,
+        audit=audit,
+        posts=RecordingPosts(),
+        resume=resume,
+        clock=lambda: NOW,
     )
     outcome = await decisions.act(_click("req-1", action))
 
@@ -402,7 +433,12 @@ async def test_a_grant_whose_resume_failed_keeps_its_post_until_a_second_click_r
         return None
 
     decisions = LimitGrantDecisions(
-        store=store, audit=audit, posts=posts, resume=resume, clock=lambda: NOW
+        settings=_settings(),
+        store=store,
+        audit=audit,
+        posts=posts,
+        resume=resume,
+        clock=lambda: NOW,
     )
 
     failed = await decisions.act(_click("req-1", GRANT_LIMIT))
@@ -492,8 +528,9 @@ async def test_request_increase_offers_only_amounts_inside_the_band(monkeypatch,
             (ACKNOWLEDGE, REQUEST_LIMIT),
         )
     for amount in offered:
+        fresh = _Harness(monkeypatch, prior)
         assert (
-            await harness.request("IMPLEMENTATION_MAX_COST_USD", amount, execution_id="exec-1")
+            await fresh.request("IMPLEMENTATION_MAX_COST_USD", amount, execution_id="exec-1")
         ).accepted
 
 
@@ -541,7 +578,12 @@ async def test_a_grant_edits_the_tenant_post_replies_in_its_thread_and_resumes_t
         return None
 
     decisions = LimitGrantDecisions(
-        store=store, audit=audit, posts=posts, resume=resume, clock=lambda: NOW
+        settings=_settings(),
+        store=store,
+        audit=audit,
+        posts=posts,
+        resume=resume,
+        clock=lambda: NOW,
     )
     await decisions.act(_click("req-1", GRANT_LIMIT))
 
@@ -573,3 +615,30 @@ async def test_a_deny_keeps_abandon_on_the_tenant_post_and_tells_the_tenant_in_i
     [(replied, text)] = posts.replies
     assert replied == post
     assert "The run stays parked. Press Abandon to end it." in text
+
+
+async def test_an_operator_decision_edits_the_administrators_post_and_audits_the_operator():
+    from services.orchestration.limit_grants import GrantDecision
+
+    store = InMemoryLimitGrants(
+        [_grant(state=REQUESTED, admin_slack_ts="171.1", admin_slack_token="owner-1")]
+    )
+    audits: list[Any] = []
+    posts = RecordingPosts()
+
+    outcome = await _decisions(store, audits, posts).decide(
+        GrantDecision(
+            tenant="acme",
+            request_id="req-1",
+            state=DENIED,
+            actor="jrobinson",
+            actor_type="operator",
+            basis="command",
+        )
+    )
+
+    assert outcome.applied
+    [(post, _, _)] = posts.updates
+    assert (post.ts, post.admin, post.owner_token) == ("171.1", True, "owner-1")
+    [audit] = audits
+    assert (audit.actor_type, audit.actor_id) == ("operator", "jrobinson")

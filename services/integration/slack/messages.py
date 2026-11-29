@@ -35,8 +35,8 @@ from services.operator_remedy import (
     Remedy,
     StepKind,
 )
+from services.orchestration.detail_text import bounded_detail
 from services.orchestration.escalation import GATE_KIND, MINIMAL_CONTENT, REPAIR_KIND
-from services.orchestration.notifications import bounded_detail
 
 SECTION_TEXT_LIMIT = 3000
 """Slack refuses a message whose section text is longer than this."""

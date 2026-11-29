@@ -18,7 +18,7 @@ The function role does not depend on the service list, so a caller can name it i
 
 Each schedule invokes the function asynchronously with `{"Run": "sleep"}` or `{"Run": "wake"}` and the scheduler's context attributes. The function runs the first step of that run's plan and, when the step succeeds, invokes itself asynchronously with the same event, the next step number, and the run ID, which is the scheduler's execution ID. Each step therefore runs in its own invocation. The longest wait of a step is 540 seconds and the function times out at 600, so a step finishes within one invocation, and the run as a whole has no time limit. The last step counts the run as `Completed`. The function sets no reserved concurrency, because reserving any leaves an account whose concurrency quota is below 101 unable to create it, so two runs started together, such as a manual run during a scheduled one, run their steps side by side.
 
-Lambda delivers an asynchronous invocation at least once, so a step can run twice, and each handler is safe to repeat. The sleep records only the services and node groups that run, the wake removes each count and size it restores, a node group update starts only when the node group lacks the target size, `scale-down` keeps an annotation it finds, `scale-up` removes the annotation it restores, and the checks and the health wait only read.
+Lambda delivers an asynchronous invocation at least once, so a step can run twice, and each handler is safe to repeat. The sleep records only the services and node groups that run, the wake removes each count it restores and each node group size once its update succeeds, a node group update starts only when the node group lacks the target size, `scale-down` keeps an annotation it finds, `scale-up` removes the annotation it restores, and the checks and the health wait only read.
 
 ## Orchestration decision
 
@@ -54,7 +54,7 @@ The connection check reads `pg_stat_activity` in the `postgres` database through
 
 | Step | Handler | Effect |
 |---|---|---|
-| `ScaleUpNodeGroups` | `wake_node_groups` | Restores the recorded minimum and desired size of each node group in `node_group_arns` and waits up to 540 seconds for each scaling update to succeed. It runs first, so the nodes boot while the foundation services start and are ready before the deployments scale up. Only with `node_group_arns`. |
+| `ScaleUpNodeGroups` | `wake_node_groups` | Restores the recorded minimum and desired size of each node group in `node_group_arns` and waits up to 540 seconds for each scaling update to succeed. A size stays recorded until its update succeeds, so after a failed or unfinished update the next wake applies it again. It runs first, so the nodes boot while the foundation services start and are ready before the deployments scale up. Only with `node_group_arns`. |
 | `StartFoundationServices` | `wake` | Restores the recorded count of each service in `foundation_services` and waits up to `foundation_wait_seconds` for their tasks to run. |
 | `AwaitFoundationHealth` | `await_healthy` | Waits up to 540 seconds until each service in `health_checked_services` runs its desired count and every task reports `HEALTHY`. The Temporal server's container health check probes the frontend's HTTP API, so no worker starts before the frontend answers. Only with `health_checked_services`. |
 | `StartServices` | `wake` | Restores the recorded count of each service in `services`. |

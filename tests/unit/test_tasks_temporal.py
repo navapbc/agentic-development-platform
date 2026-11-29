@@ -108,7 +108,7 @@ def test_only_the_intermediate_releases_override_the_compose_builds():
 def test_the_target_matches_the_release_the_dockerfiles_build():
     from scripts.publish_temporal_images import source_version
 
-    root = Path(tasks_module.__file__).parent
+    root = Path(tasks_module.__file__).parent.parent
     for name in ("temporal.Dockerfile", "temporal-admin-tools.Dockerfile"):
         dockerfile = (root / "docker" / name).read_text(encoding="utf-8")
         assert source_version(dockerfile) == tasks_module.TEMPORAL_TARGET.version

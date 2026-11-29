@@ -245,6 +245,25 @@ def test_a_failed_node_group_update_fails_the_step_with_its_errors(scale) -> Non
         scale.sleep_node_groups(_node_group_events("platform"), None, eks, _Ssm())
 
 
+@pytest.mark.parametrize(("status", "raised"), [("Failed", RuntimeError), ("InProgress", None)])
+def test_a_node_group_wake_that_did_not_succeed_keeps_its_recorded_size(
+    scale, status, raised
+) -> None:
+    eks, ssm = _Eks({"platform": (0, 0)}, status=status), _Ssm()
+    ssm.value = json.dumps({NODE_GROUP.format("platform"): {"minSize": 1, "desiredSize": 3}})
+
+    if raised:
+        with pytest.raises(raised):
+            scale.wake_node_groups(_node_group_events("platform"), None, eks, ssm)
+    else:
+        result = scale.wake_node_groups(_node_group_events("platform"), None, eks, ssm)
+        assert result["still_updating"] == [NODE_GROUP.format("platform")]
+
+    assert json.loads(ssm.value) == {
+        NODE_GROUP.format("platform"): {"minSize": 1, "desiredSize": 3}
+    }
+
+
 DEPLOYER = {
     "Cluster": "arn:aws:ecs:us-east-1:111111111111:cluster/platform",
     "TaskFamily": "platform-eks-deployer",

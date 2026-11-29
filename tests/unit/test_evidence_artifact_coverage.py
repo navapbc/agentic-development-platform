@@ -299,3 +299,23 @@ async def test_a_keyed_decision_writes_one_decision_record_per_park(monkeypatch)
     assert [(body["actor_type"], body["actor_id"]) for body in audit_bodies] == [
         ("slack", "slack:E1/U1")
     ] * 3
+
+
+async def test_an_audit_event_is_written_with_identifiers_cut_to_their_columns(monkeypatch):
+    from dataclasses import replace
+
+    audit_bodies: list[dict] = []
+
+    async def _record_audit_object(body):
+        audit_bodies.append(body)
+
+    monkeypatch.setattr(persistence, "_get_engine", _AuditEngine)
+    monkeypatch.setattr("services.review.evidence.persist_audit_object", _record_audit_object)
+    event = replace(
+        _decision_event(1, park_key=None), execution_id="e" * 80, actor_id="slack:" + "u" * 200
+    )
+
+    await record_audit_event(event)
+
+    [body] = audit_bodies
+    assert (len(body["execution_id"]), len(body["actor_id"])) == (64, 128)

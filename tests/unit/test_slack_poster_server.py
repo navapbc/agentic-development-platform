@@ -410,6 +410,17 @@ def test_a_tenant_posts_updates_and_replies_to_its_own_admin_post_only():
         assert (foreign.status_code, foreign.json()) == (403, {"error": "post_not_owned"})
 
 
+def test_a_tenant_whose_channel_is_the_admin_channel_is_refused():
+    snapshot = _Snapshot(
+        settings={"adp": _settings(ADMIN_CHANNEL)}, channels={ADMIN_CHANNEL: "adp"}
+    )
+    for poster in _serve(snapshot, admin=AdminDestination(slack_channel=ADMIN_CHANNEL)):
+        refused = poster.post(body={"text": TEXT})
+
+        assert (refused.status_code, refused.json()) == (403, {"error": "admin_channel"})
+        assert poster.slack.posts == []
+
+
 def test_an_admin_post_update_after_a_posting_service_restart_is_served_with_its_token():
     for before in _admin_poster():
         owner = before.post(body={"text": TEXT, "audience": "admin"}).json()["owner_token"]

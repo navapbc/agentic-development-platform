@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any
 
 from services.orchestration.limit_grants import RUN_SCOPE, LimitGrant
-from services.orchestration.model_path_parks import ParkedRunFinder, resume_each, resume_park
+from services.orchestration.parks import ParkedRunFinder, resume_each, resume_park
 from services.orchestration.suspension import RESUME_LIMIT_PARK_UPDATE, SuspendReason
 
 GRANT_ACTOR_TYPE = "limit_grant"

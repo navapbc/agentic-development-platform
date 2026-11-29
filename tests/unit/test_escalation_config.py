@@ -428,3 +428,20 @@ def test_the_limit_counts_a_group_named_under_two_kinds_once(environment) -> Non
 
     assert slack is not None
     assert len(slack.approvers("gate").groups) == MAX_APPROVER_GROUPS
+
+
+@pytest.mark.parametrize(("admin_channel", "refused"), [("C0123456789", True), ("C0ADMIN", False)])
+def test_a_shared_app_tenant_may_not_name_the_admin_channel(
+    environment, tmp_path, admin_channel, refused
+) -> None:
+    (environment / "slack-shared-app.yaml").write_text(SHARED_APP)
+    (environment / "platform-escalation.yaml").write_text(
+        f"config_version: 1\nadministrators:\n  slack:\n    channel: {admin_channel}\n"
+    )
+    bundle = _bundle(tmp_path, {"escalation.yaml": SHARED_SLACK})
+
+    if refused:
+        with pytest.raises(ConfigError, match="C0123456789 is the platform administrators'"):
+            validate_bundle(bundle, _settings())
+    else:
+        validate_bundle(bundle, _settings())

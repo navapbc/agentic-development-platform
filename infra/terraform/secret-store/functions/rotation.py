@@ -378,6 +378,12 @@ def existing_databases(data_api: DataApi) -> frozenset[str]:
     return _names(data_api, "SELECT datname FROM pg_database")
 
 
+def _rotating(secrets_client: Any, arn: str) -> bool:
+    """Whether the secret holds an AWSPENDING version a rotation has not yet promoted."""
+    stages = secrets_client.describe_secret(SecretId=arn).get("VersionIdsToStages") or {}
+    return any(AWSPENDING in names and AWSCURRENT not in names for names in stages.values())
+
+
 def run_bootstrap(
     data_api: DataApi,
     secrets_client: Any,
@@ -386,6 +392,21 @@ def run_bootstrap(
     platform_database: str,
     platform_schema: str,
 ) -> dict[str, Any]:
+    """Create the service roles and databases and set each role's password to its AWSCURRENT.
+
+    A rotation between setSecret and finishSecret has already given the role its AWSPENDING
+    password, so the bootstrap refuses while any role secret is rotating rather than reset that
+    role to the password the rotation is about to retire.
+    """
+    rotating = sorted(
+        key for key, arn in role_secret_arns.items() if _rotating(secrets_client, arn)
+    )
+    if rotating:
+        raise RotationError(
+            f"A rotation is in progress on the {', '.join(rotating)} role secret, and the "
+            "bootstrap would reset each rotating password to its outgoing value. Run the "
+            "bootstrap again once the rotation finishes."
+        )
     credentials = {
         key: _secret_json(secrets_client, arn, AWSCURRENT) for key, arn in role_secret_arns.items()
     }

@@ -137,11 +137,8 @@ def test_every_model_budget_stop_is_a_known_repair_and_implementation_reason():
 def test_a_long_check_log_cannot_push_the_next_step_out_of_reach():
     """A check stage carries its CI log as the alert detail. Rendered whole it buries the one
     actionable sentence hundreds of lines down a Jira comment."""
-    from services.orchestration.notifications import (
-        DETAIL_LINE_LIMIT,
-        HumanInterventionAlert,
-        _intervention_message,
-    )
+    from services.orchestration.detail_text import DETAIL_LINE_LIMIT
+    from services.orchestration.notifications import HumanInterventionAlert, _intervention_message
 
     message = _intervention_message(
         HumanInterventionAlert(
@@ -166,7 +163,7 @@ def test_a_long_check_log_cannot_push_the_next_step_out_of_reach():
 
 def test_one_enormous_line_cannot_push_the_next_step_out_of_reach():
     """A line cap alone passes a six-line detail holding a single minified payload."""
-    from services.orchestration.notifications import DETAIL_CHAR_LIMIT, bounded_detail
+    from services.orchestration.detail_text import DETAIL_CHAR_LIMIT, bounded_detail
 
     bounded = bounded_detail("head\n" + "x" * 200_000 + "\ntail")
 
@@ -175,7 +172,7 @@ def test_one_enormous_line_cannot_push_the_next_step_out_of_reach():
 
 
 def test_a_short_detail_is_left_intact():
-    from services.orchestration.notifications import bounded_detail
+    from services.orchestration.detail_text import bounded_detail
 
     assert bounded_detail("one\ntwo") == "one\ntwo"
 
@@ -572,9 +569,10 @@ def _image_directories() -> set[str]:
 
 
 def test_every_deployed_command_uses_a_deployed_tool_and_a_module_the_image_carries():
-    """A deployed operator has no checkout, so ``inv`` and ``tasks.py`` are absent where they
-    read the alert. A worker command reaches the tenant's activity worker with ``kubectl exec``,
-    so its module has to ship in the platform image and accept the flags the remedy passes."""
+    """A deployed operator has no checkout, so ``inv`` and the ``tasks`` package are absent where
+    they read the alert. A worker command reaches the tenant's activity worker with
+    ``kubectl exec``, so its module has to ship in the platform image and accept the flags the
+    remedy passes."""
     copied = _image_directories()
     failures = []
     for name, text in _rendered(DeploymentPosture.DEPLOYED).items():
@@ -600,9 +598,10 @@ def test_every_deployed_command_uses_a_deployed_tool_and_a_module_the_image_carr
 
 
 def test_the_deployed_rendering_names_no_checkout_location():
-    """The settings files, `tasks.py`, and `config/local/` exist only in a platform checkout, and a
-    path into ADP's own source asks the operator to edit the platform rather than the deployment."""
-    checkout_only = re.compile(r"\.env\b|tasks\.py|\bconfig/|`inv |\b[a-z_]+(?:/[a-z_0-9]+)*\.py\b")
+    """The settings files, the `tasks` package, and `config/local/` exist only in a platform
+    checkout, and a path into ADP's own source asks the operator to edit the platform rather than
+    the deployment."""
+    checkout_only = re.compile(r"\.env\b|\btasks/|\bconfig/|`inv |\b[a-z_]+(?:/[a-z_0-9]+)*\.py\b")
     offenders = {
         name: checkout_only.findall(text)
         for name, text in _rendered(DeploymentPosture.DEPLOYED).items()

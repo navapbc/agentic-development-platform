@@ -56,6 +56,8 @@ RUN_SCOPE = "run"
 PERIOD_SCOPE = "period"
 REQUESTED = "requested"
 GRANTED = "granted"
+RESERVED_STATES = frozenset({REQUESTED, GRANTED})
+"""The states whose amounts count against the band, so pending requests cannot overrun it."""
 DENIED = "denied"
 
 RUN_LIMITS = {
@@ -346,7 +348,7 @@ class Band:
         )
 
     def options(
-        self, configured: float, already_granted: float, quantum: float
+        self, configured: float, already_reserved: float, quantum: float
     ) -> tuple[float, ...]:
         """Return the amounts Request increase offers, each a whole ``quantum`` inside the band.
 
@@ -355,23 +357,27 @@ class Band:
         """
         if configured <= 0:
             return ()
-        ceiling = min(self.step(configured), self.period(configured) - already_granted)
+        ceiling = min(self.step(configured), self.period(configured) - already_reserved)
         candidates = {configured * fraction for fraction in _OPTION_FRACTIONS} | {ceiling}
         amounts = {round(math.floor(c / quantum) * quantum, 2) for c in candidates if c > 0}
         return tuple(sorted(amount for amount in amounts if 0 < amount <= ceiling))
 
-    def refusal(self, configured: float, amount: float, already_granted: float) -> str:
-        """Return why ``amount`` falls outside the band, or an empty string inside it."""
+    def refusal(self, configured: float, amount: float, already_reserved: float) -> str:
+        """Return why ``amount`` falls outside the band, or an empty string inside it.
+
+        ``already_reserved`` is what the scope already holds, granted or still requested.
+        """
         if amount > self.step(configured):
             return (
                 f"The request of {_amount(amount)} exceeds the step band of "
                 f"{_amount(self.step(configured))}, {self.step_percent:g} percent of the "
                 "configured limit."
             )
-        if already_granted + amount > self.period(configured):
+        if already_reserved + amount > self.period(configured):
             return (
-                f"The request of {_amount(amount)} with {_amount(already_granted)} already "
-                f"granted exceeds the period band of {_amount(self.period(configured))}, "
+                f"The request of {_amount(amount)} with {_amount(already_reserved)} already "
+                f"granted or requested exceeds the period band of "
+                f"{_amount(self.period(configured))}, "
                 f"{self.period_percent:g} percent of the configured limit."
             )
         return ""
@@ -385,11 +391,11 @@ def _quantum(limit_name: str) -> float:
     return 0.01 if limit_name.endswith("_USD") else 1.0
 
 
-def _granted_to_run(grants: Sequence[LimitGrant], execution_id: str) -> float:
+def _reserved_to_run(grants: Sequence[LimitGrant], execution_id: str) -> float:
     return sum(
         grant.amount
         for grant in grants
-        if grant.state == GRANTED
+        if grant.state in RESERVED_STATES
         and grant.scope == RUN_SCOPE
         and grant.execution_id == execution_id
     )
@@ -400,11 +406,11 @@ def period_request_key(tenant: str, period: BudgetPeriod) -> str:
     return f"period:{tenant}:TENANT_MODEL_BUDGET_USD:{int(period.start.timestamp())}"
 
 
-def _granted_to_period(grants: Sequence[LimitGrant], period: BudgetPeriod) -> float:
+def _reserved_to_period(grants: Sequence[LimitGrant], period: BudgetPeriod) -> float:
     return sum(
         grant.amount
         for grant in grants
-        if grant.state == GRANTED
+        if grant.state in RESERVED_STATES
         and grant.scope == PERIOD_SCOPE
         and grant.period_start == period.start
     )
@@ -427,13 +433,13 @@ async def request_amounts(
     if scope == PERIOD_SCOPE and period is None:
         return ()
     grants = await store.for_limit(settings.tenant.strip(), limit_name)
-    granted = (
-        _granted_to_run(grants, execution_id)
+    reserved = (
+        _reserved_to_run(grants, execution_id)
         if scope == RUN_SCOPE
-        else _granted_to_period(grants, period)  # type: ignore[arg-type]
+        else _reserved_to_period(grants, period)  # type: ignore[arg-type]
     )
     return Band.from_settings(settings).options(
-        configured_limit(settings, limit_name), granted, _quantum(limit_name)
+        configured_limit(settings, limit_name), reserved, _quantum(limit_name)
     )
 
 
@@ -488,17 +494,17 @@ async def request_limit_increase(
     band = Band.from_settings(settings)
     grants = await store.for_limit(request.tenant, request.limit_name)
     effective = effective_limit(configured, grants, execution_id=request.execution_id, now=at)
-    granted = sum(
+    reserved = sum(
         grant.amount
         for grant in grants
-        if grant.state == GRANTED and _same_scope(grant, request, scope)
+        if grant.state in RESERVED_STATES and _same_scope(grant, request, scope)
     )
     if request.amount <= 0:
         refusal = "The requested amount must be greater than zero."
     elif configured <= 0:
         refusal = f"{request.limit_name} sets no limit, so there is no limit to raise."
     else:
-        refusal = band.refusal(configured, request.amount, granted)
+        refusal = band.refusal(configured, request.amount, reserved)
     if refusal:
         reply = f"{refusal} The configured limit {request.limit_name} must change."
         await _audit_request(audit, request, scope, "", "refused", reply)
@@ -540,6 +546,14 @@ async def request_limit_increase(
     return LimitRequestOutcome(accepted=True, reply=reply, request_id=grant.request_id)
 
 
+def _same_grant_scope(grant: LimitGrant, other: LimitGrant) -> bool:
+    if grant.scope != other.scope:
+        return False
+    if grant.scope == RUN_SCOPE:
+        return grant.execution_id == other.execution_id
+    return grant.period_start == other.period_start
+
+
 def _same_scope(grant: LimitGrant, request: LimitIncreaseRequest, scope: str) -> bool:
     if scope == RUN_SCOPE:
         return grant.execution_id == request.execution_id
@@ -565,12 +579,16 @@ def limit_alert_message(
         ("Requested", _amount(grant.amount)),
         ("Band", band.describe(configured)),
         ("Requester", actor_words(grant.requester)),
+        ("Request ID", f"`{grant.request_id}`"),
     ]
     context = alert_context(settings, alert_ref(LIMIT_ALERT, grant.request_id))
     body = "\n".join(f"{label}: {value}" for label, value in lines)
     return AlertMessage(
         subject=f"[ADP] {LIMIT_ALERT_TITLE} by {grant.tenant}",
-        body=f"{body}\n\nApprove or deny the request from the administrator Slack channel.",
+        body=(
+            f"{body}\n\nApprove or deny the request from the administrator Slack channel, or with "
+            f"`inv limit-grant --approve --request-id {grant.request_id} --tenant {grant.tenant}`."
+        ),
         issue_key="",
         slack_text=f"{LIMIT_ALERT_TITLE} by {grant.tenant}",
         slack_blocks=labeled_blocks(
@@ -592,12 +610,12 @@ async def _audit_request(
             event_id=f"{request.tenant}:{LIMIT_INCREASE_REQUESTED}:"
             f"{request_id or uuid.uuid4().hex}",
             task_id="",
-            execution_id=(request.execution_id or f"limit:{request.tenant}")[:64],
+            execution_id=request.execution_id or f"limit:{request.tenant}",
             event_type=LIMIT_INCREASE_REQUESTED,
             decision=decision,
             reason=reason or None,
             actor_type=request.requester_type,
-            actor_id=request.requester[:128],
+            actor_id=request.requester,
             correlation_ids={
                 "tenant": request.tenant,
                 "request_id": request_id,
@@ -609,18 +627,53 @@ async def _audit_request(
     )
 
 
+@dataclass(frozen=True)
+class GrantDecision:
+    """An administrator's Approve or Deny of one limit increase request.
+
+    A Slack click carries the post it was made on. An operator command carries none, and the
+    decision edits the administrators' post the request recorded.
+    """
+
+    tenant: str
+    request_id: str
+    state: str
+    actor: str
+    actor_type: str
+    basis: str
+    channel: str = ""
+    message_ts: str = ""
+    message_blocks: tuple[dict[str, Any], ...] = ()
+
+    @classmethod
+    def from_click(cls, request: AlertRequest, state: str) -> GrantDecision:
+        return cls(
+            tenant=request.tenant,
+            request_id=request.alert_id,
+            state=state,
+            actor=request.actor,
+            actor_type=request.actor_type,
+            basis=request.basis,
+            channel=request.channel,
+            message_ts=request.message_ts,
+            message_blocks=tuple(request.message_blocks),
+        )
+
+
 class LimitGrantDecisions:
-    """Take an administrator's Approve or Deny click on a limit increase alert."""
+    """Take an administrator's Approve or Deny of a limit increase, from Slack or a command."""
 
     def __init__(
         self,
         *,
+        settings: Any,
         store: LimitGrants,
         audit: Callable[[AuditEvent], Awaitable[Any]],
         posts: Any,
         resume: Callable[[LimitGrant], Awaitable[Sequence[str]]] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._settings = settings
         self._store = store
         self._audit = audit
         self._posts = posts
@@ -633,33 +686,66 @@ class LimitGrantDecisions:
         state = _DECISIONS.get(request.action)
         if state is None:
             return AlertOutcome(refusal=Refusal.NOT_PERMITTED)
+        return await self.decide(GrantDecision.from_click(request, state))
+
+    async def decide(self, decision: GrantDecision) -> AlertOutcome:
         at = self._clock()
+        if decision.state == GRANTED:
+            refusal = await self._band_refusal(decision.tenant, decision.request_id)
+            if refusal:
+                return AlertOutcome(
+                    reply=f"{refusal} Deny this request, or change the configured limit."
+                )
         decided = await self._store.decide(
-            request.tenant, request.alert_id, state=state, approver=request.actor, at=at
+            decision.tenant,
+            decision.request_id,
+            state=decision.state,
+            approver=decision.actor,
+            at=at,
         )
         if decided is None:
-            existing = await self._store.get(request.tenant, request.alert_id)
+            existing = await self._store.get(decision.tenant, decision.request_id)
             if existing is None:
                 return AlertOutcome(refusal=Refusal.NOT_PERMITTED)
             if existing.state == GRANTED and self._resume is not None:
                 resumed, failure = await self._resume_parked(existing)
                 if resumed or failure:
-                    return await self._granted(request, existing, at, resumed, failure)
+                    return await self._granted(decision, existing, at, resumed, failure)
             return AlertOutcome(
                 reply=f"This request is already {existing.state} by "
                 f"{actor_words(existing.approver)}.",
                 refusal=Refusal.ALREADY_DECIDED,
             )
-        await self._record(request, decided)
-        if state == GRANTED and self._resume is not None:
+        await self._record(decision, decided)
+        if decision.state == GRANTED and self._resume is not None:
             resumed, failure = await self._resume_parked(decided)
-            return await self._granted(request, decided, at, resumed, failure)
-        await self._edit_post(request, decided, at)
-        await self._notify_tenant(decided, request.actor, at)
+            return await self._granted(decision, decided, at, resumed, failure)
+        await self._edit_post(decision, decided, at)
+        await self._notify_tenant(decided, decision.actor, at)
         return AlertOutcome(
             reply=f"Denied {_amount(decided.amount)} more of {decided.limit_name} "
             f"for {decided.tenant}.",
             applied=True,
+        )
+
+    async def _band_refusal(self, tenant: str, request_id: str) -> str:
+        """Return why granting a pending request would overrun its band, or an empty string.
+
+        Two requests can each pass the band while both are pending, so the grant counts only
+        what the same scope already holds as granted.
+        """
+        grant = await self._store.get(tenant, request_id)
+        if grant is None or grant.state != REQUESTED:
+            return ""
+        granted = sum(
+            other.amount
+            for other in await self._store.for_limit(tenant, grant.limit_name)
+            if other.state == GRANTED
+            and other.request_id != grant.request_id
+            and _same_grant_scope(other, grant)
+        )
+        return Band.from_settings(self._settings).refusal(
+            configured_limit(self._settings, grant.limit_name), grant.amount, granted
         )
 
     async def _resume_parked(self, grant: LimitGrant) -> tuple[Sequence[str], str]:
@@ -672,7 +758,7 @@ class LimitGrantDecisions:
 
     async def _granted(
         self,
-        request: AlertRequest,
+        decision: GrantDecision,
         grant: LimitGrant,
         at: datetime,
         resumed: Sequence[str],
@@ -689,24 +775,24 @@ class LimitGrantDecisions:
                 reply=f"{granted} Resuming its parked runs failed ({failure}). Press Approve "
                 "again to resume them."
             )
-        await self._edit_post(request, grant, at)
+        await self._edit_post(decision, grant, at)
         await self._notify_tenant(grant, grant.approver, at)
         reply = f"{granted} Resumed {', '.join(resumed)}." if resumed else granted
         return AlertOutcome(reply=reply, applied=True)
 
-    async def _edit_post(self, request: AlertRequest, grant: LimitGrant, at: datetime) -> None:
-        if not request.message_ts:
+    async def _edit_post(self, decision: GrantDecision, grant: LimitGrant, at: datetime) -> None:
+        message_ts = decision.message_ts or grant.admin_slack_ts
+        if not message_ts:
             return
-        owner_token = grant.admin_slack_token if request.message_ts == grant.admin_slack_ts else ""
-        post = SlackPostRef(
-            request.channel, request.message_ts, admin=True, owner_token=owner_token
-        )
-        blocks = list(request.message_blocks) or stored_blocks(grant.admin_slack_blocks) or []
+        owner_token = grant.admin_slack_token if message_ts == grant.admin_slack_ts else ""
+        post = SlackPostRef(decision.channel, message_ts, admin=True, owner_token=owner_token)
+        blocks = list(decision.message_blocks) or stored_blocks(grant.admin_slack_blocks) or []
         state = _DECISION_STATES[grant.state]
+        decided_by = actor_words(decision.actor)
         await self._posts.update(
             post,
-            text=f"{LIMIT_ALERT_TITLE}. {grant.state.capitalize()} by {actor_words(request.actor)}",
-            blocks=status_blocks(blocks, state, actor=request.actor, at=at),
+            text=f"{LIMIT_ALERT_TITLE}. {grant.state.capitalize()} by {decided_by}",
+            blocks=status_blocks(blocks, state, actor=decision.actor, at=at),
         )
 
     async def _notify_tenant(self, grant: LimitGrant, actor: str, at: datetime) -> None:
@@ -746,24 +832,24 @@ class LimitGrantDecisions:
             f"{actor_words(actor)}. {effect}",
         )
 
-    async def _record(self, request: AlertRequest, grant: LimitGrant) -> None:
+    async def _record(self, decision: GrantDecision, grant: LimitGrant) -> None:
         event = _DECISION_EVENTS[grant.state]
         await self._audit(
             AuditEvent(
                 event_id=f"{grant.tenant}:{event}:{grant.request_id}",
                 task_id="",
-                execution_id=(grant.execution_id or f"limit:{grant.tenant}")[:64],
+                execution_id=grant.execution_id or f"limit:{grant.tenant}",
                 event_type=event,
                 decision=grant.state,
-                actor_type=request.actor_type,
-                actor_id=request.actor[:128],
+                actor_type=decision.actor_type,
+                actor_id=decision.actor,
                 correlation_ids={
                     "tenant": grant.tenant,
                     "request_id": grant.request_id,
                     "limit": grant.limit_name,
                     "scope": grant.scope,
                     "amount": grant.amount,
-                    "basis": request.basis,
+                    "basis": decision.basis,
                 },
             )
         )

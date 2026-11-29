@@ -68,3 +68,24 @@ async def test_the_limit_returns_the_runs_the_last_two_checks_share() -> None:
     assert await pinned_executions.settled(
         query, sleep=sleep, poll_seconds=5, limit_seconds=10
     ) == ["a"]
+
+
+async def test_the_limit_returns_the_last_check_when_the_last_two_share_no_run() -> None:
+    query, sleep, _ = _checks(["a"], ["b"], ["c"])
+
+    assert await pinned_executions.settled(
+        query, sleep=sleep, poll_seconds=5, limit_seconds=10
+    ) == ["c"]
+
+
+async def test_every_pinned_execution_is_listed() -> None:
+    from types import SimpleNamespace
+
+    from services.orchestration.worker_versioning import pinned_executions as list_pinned
+
+    class _Client:
+        async def list_workflows(self, query):
+            for index in range(25):
+                yield SimpleNamespace(id=f"draft-pr-ADP-{index}")
+
+    assert len(await list_pinned(_Client(), "agent-platform", "0.3.0.1")) == 25

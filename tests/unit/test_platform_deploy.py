@@ -258,7 +258,35 @@ def test_a_third_build_takes_the_busy_slot_nothing_is_pinned_to() -> None:
     deployer.deploy(ecs, SETTINGS)
 
     assert _counts(ecs) == {"blue": ("workflow:4", 2), "green": ("workflow:2", 2)}
-    assert _steps(ecs).count(PINNED_CHECK.format("0.3.0.1")) == 1
+    steps = _steps(ecs)
+    assert steps.count(PINNED_CHECK.format("0.3.0.1")) == 2
+    assert len(steps) - steps[::-1].index(PINNED_CHECK.format("0.3.0.1")) > steps.index(
+        "services_stable"
+    )
+
+
+class _PinnedDuringRoll(_Ecs):
+    """An ECS whose pinned check for one build reports a run once the services have rolled."""
+
+    def __init__(self, check: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._check = check
+
+    def get_waiter(self, name: str) -> _Waiter:
+        if name == "services_stable":
+            self.exit_codes[self._check] = deployer.PINNED_EXIT_CODE
+        return super().get_waiter(name)
+
+
+def test_a_run_pinned_to_the_old_build_during_the_roll_keeps_its_slot() -> None:
+    ecs = _PinnedDuringRoll(
+        PINNED_CHECK.format("0.3.0.1"),
+        slots={"blue": ("workflow:1", 2), "green": ("workflow:2", 2)},
+    )
+
+    deployer.deploy(ecs, SETTINGS)
+
+    assert _counts(ecs) == {"blue": ("workflow:4", 2), "green": ("workflow:2", 2)}
 
 
 def test_workers_on_the_same_old_build_share_one_pinned_check() -> None:

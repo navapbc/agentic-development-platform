@@ -37,7 +37,7 @@ import httpx
 import structlog
 from temporalio.exceptions import ApplicationError
 
-from services.orchestration.model_path_parks import resume_each
+from services.orchestration.parks import resume_each
 from services.orchestration.remedies import MODEL_PATH_FAILURES
 
 if TYPE_CHECKING:

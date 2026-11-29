@@ -23,12 +23,8 @@ from services.integration.slack.tokens import verify_action_token
 from services.integration.tickets.factory import ticket_url
 from services.operator_remedy import Remedy
 from services.orchestration import remedies
-from services.orchestration.notifications import (
-    DETAIL_CHAR_LIMIT,
-    bounded_detail,
-    render_remedy,
-    render_remedy_commands,
-)
+from services.orchestration.detail_text import DETAIL_CHAR_LIMIT, bounded_detail
+from services.orchestration.notifications import render_remedy, render_remedy_commands
 
 KEY = b"alpha-action-key"
 

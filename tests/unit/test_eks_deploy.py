@@ -1157,6 +1157,50 @@ def test_a_later_deploy_removes_the_drain_once_its_build_has_no_pinned_runs(monk
     ]
 
 
+def _pinned_after_rollout(
+    monkeypatch,
+    cluster: _Cluster,
+    late: dict[str, list[str]],
+    before: dict[str, list[str]] | None = None,
+) -> None:
+    """Report ``late`` as well once the apply has moved a worker, as intake does mid-rollout."""
+
+    def check(build: str) -> list[str]:
+        applied = any(event[0] == "apply" for event in cluster.events)
+        return (before or {}).get(build, []) + (late.get(build, []) if applied else [])
+
+    monkeypatch.setattr(eks_deploy_task, "pinned_workflow_ids", check)
+
+
+def test_a_run_pinned_to_the_replaced_build_during_the_rollout_gets_a_drain(monkeypatch) -> None:
+    cluster = _Cluster(_worker("tenant-adp", "activity-worker", "b1"))
+    _pinned_after_rollout(monkeypatch, cluster, {"b1": ["run-adp-7"]})
+
+    _deploy_slots(monkeypatch, cluster, "b2", [_worker("tenant-adp", "activity-worker", "b2")])
+
+    assert _changes(cluster) == [
+        ("apply", "tenant-adp/activity-worker", "b2"),
+        ("apply", "tenant-adp/activity-worker-drain", "b1"),
+    ]
+    drain = cluster.deployments["tenant-adp/activity-worker-drain"]
+    assert drain["spec"]["template"]["metadata"]["labels"][SLOT_LABEL] == "drain"
+
+
+def test_a_late_pinned_run_with_the_drain_slot_taken_fails_the_deploy_naming_it(
+    monkeypatch,
+) -> None:
+    cluster = _Cluster(
+        _worker("tenant-adp", "activity-worker", "b2"),
+        _worker("tenant-adp", "activity-worker", "b1", slot="drain"),
+    )
+    _pinned_after_rollout(monkeypatch, cluster, {"b2": ["run-adp-7"]}, {"b1": ["run-adp-1"]})
+
+    with pytest.raises(eks_deploy_task.DeployError, match="run-adp-7 pinned to build b2") as raised:
+        _deploy_slots(monkeypatch, cluster, "b3", [_worker("tenant-adp", "activity-worker", "b3")])
+
+    assert "activity-worker-drain still serves build b1" in str(raised.value)
+
+
 def _preflight(monkeypatch, cluster: _Cluster, build: str, capsys) -> tuple[int, str]:
     monkeypatch.setattr(eks_deploy_task, "run", cluster)
     monkeypatch.setattr(eks_deploy_task, "write_kubeconfig", lambda cluster, path: None)

@@ -477,7 +477,9 @@ class _RecordingUpdateClient:
 
     async def execute_update(self, *args, **kwargs):
         self._events.append("update")
-        return ParkDecisionOutcome(decision="approved", actor="slack:U1", applied=True)
+        return ParkDecisionOutcome(
+            decision="approved", actor="slack:U1", actor_type="slack", applied=True
+        )
 
 
 async def test_a_decision_moves_its_run_first_and_still_lands_when_the_move_outlasts_the_bound():
@@ -495,6 +497,39 @@ async def test_a_decision_moves_its_run_first_and_still_lands_when_the_move_outl
 
     assert result.pending
     assert events == [f"repin {WORKFLOW}", "update"]
+
+
+async def test_a_decision_still_lands_when_moving_its_run_fails():
+    events: list[str] = []
+
+    async def repin(workflow_id: str) -> None:
+        events.append(f"repin {workflow_id}")
+        raise RuntimeError("describe failed")
+
+    decisions = TemporalWorkflowDecisions(_RecordingUpdateClient(events), repin=repin)
+
+    result = await _dispatcher(decisions).dispatch(_click())
+
+    assert not result.pending and result.refusal is None
+    assert events == [f"repin {WORKFLOW}", "update"]
+
+
+async def test_a_decision_no_worker_accepts_ends_pending_after_the_delivery_timeout(monkeypatch):
+    from services.integration.slack import dispatcher as dispatcher_module
+
+    class _NeverAccepted:
+        def get_workflow_handle(self, workflow_id):
+            return self
+
+        async def execute_update(self, *args, **kwargs):
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(dispatcher_module, "DELIVERY_TIMEOUT_SECONDS", 0.05)
+    decisions = TemporalWorkflowDecisions(_NeverAccepted())
+
+    with pytest.raises(dispatcher_module.DecisionPending):
+        await decisions.apply(WORKFLOW, "decide", [], "update-1")
+    assert decisions._delivering == set()
 
 
 async def test_a_tenant_without_slack_settings_takes_no_decisions():
@@ -692,6 +727,114 @@ async def test_an_expired_click_the_park_would_not_admit_is_refused_and_refreshe
     assert result.reply == "This action has expired, so it was not applied."
     assert decisions.refreshed == []
     assert [entry.reason for entry in records.refusals] == [Refusal.EXPIRED]
+
+
+async def test_an_expired_click_on_a_run_of_another_tenant_refreshes_nothing():
+    decisions = _Decisions(outcome=ACCEPTED)
+    records = _Records(tenants={"intake-1a2b3c4d": "beta"})
+
+    result = await _dispatcher(decisions, records).dispatch(_click(_expired_value()))
+
+    assert result.refusal is Refusal.EXPIRED
+    assert decisions.refreshed == []
+    assert [entry.reason for entry in records.refusals] == [Refusal.EXPIRED]
+
+
+class _RecordingAlerts:
+    def __init__(self) -> None:
+        self.requests: list = []
+
+    async def act(self, request):
+        from services.integration.slack.dispatcher import AlertOutcome
+
+        self.requests.append(request)
+        return AlertOutcome(reply="renewed")
+
+
+def _expired_jobs_click(**overrides) -> SlackClick:
+    from services.integration.slack.tokens import RESUME_JOBS, TENANT_JOBS_ALERT
+
+    token = ActionToken(
+        "alpha", "", "", "", "repair", (RESUME_JOBS,), 1_000, alert=f"{TENANT_JOBS_ALERT}:1795"
+    )
+    fields = {"action": RESUME_JOBS, "user": "U-OPS"}
+    return _click(sign_action_token(token, KEY), **{**fields, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("overrides", "renewed"),
+    [({}, True), ({"user": "U-LEAD"}, False), ({"channel": "C-ELSEWHERE"}, False)],
+    ids=["allowlisted", "not on the repair allowlist", "another channel"],
+)
+async def test_an_expired_tenant_jobs_click_renews_its_button_only_for_an_admitted_click(
+    overrides, renewed
+):
+    alerts = _RecordingAlerts()
+    records = _Records()
+    dispatcher = SlackDispatcher(
+        tenant="alpha",
+        action_key=KEY,
+        slack_settings=_settings,
+        decisions=_Decisions(),
+        records=records,
+        alert_actions=alerts,
+    )
+
+    result = await dispatcher.dispatch(_expired_jobs_click(**overrides))
+
+    assert result.refusal is Refusal.EXPIRED
+    assert [request.refresh for request in alerts.requests] == ([True] if renewed else [])
+    assert (result.reply == "renewed") is renewed
+    assert [entry.reason for entry in records.refusals] == [Refusal.EXPIRED]
+
+
+LIMIT_PARK = "intake-1a2b3c4d:limit:IMPLEMENTATION_MAX_COST_USD:1"
+
+
+def _expired_alert_click(subject: str, park_key: str) -> SlackClick:
+    from services.integration.slack.tokens import REQUEST_LIMIT, LimitRequestRef
+
+    alert_id = LimitRequestRef(usage=3.9, park_key=park_key).alert_id
+    token = ActionToken(
+        "alpha",
+        "intake-1a2b3c4d",
+        WORKFLOW,
+        "",
+        "repair",
+        (REQUEST_LIMIT,),
+        1_000,
+        alert=f"{subject}:{alert_id}",
+    )
+    return _click(sign_action_token(token, KEY), action=REQUEST_LIMIT, user="U-OPS")
+
+
+@pytest.mark.parametrize(
+    ("subject", "park_key", "reject", "refusal", "refreshed"),
+    [
+        ("limit_request", LIMIT_PARK, False, Refusal.EXPIRED, [(WORKFLOW, LIMIT_PARK)]),
+        (
+            "limit_request",
+            "intake-ffffffff:limit:IMPLEMENTATION_MAX_COST_USD:1",
+            False,
+            Refusal.EXPIRED,
+            [],
+        ),
+        ("run", LIMIT_PARK, False, Refusal.EXPIRED, []),
+        ("limit_request", LIMIT_PARK, True, Refusal.NOT_WAITING, [(WORKFLOW, LIMIT_PARK)]),
+    ],
+    ids=["refreshes its park", "park of another run", "not a limit request", "park not waiting"],
+)
+async def test_an_expired_limit_request_click_refreshes_only_its_own_waiting_park(
+    subject, park_key, reject, refusal, refreshed
+):
+    decisions = _Decisions(outcome=ACCEPTED, reject=reject)
+
+    result = await _dispatcher(decisions, _Records()).dispatch(
+        _expired_alert_click(subject, park_key)
+    )
+
+    assert result.refusal is refusal
+    assert [(workflow, park) for workflow, park, _ in decisions.refreshed] == refreshed
 
 
 async def test_an_expired_click_on_a_decided_park_gets_the_decided_refusal():

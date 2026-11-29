@@ -72,8 +72,9 @@ def failure_summary(log_text: str, *, max_lines: int = 120) -> str:
     only the name of the test that failed.
 
     Over max_lines the summary keeps the first block of adjacent picked lines, up to half of
-    max_lines, and fills the rest with the last picked lines. A command such as ``npm ci`` names
-    its cause at the top and follows it with usage text, while a test run ends with its tally.
+    max_lines, then a line counting the picked lines it leaves out, and fills the rest with the
+    last picked lines. A command such as ``npm ci`` names its cause at the top and follows it
+    with usage text, while a test run ends with its tally.
     """
     lines = log_text.splitlines()
     keep = [False] * len(lines)
@@ -95,7 +96,15 @@ def failure_summary(log_text: str, *, max_lines: int = 120) -> str:
         while first_block < len(picked) and picked[first_block] == picked[first_block - 1] + 1:
             first_block += 1
         head = min(first_block, max_lines // 2)
-        picked = picked[:head] + picked[len(picked) - (max_lines - head) :]
+        tail = picked[len(picked) - (max_lines - head - 1) :]
+        omitted = len(picked) - head - len(tail)
+        return "\n".join(
+            [
+                *(lines[index] for index in picked[:head]),
+                f"[{omitted} more matching lines omitted]",
+                *(lines[index] for index in tail),
+            ]
+        )
     return "\n".join(lines[index] for index in picked)
 
 

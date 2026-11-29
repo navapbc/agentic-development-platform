@@ -14,6 +14,7 @@ import yaml
 from scripts.config import Settings
 from services.operator_remedy import NEXT_STEP_PREFIX
 from services.orchestration import model_path_alerts, notifications, remedies
+from services.orchestration.detail_text import DETAIL_LINE_LIMIT
 from services.orchestration.notifications import (
     HumanInterventionAlert,
     render_remedy,
@@ -42,7 +43,7 @@ def _alert() -> HumanInterventionAlert:
 
 
 def test_alert_detail_masks_credentials_and_keeps_the_text_around_them():
-    from services.orchestration.notifications import bounded_detail
+    from services.orchestration.detail_text import bounded_detail
 
     detail = (
         "remote https://x-access-token:s3cr3t-value@github.com/o/r.git\n"
@@ -1323,4 +1324,24 @@ def test_a_long_npm_ci_detail_keeps_its_cause_and_its_tail_with_one_omission_not
     body_lines = set(body.splitlines())
     omitted = [line for line in _NPM_CI_OUTPUT.splitlines() if line not in body_lines]
     assert note == (str(len(omitted)), str(sum(len(line) + 1 for line in omitted)))
-    assert len(omitted) == 120 - notifications.DETAIL_LINE_LIMIT
+    assert len(omitted) == 120 - DETAIL_LINE_LIMIT
+
+
+@pytest.mark.parametrize(
+    ("line", "masked"),
+    [
+        ("PASSWORD=hunter2", "PASSWORD=[masked]"),
+        ("db password=hunter2 for the run", "db password=[masked] for the run"),
+        (
+            '{"api_key": "abc123", "region": "us-east-1"}',
+            '{"api_key": "[masked]", "region": "us-east-1"}',
+        ),
+        ("x-api-key: abc123", "x-api-key: [masked]"),
+        ("client_secret: s3cr3t", "client_secret: [masked]"),
+        ("Tokens: 1200, cost 0.41", "Tokens: 1200, cost 0.41"),
+    ],
+)
+def test_a_labelled_credential_is_masked_in_any_case(line, masked):
+    from services.orchestration.detail_text import mask_credentials
+
+    assert mask_credentials(line) == masked

@@ -485,6 +485,7 @@ def deploy(inputs: Mapping[str, Any], omit_secrets: list[str]) -> None:
             *tenant_gateways(inputs),
         ]
     )
+    drain_late_pins(moves)
     tenants = {
         worker_namespace(entry["name"]): entry["name"] for entry in inputs.get("tenants") or []
     }
@@ -553,6 +554,7 @@ class SlotMove:
     drain_build: str | None
     copies_current: bool
     had_drain: bool
+    replaced_build: str | None = None
 
     @property
     def recreates_current(self) -> bool:
@@ -613,14 +615,17 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
             refusals.append(f"{worker} has no slot for build {build}, since {plan.describe()}.")
             continue
         draining = plan.drain is not None and not may_stop(slots[plan.drain], pinned)
+        copies_current = draining and plan.drain == CURRENT_SLOT
+        current_build = slots[CURRENT_SLOT].build
         moves.append(
             SlotMove(
                 worker,
                 current,
                 build,
                 slots[plan.drain].build if draining else None,
-                draining and plan.drain == CURRENT_SLOT,
+                copies_current,
                 drain is not None,
+                current_build if current_build not in ("", build) and not copies_current else None,
             )
         )
     if refusals:
@@ -675,6 +680,37 @@ def start_drains(moves: Iterable[SlotMove]) -> None:
         print(f"{LOG} {drain_of(move.worker)} takes build {move.drain_build} for its pinned runs")
     apply([drain_copy(current) for _, current in copying])
     rollout([drain_of(move.worker) for move, _ in copying])
+
+
+def drain_late_pins(moves: Iterable[SlotMove]) -> None:
+    """Serve the runs that pinned to a build the apply replaced in place while the rollout ran.
+
+    The plan found no run pinned to that build, but it stayed the current version until the new
+    workers started, so intake could start runs on it. Each such build gets a drain slot copied
+    from the live current slot the plan read, unless the drain slot already serves another build.
+    """
+    pinned = PinnedRuns(pinned_workflow_ids)
+    late = [move for move in moves if move.replaced_build and pinned(move.replaced_build)]
+    copying = [move for move in late if move.drain_build is None and move.current is not None]
+    for move in copying:
+        print(
+            f"{LOG} {drain_of(move.worker)} takes build {move.replaced_build} for the runs that "
+            f"pinned to it during the rollout: {', '.join(pinned(move.replaced_build or ''))}"
+        )
+    if copying:
+        apply([drain_copy(move.current) for move in copying if move.current is not None])
+        rollout([drain_of(move.worker) for move in copying])
+    stranded = [move for move in late if move not in copying]
+    if stranded:
+        raise DeployError(
+            " ".join(
+                f"{', '.join(pinned(move.replaced_build or ''))} pinned to build "
+                f"{move.replaced_build} during the rollout, and {drain_of(move.worker)} still "
+                f"serves build {move.drain_build}, so no worker serves them. Restart each run "
+                "with `inv restart --issue <issue>`."
+                for move in stranded
+            )
+        )
 
 
 def recreate_current(moves: Iterable[SlotMove]) -> None:

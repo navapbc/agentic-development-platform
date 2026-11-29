@@ -6,7 +6,7 @@ A rendered command appears in two places only, the alerts of a tenant without Sl
 
 ## The constraint
 
-A remedy renders in the activity worker and fans out to a Jira comment, Slack, and email, so the operator acts somewhere the worker cannot observe. The platform image copies `services`, `adapters`, `schemas`, `database`, `scripts`, `observability`, `openhands`, and `config/platform`, and does not copy `tasks.py`. An `inv` command therefore runs only from a platform checkout. A deployed operator works against the deployment with `kubectl` and `aws` and has no checkout, no settings file, and no `config/local/` directory.
+A remedy renders in the activity worker and fans out to a Jira comment, Slack, and email, so the operator acts somewhere the worker cannot observe. The platform image copies `services`, `adapters`, `schemas`, `database`, `scripts`, `observability`, `openhands`, and `config/platform`, and does not copy the `tasks` package. An `inv` command therefore runs only from a platform checkout. A deployed operator works against the deployment with `kubectl` and `aws` and has no checkout, no settings file, and no `config/local/` directory.
 
 ## Decision
 
@@ -70,9 +70,9 @@ The model path park records `AWAITING_HUMAN`, so `inv restart`, `inv repair`, an
 
 `tests/unit/test_operator_remedy_contract.py` renders every remedy the module exports for both postures, with and without a tenant, and fails when any of the following holds.
 
-- A host command is neither an `inv` task in `tasks.py` nor a `kubectl` or `aws` command, or passes a flag the task does not take.
+- A host command is neither an `inv` task of the `tasks` package nor a `kubectl` or `aws` command, or passes a flag the task does not take.
 - A deployed command uses a tool other than `kubectl` or `aws`, or runs a module that `docker/Dockerfile` does not copy into the platform image, that has no `__main__` entry, or that does not accept the flags the command passes.
-- A deployed rendering names a settings file, `tasks.py`, a `config/` path, an `inv` command, or a Python source path.
+- A deployed rendering names a settings file, the `tasks` package, a `config/` path, an `inv` command, or a Python source path.
 - A config key is absent from the committed template, or a setting is absent from `Settings`.
 - An alert site in the draft-PR workflow supplies no remedy, or a remedy other than the code-defect remedy names no action.
 - An alert raised while a run parks on a suspension other than `AWAITING_HUMAN` names a restart, repair, or gate decision, which no such park receives.

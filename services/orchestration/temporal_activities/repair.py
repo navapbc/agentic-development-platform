@@ -78,11 +78,14 @@ async def analyze_ci_failure(req: AnalyzeCIFailureRequest) -> AnalyzeCIFailureRe
 
 @activity.defn
 async def apply_ci_repair(req: ApplyCIRepairRequest) -> ApplyCIRepairResult:
+    from scripts.config import get_settings
+
     from services.orchestration.langgraph.ci_repair import instruction_for_task
     from services.orchestration.temporal_activities.implementation import (
         _admitted_runtime,
         _budget_stopped_outcome,
         _build_materializer,
+        platform_steps_note,
     )
 
     materializer = _build_materializer()
@@ -97,11 +100,13 @@ async def apply_ci_repair(req: ApplyCIRepairRequest) -> ApplyCIRepairResult:
         changed = await materializer.changed_paths(workspace)
         if changed and await _keeps_task_change(materializer, workspace, req.base_commit):
             return ApplyCIRepairResult(applied=True, changed_files=changed)
+    note = platform_steps_note(req.repo, get_settings())
+    context = "\n\n".join(part for part in (req.failure_summary, note) if part)
     runtime = await _admitted_runtime(req.repo, req.execution_id)
     outcome = await runtime.run_implementation(
         execution_id=req.execution_id,
         task=instruction_for_task(req.instruction, req.task),
-        context=req.failure_summary,
+        context=context,
         workspace_source=str(Path(workspace.path).resolve()),
         task_id=req.task_id,
     )

@@ -412,9 +412,11 @@ def test_failure_summary_over_its_line_limit_keeps_the_first_marker_block():
 
     summary = failure_summary(log, max_lines=120).splitlines()
 
-    assert len(summary) <= 120
-    assert summary[:2] == [
+    assert len(summary) == 120
+    assert summary[:3] == [
         "npm error code EUSAGE",
         "npm error The `npm ci` command can only install with an existing package-lock.json",
+        "[183 more matching lines omitted]",
     ]
+    assert summary[3] == "tests/test_183.py::test_case FAILED"
     assert summary[-1] == "tests/test_299.py::test_case FAILED"

@@ -12,6 +12,7 @@ from services.orchestration.gates.registry_mirrors import RegistryConfig
 from services.orchestration.gates.trivy_db import (
     ARCHIVE,
     REFRESH_SECONDS,
+    STALE_LIMIT_SECONDS,
     TrivyDatabase,
     TrivyDatabaseError,
     mirrored_repository,
@@ -94,3 +95,23 @@ def test_a_layer_that_does_not_match_its_digest_is_refused(tmp_path):
     with pytest.raises(TrivyDatabaseError, match="does not match"):
         _database(registry, tmp_path).current()
     assert not list(tmp_path.glob("sha256-*"))
+
+
+@pytest.mark.parametrize(
+    ("age", "falls_back"),
+    [(REFRESH_SECONDS + 1, True), (STALE_LIMIT_SECONDS + 1, False)],
+)
+def test_a_failed_refresh_scans_with_the_recorded_layer_until_it_is_stale(
+    tmp_path, age, falls_back
+):
+    recorded = _database(_Registry(b"layer-one"), tmp_path, clock=lambda: 1_000_000.0).current()
+    os.utime(tmp_path / "current", (1_000_000.0, 1_000_000.0))
+    outage = _Registry(b"layer-two")
+    outage.handler = lambda request: httpx.Response(503, text="unavailable")
+    later = _database(outage, tmp_path, clock=lambda: 1_000_000.0 + age)
+
+    if falls_back:
+        assert later.current() == recorded
+    else:
+        with pytest.raises(TrivyDatabaseError, match="answered 503"):
+            later.current()
