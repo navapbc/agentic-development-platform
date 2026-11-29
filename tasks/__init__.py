@@ -31,9 +31,16 @@ from tasks._host import (
 )
 from tasks.local_renew import local_renew, local_renew_install, local_renew_uninstall
 from tasks.operator import limit_grant, tenant_jobs
-from tasks.tenant_config import tenant_config_claims, tenant_config_publish, tenant_config_validate
+from tasks.tenant_config import (
+    tenant_config_claims,
+    tenant_config_env,
+    tenant_config_publish,
+    tenant_config_validate,
+)
 
 COMPOSE = f"docker compose --env-file {PLATFORM_ENV_FILE.as_posix()}"
+# Compose leaves a service out of down and stop unless its profile is active.
+_STACK_PROFILES = "--profile registry --profile verify"
 
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -211,6 +218,7 @@ def local_up(c, force=False):
     c.run(f"{COMPOSE} {files} up -d --wait --wait-timeout 600 temporal")
     _temporal_admin(c, "namespace")
     c.run(f"{COMPOSE} {files} up -d --wait --wait-timeout 600 --remove-orphans")
+    _start_local_registry(c)
     _k8s(c, "reload", build_id)
     aws_login(c)
     for tenant in _local_tenants():
@@ -549,21 +557,21 @@ def _refuse_to_strand(outgoing: str) -> None:
 def local_down(c):
     """Stop the local stack and scale the cluster workloads to zero (volumes preserved)."""
     _k8s(c, "stop")
-    c.run(f"{COMPOSE} {_compose_files()} down")
+    c.run(f"{COMPOSE} {_compose_files()} {_STACK_PROFILES} down")
 
 
 @task
 def local_stop(c):
     """Stop the compose containers without removing them and scale the cluster workloads to zero."""
     _k8s(c, "stop")
-    c.run(f"{COMPOSE} {_compose_files()} stop")
+    c.run(f"{COMPOSE} {_compose_files()} {_STACK_PROFILES} stop")
 
 
 @task
 def local_destroy(c):
     """Remove the stack and its volumes, including the cluster workspace volume."""
     _k8s(c, "delete", recorded_build_id(), " --volumes")
-    c.run(f"{COMPOSE} {_compose_files()} down --volumes --remove-orphans")
+    c.run(f"{COMPOSE} {_compose_files()} {_STACK_PROFILES} down --volumes --remove-orphans")
 
 
 @task(help={"match": "Print only records whose body holds this text."})
@@ -1912,6 +1920,7 @@ for _t in (
     tenant_config_validate,
     tenant_config_publish,
     tenant_config_claims,
+    tenant_config_env,
     fetch_results,
     webhook_setup,
     webhook_teardown,

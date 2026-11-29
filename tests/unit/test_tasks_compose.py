@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import pytest
 from invoke.context import Context
-from tasks import _compose_files, _env_file_value, db_migrate, db_reset, schedules_install
+from tasks import (
+    _compose_files,
+    _env_file_value,
+    db_migrate,
+    db_reset,
+    local_destroy,
+    local_down,
+    local_stop,
+    schedules_install,
+)
 
 
 def _platform_env(project):
@@ -126,3 +135,17 @@ def test_every_compose_call_reads_the_platform_settings_file(project, one_shot):
         command.startswith("docker compose --env-file config/local/platform.env ")
         for command in context.commands
     )
+
+
+@pytest.mark.parametrize("stop", [local_down, local_stop, local_destroy])
+def test_stopping_the_stack_includes_the_profiled_registry_and_mailpit(project, monkeypatch, stop):
+    import tasks
+
+    monkeypatch.setattr(tasks, "_k8s", lambda *args, **kwargs: None)
+    monkeypatch.setattr(tasks, "recorded_build_id", lambda: "build")
+    context = _Recorder()
+
+    stop(context)
+
+    [compose] = context.commands
+    assert "--profile registry --profile verify" in compose

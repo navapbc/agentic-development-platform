@@ -37,6 +37,18 @@ def tenant_config_validate(c, tenant="", bundle_dir="", bucket="", platform_dir=
     )
 
 
+@task(help={"platform_dir": "Platform config directory to write platform.env and tenants/ into."})
+def tenant_config_env(c, platform_dir):
+    """Write the deployment's settings into a platform directory for tenant config validation."""
+    from scripts.config import get_settings
+
+    c.run(
+        f"{HOST_PYTHON} -m scripts.tenant_config_env --platform-dir {shlex.quote(platform_dir)}",
+        pty=True,
+        env=_aws_env(get_settings()),
+    )
+
+
 @task(
     help={
         "tenant": "Tenant name. It may be omitted only when one local tenant exists.",

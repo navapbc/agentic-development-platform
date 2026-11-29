@@ -773,7 +773,19 @@ variable "off_hours_enabled" {
 variable "off_hours_timezone" {
   description = "IANA time zone of the off-hours schedules."
   type        = string
-  default     = "America/Chicago"
+  default     = "America/New_York"
+}
+
+variable "off_hours_sleep_enabled" {
+  description = "Run the off-hours sleep at off_hours_sleep_schedule. false disables that schedule and keeps it, and a manual run still sleeps the services."
+  type        = bool
+  default     = true
+}
+
+variable "off_hours_wake_enabled" {
+  description = "Run the off-hours wake at off_hours_wake_schedule. false disables that schedule and keeps it, and a manual run still wakes the services."
+  type        = bool
+  default     = true
 }
 
 variable "off_hours_sleep_schedule" {

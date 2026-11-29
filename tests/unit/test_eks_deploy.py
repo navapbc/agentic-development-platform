@@ -1062,11 +1062,17 @@ def _pinned(monkeypatch, pinned: dict[str, list[str]]) -> list[str]:
     return checked
 
 
-def _slot_inputs(build: str) -> dict:
-    return {"tenants": [{"name": "adp"}], "images": {"platform": _image(build)}}
+def _slot_inputs(build: str, tenants: tuple[str, ...] = ("adp",)) -> dict:
+    return {"tenants": [{"name": name} for name in tenants], "images": {"platform": _image(build)}}
 
 
-def _deploy_slots(monkeypatch, cluster: _Cluster, build: str, rendered: list[dict]) -> None:
+def _deploy_slots(
+    monkeypatch,
+    cluster: _Cluster,
+    build: str,
+    rendered: list[dict],
+    tenants: tuple[str, ...] = ("adp",),
+) -> None:
     monkeypatch.setattr(eks_deploy_task, "run", cluster)
     monkeypatch.setattr(eks_deploy_task, "install_controller", lambda inputs: None)
     monkeypatch.setattr(eks_deploy_task, "overlay_documents", list)
@@ -1074,7 +1080,7 @@ def _deploy_slots(monkeypatch, cluster: _Cluster, build: str, rendered: list[dic
     monkeypatch.setattr(eks_deploy_task, "delete_retired", lambda: None)
     monkeypatch.setattr(eks_deploy_task, "report_unselected", lambda: [])
     monkeypatch.setattr(eks_deploy_task, "validate", lambda: None)
-    eks_deploy_task.deploy(_slot_inputs(build), [])
+    eks_deploy_task.deploy(_slot_inputs(build, tenants), [])
 
 
 def _changes(cluster: _Cluster) -> list[tuple[str, ...]]:
@@ -1130,6 +1136,28 @@ def test_the_first_drain_of_a_worker_without_the_slot_label_recreates_the_curren
     assert {"name": "WORKER_SLOT", "value": "drain"} in drain["spec"]["template"]["spec"][
         "containers"
     ][0]["env"]
+
+
+def test_a_run_pinned_to_the_old_build_drains_only_its_own_tenants_worker(monkeypatch) -> None:
+    cluster = _Cluster(
+        _worker("tenant-adp", "activity-worker", "b1"),
+        _worker("tenant-beta", "activity-worker", "b1"),
+    )
+    _pinned(monkeypatch, {"b1": ["run-adp-1 agent-platform-adp"]})
+
+    _deploy_slots(
+        monkeypatch,
+        cluster,
+        "b2",
+        [
+            _worker("tenant-adp", "activity-worker", "b2"),
+            _worker("tenant-beta", "activity-worker", "b2"),
+        ],
+        tenants=("adp", "beta"),
+    )
+
+    assert "tenant-adp/activity-worker-drain" in cluster.deployments
+    assert "tenant-beta/activity-worker-drain" not in cluster.deployments
 
 
 def test_a_deploy_with_no_runs_pinned_to_the_old_build_starts_no_drain(monkeypatch) -> None:

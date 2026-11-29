@@ -245,6 +245,15 @@ async def test_an_in_band_request_reaches_the_administrators_with_approve_and_de
     assert (audit.event_type, audit.decision) == (LIMIT_INCREASE_REQUESTED, REQUESTED)
 
 
+async def test_a_request_is_checked_and_stored_at_the_four_places_the_store_keeps(monkeypatch):
+    harness = _Harness(monkeypatch)
+
+    outcome = await harness.request("IMPLEMENTATION_MAX_COST_USD", 0.99999, execution_id="exec-1")
+
+    assert outcome.accepted
+    assert harness.store.rows[outcome.request_id].amount == 0.9999
+
+
 async def test_a_request_above_the_step_band_is_refused(monkeypatch):
     harness = _Harness(monkeypatch)
 
@@ -610,6 +619,34 @@ async def test_a_forged_request_amount_outside_the_band_is_refused(monkeypatch):
     assert (row.tenant_slack_channel, row.tenant_slack_ts) == ("CTENANT", "170.1")
     refused, requested = (event.decision for event in harness.audits)
     assert (refused, requested) == ("refused", REQUESTED)
+
+
+async def test_an_accepted_request_marks_the_tenant_post_and_a_refused_one_leaves_it(monkeypatch):
+    harness = _Harness(monkeypatch)
+    posts = RecordingPosts()
+    requests = LimitRequests(
+        settings=harness.settings,
+        store=harness.store,
+        audit=harness.audit,
+        deliver=harness.deliver,
+        posts=posts,
+        clock=lambda: NOW,
+    )
+    blocks = _limit_post((0.4, 1.0))
+
+    await requests.act(_select_click(blocks, "50"))
+    assert posts.updates == []
+    await requests.act(_select_click(blocks, "1"))
+
+    [(post, text, edited)] = posts.updates
+    assert (post.channel, post.ts) == ("CTENANT", "170.1")
+    assert text == "Increase requested by Slack user UTENANT"
+    line = json.dumps(edited)
+    assert "Increase requested by <@UTENANT>" in line
+    assert "1 more of IMPLEMENTATION_MAX_COST_USD." in line
+    assert any(block["type"] == "actions" for block in edited)
+    [row] = harness.store.rows.values()
+    assert json.loads(row.tenant_slack_blocks) == edited
 
 
 def _requested_on_tenant_post() -> LimitGrant:

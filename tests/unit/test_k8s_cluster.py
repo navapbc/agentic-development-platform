@@ -250,6 +250,31 @@ def test_the_local_roll_waits_through_the_termination_grace_of_each_deployment(
     assert timeouts == ["--timeout=3060s", "--timeout=630s"]
 
 
+def test_stop_suspends_each_cron_job_the_next_apply_resumes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(args, **_):
+        calls.append(args)
+        listed = "cronjob.batch/deployment-validate\n" if "agentic-dev-platform" in args else ""
+        return subprocess.CompletedProcess(args, 0, listed if "get" in args else "", "")
+
+    monkeypatch.setattr(
+        k8s_cluster, "deployments", lambda settings: [("tenant-adp", "activity-worker")]
+    )
+
+    k8s_cluster.suspend_cron_jobs(hermetic_settings(k8s_namespace="agentic-dev-platform"), run)
+
+    patches = [args for args in calls if "patch" in args]
+    assert [args[args.index("patch") + 1] for args in patches] == [
+        "cronjob.batch/deployment-validate"
+    ]
+    assert '{"spec":{"suspend":true}}' in patches[0]
+    cron_job = _named(_rendered(tmp_path), "CronJob", "deployment-validate")
+    assert cron_job["spec"]["suspend"] is False
+
+
 def test_the_local_workers_keep_the_selector_they_were_created_with(tmp_path: Path) -> None:
     documents = _rendered(tmp_path)
 

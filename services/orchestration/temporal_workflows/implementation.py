@@ -96,6 +96,7 @@ class ImplementationOutput:
     claim_version: int = 0
     claim_owner_workflow_id: str = ""
     summary: str = ""
+    agent_completed: bool = False
 
 
 @workflow.defn
@@ -330,6 +331,7 @@ class ImplementationWorkflow:
                 llm_calls=result.llm_calls,
                 claim_owner_workflow_id=claim_owner,
                 summary=result.summary,
+                agent_completed=result.terminal_reason == COMPLETED,
             )
 
         await audit(

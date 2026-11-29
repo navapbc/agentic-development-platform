@@ -142,6 +142,8 @@ inv tenant-config-publish --tenant adp --bundle-dir path/to/bundle --bucket <con
 
 `inv tenant-config-publish` validates the bundle, claims its values, uploads every file with the `claims-protocol=1` tag, deletes the files under the tenant's prefix the bundle no longer holds, releases the claims the bundle no longer names, and prints each file's new version. A publish refused on a claim uploads nothing. In a tenant's CI, the workflow assumes the tenant's publisher role through GitHub OIDC and passes `--platform-dir` at a copy of the deployment's platform files, the contents of `container_config_dir`, so validation reads the same replaceable and extended files the workers use. The workers validate the bundle again before they activate it.
 
+With `--platform-dir`, validation reads the platform settings from that directory's `platform.env` and the tenant's settings from its `tenants/<tenant>.env`, and never from the checkout's `config/local/platform.env`, so a workstation's own image references and ticket backend do not shape the validation of a deployed bundle. `inv tenant-config-env --platform-dir <dir>` writes both files from the composition root's `eks` output, the environment and image settings the deployment gives its workers and each tenant's `settings`, and holds no secret. Run it after each apply that changes the images or a tenant's settings, then validate and publish with the same `--platform-dir`.
+
 ## Claims
 
 Some values may belong to only one tenant. Each is a claim, which the tenant's publish records in the config bucket.

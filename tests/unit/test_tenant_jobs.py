@@ -55,18 +55,48 @@ def _settings() -> SimpleNamespace:
         escalation_action_key=ACTION_KEY,
         tenant_model_budget_usd=100.0,
         tenant_model_budget_duration="1mo",
+        tenant_model_rpm_limit=0,
+        tenant_model_tpm_limit=0,
         limit_grant_step_percent=25.0,
         limit_grant_period_percent=100.0,
     )
 
 
 class _Team:
+    base_url = "http://litellm.test"
+
     def __init__(self, spend: float, reset: datetime = PERIOD.reset) -> None:
         self.spend = spend
         self.reset = reset
+        self.updates: list[dict[str, Any]] = []
 
     async def team_info(self, team_id: str) -> dict[str, Any]:
-        return {"spend": self.spend, "max_budget": 100.0, "budget_reset_at": self.reset.isoformat()}
+        return {
+            "spend": self.spend,
+            "max_budget": 100.0,
+            "budget_duration": "1mo",
+            "budget_reset_at": self.reset.isoformat(),
+        }
+
+    async def update_team(self, team_id: str, changes: dict[str, Any]) -> None:
+        self.updates.append(changes)
+
+
+class _UnbudgetedTeam(_Team):
+    """A team created before the tenant set a budget, which holds no budget or reset time."""
+
+    def __init__(self, spend: float) -> None:
+        super().__init__(spend)
+        self.budgeted = False
+
+    async def team_info(self, team_id: str) -> dict[str, Any]:
+        if self.budgeted:
+            return await super().team_info(team_id)
+        return {"spend": self.spend, "max_budget": None, "budget_reset_at": None}
+
+    async def update_team(self, team_id: str, changes: dict[str, Any]) -> None:
+        await super().update_team(team_id, changes)
+        self.budgeted = True
 
 
 class _Grants:
@@ -679,3 +709,17 @@ def test_the_operator_command_acts_as_the_operator_under_the_tenant_bundle(
     assert (operator.actor, operator.actor_type, operator.basis) == ("jdoe", "operator", "command")
     assert activated == [settings]
     assert capsys.readouterr().out.startswith("[tenant-jobs] ")
+
+
+async def test_reading_the_budget_applies_it_to_a_team_that_holds_none(monkeypatch):
+    from services.integration import litellm_admin
+
+    monkeypatch.setattr(litellm_admin, "_team_ready_until", {})
+    team = _UnbudgetedTeam(spend=101.0)
+
+    budget = await read_period_budget(_settings(), grants=_Grants(), client=team, now=NOW)
+
+    [changes] = team.updates
+    assert (changes["max_budget"], changes["budget_duration"]) == (100.0, "1mo")
+    assert budget is not None and budget.spent
+    assert budget.period == PERIOD

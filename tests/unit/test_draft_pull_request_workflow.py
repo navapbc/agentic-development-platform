@@ -5090,6 +5090,98 @@ async def test_a_limit_park_posts_fresh_buttons_before_expiry_and_settles_its_po
     assert (abandoned_settle.decision, abandoned_settle.actor) == ("abandon", "slack:E1/UTENANT")
 
 
+async def test_a_finished_implementation_over_its_cost_limit_parks_and_a_covering_grant_keeps_it():
+    from services.orchestration.suspension import RESUME_LIMIT_PARK_UPDATE
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+
+    impl_requests: list[ImplementationRequest] = []
+    alerts: list[AlertHumanInterventionRequest] = []
+    reads: list[RunLimitsRequest] = []
+    granted: dict[str, float] = {}
+    activities = _granted_cost(
+        _make_activities(None, 1, [], [], [], impl_requests=impl_requests, alerts=alerts),
+        granted,
+        reads,
+    )
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        async with await _start_ci_worker(env, task_queue, activities):
+            handle = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(max_cost_usd=0.05),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            first = await _await_limit_park(handle)
+            granted["cost"] = 0.08
+            await handle.execute_update(
+                RESUME_LIMIT_PARK_UPDATE, args=[first["park_key"], "slack:E1/UADMIN", "limit_grant"]
+            )
+            second = await _await_limit_park(handle, previous_key=first["park_key"])
+            granted["cost"] = 0.2
+            await handle.execute_update(
+                RESUME_LIMIT_PARK_UPDATE,
+                args=[second["park_key"], "slack:E1/UADMIN", "limit_grant"],
+            )
+            result = await handle.result()
+            history = await handle.fetch_history()
+
+    assert (first["detail"], first["stage"]) == ("IMPLEMENTATION_MAX_COST_USD", "implementation")
+    assert "Usage: 0.1 of 0.05 USD" in alerts[0].detail
+    assert "Usage: 0.1 of 0.08 USD" in alerts[1].detail
+    assert len(impl_requests) == 1
+    assert result.pr_url
+    assert "implementation-limit-park" in " ".join(_patch_markers(history))
+    replayed = await Replayer(
+        workflows=[DraftPullRequestWorkflow, *_CHILD_WORKFLOWS],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history, raise_on_replay_failure=False)
+    assert replayed.replay_failure is None
+
+
+async def test_an_implementation_over_its_limit_without_the_park_patch_fails_and_replays(
+    monkeypatch,
+):
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+
+    alerts: list[AlertHumanInterventionRequest] = []
+    activities = _make_activities(None, 1, [], [], [], alerts=alerts)
+    patched = workflow.patched
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        with monkeypatch.context() as run:
+            run.setattr(
+                workflow,
+                "patched",
+                lambda name: name != "implementation-limit-park" and patched(name),
+            )
+            async with Worker(
+                env.client,
+                task_queue=task_queue,
+                workflows=[DraftPullRequestWorkflow, *_CHILD_WORKFLOWS],
+                workflow_runner=UnsandboxedWorkflowRunner(),
+                activities=activities,
+            ):
+                handle = await env.client.start_workflow(
+                    DraftPullRequestWorkflow.run,
+                    _ci_input(max_cost_usd=0.05),
+                    id=f"wf-{uuid.uuid4().hex[:8]}",
+                    task_queue=task_queue,
+                )
+                result = await handle.result()
+                history = await handle.fetch_history()
+
+    assert result.terminal_reason == "cost_budget_exceeded"
+    assert [alert.park_key for alert in alerts] == [""]
+    replayed = await Replayer(
+        workflows=[DraftPullRequestWorkflow, *_CHILD_WORKFLOWS],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history, raise_on_replay_failure=False)
+    assert replayed.replay_failure is None
+
+
 async def test_a_run_without_the_limit_park_patch_stops_at_its_limit_and_replays(monkeypatch):
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
 

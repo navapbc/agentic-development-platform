@@ -517,10 +517,15 @@ async def _start(
     try:
         outcome = await ctx.ledger.run_once(ref, _launch)
     except UnresolvableBaseBranch as exc:
+        if ctx.admission is not None:
+            ctx.admission.release()
         await _hold(
             issue_key, project, str(exc), unresolvable_base_remedy(issue_key), digest, ctx, report
         )
         return
+    if outcome.replayed and ctx.admission is not None:
+        # A replay starts no run, and the run it names is already counted as active or has ended.
+        ctx.admission.release()
     if outcome.in_flight:
         # Another pass, in this worker or another, is starting this ticket now. Deferring keeps
         # the ticket offered, and the next pass replays that start instead of making a second.

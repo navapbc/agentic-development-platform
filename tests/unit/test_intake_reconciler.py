@@ -486,6 +486,30 @@ async def test_admission_caps_new_starts_and_defers_the_rest():
     assert len(report.deferred) == 1
 
 
+async def test_a_replayed_start_leaves_its_admission_slot_to_a_new_ticket():
+    starter, alerter, ledger, store, resolver = _defaults()
+
+    async def admit(issues):
+        return await reconcile_intake(
+            read_source=_ReadSource({"ADEV": issues, "ADSER": []}),
+            starter=starter,
+            alerter=alerter,
+            ledger=ledger,
+            execution_seeder=_Seeder(),
+            settings=hermetic_settings(max_concurrent_runs=1),
+            jira_resolver=resolver,
+            snapshot_store=store,
+            run_counter=_RunCounter(0),
+        )
+
+    await admit([_issue("ADEV-1", "ADEV")])
+    report = await admit([_issue("ADEV-1", "ADEV"), _issue("ADEV-2", "ADEV")])
+
+    assert [record.duplicate for record in report.started] == [True, False]
+    assert [start.task_id for start in starter.starts] == ["ADEV-1", "ADEV-2"]
+    assert report.deferred == []
+
+
 async def test_admission_defers_all_when_already_at_capacity():
     read = _ReadSource({"ADEV": [_issue("ADEV-1", "ADEV")], "ADSER": []})
     starter, alerter, ledger, store, resolver = _defaults()

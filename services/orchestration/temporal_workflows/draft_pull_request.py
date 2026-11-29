@@ -307,6 +307,10 @@ _SUSPENSION_TIMEOUT = timedelta(seconds=30)
 _MODEL_PATH_RESUME_WAIT = timedelta(seconds=5)
 _LIMIT_GRANTS_PATCH = "limit-grants"
 _LIMIT_PARK_PATCH = "limit-park"
+_IMPLEMENTATION_LIMIT_PARK_PATCH = "implementation-limit-park"
+_IMPLEMENTATION_LIMIT_REASONS = frozenset(
+    {COST_BUDGET_EXCEEDED, MAX_TOKENS_EXCEEDED, LLM_CALLS_EXCEEDED}
+)
 _PERIOD_BUDGET_PARK_PATCH = "period-budget-park"
 _PERIOD_BUDGET_THREAD_PATCH = "period-budget-thread"
 _PLAN_REJECTED_PERSIST_PATCH = "plan-rejected-persist"
@@ -1203,6 +1207,25 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 status=CLAIM_DENIED,
                 terminal_reason=impl.terminal_reason,
             )
+
+        while (
+            impl.status != "implemented"
+            and impl.agent_completed
+            and impl.terminal_reason in _IMPLEMENTATION_LIMIT_REASONS
+            and workflow.patched(_IMPLEMENTATION_LIMIT_PARK_PATCH)
+        ):
+            if await self._park_for_implementation_limit(params, impl, workflow_id):
+                return DraftPullRequestOutput(
+                    execution_id=params.execution_id,
+                    status=HUMAN_ABANDONED,
+                    terminal_reason=HUMAN_ABANDONED,
+                    branch=impl.branch,
+                )
+            breach = self._budget_breach(await self._run_limits(params), impl)
+            if breach:
+                impl = replace(impl, terminal_reason=breach)
+            else:
+                impl = replace(impl, status="implemented", terminal_reason=COMPLETED)
 
         if impl.status != "implemented":
             await self._terminal_alert(
@@ -2229,6 +2252,30 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             usage=usage,
             used=self._limit_used(impl, reason),
         )
+
+    async def _park_for_implementation_limit(
+        self, params: DraftPullRequestInput, impl: ImplementationOutput, workflow_id: str
+    ) -> bool:
+        """Park a finished implementation that crossed a run limit, and return whether it ended.
+
+        A grant resumes the run with the agent's finished work, so the agent does not run again.
+        """
+        stage = "implementation"
+        reason = impl.terminal_reason
+        decision = await self._park_at_limit(
+            params,
+            workflow_id,
+            reason=reason,
+            stage=stage,
+            park_key=self._limit_park_key(params, stage, _RUN_LIMIT_NAMES[reason]),
+            usage=self._limit_usage(await self._run_limits(params), impl, reason),
+            used=self._limit_used(impl, reason),
+        )
+        if decision is None:
+            return False
+        await self._persist_abandoned(params, workflow_id)
+        await self._alert_abandoned(params, workflow_id, stage=stage)
+        return True
 
     def _limit_park_key(self, params: DraftPullRequestInput, stage: str, limit_name: str) -> str:
         return self._next_park_key(

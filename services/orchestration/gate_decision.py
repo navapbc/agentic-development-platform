@@ -34,7 +34,7 @@ class GateDecisionResult:
         if not self.signalled:
             return f"{self.issue_key} has no workflow parked at a human gate, nothing to resume"
         workflows = ", ".join(self.signalled)
-        return f"{self.issue_key} sent a {verb} decision for gate {self.gate} to {workflows}"
+        return f"Sent the {verb} decision on gate {self.gate} of {self.issue_key} to {workflows}"
 
 
 class GateDecisionStore(Protocol):

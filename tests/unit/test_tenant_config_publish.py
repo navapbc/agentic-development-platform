@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-import scripts.config
 from botocore.exceptions import ClientError
 from scripts import tenant_config as tenant_config_command
 from services.integration import tenant_config
@@ -51,7 +50,7 @@ def environment(tmp_path, monkeypatch) -> Iterator[Path]:
     )
     monkeypatch.setenv("PLATFORM_ENV_CONFIG_DIR", str(env))
     base = hermetic_settings(tenant="adp", ticket_backend="rebar")
-    monkeypatch.setattr(scripts.config, "get_settings", lambda: base)
+    monkeypatch.setattr(tenant_config_command, "platform_settings", lambda: base)
     tenant_config.reset()
     yield env
     tenant_config.reset()

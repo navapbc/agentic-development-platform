@@ -284,7 +284,7 @@ output "eks" {
     temporal_ca_secret_arn      = module.temporal_control_plane.client_ca_secret_arn
     deployer                    = module.eks_deployer.deploy
     secret_arns                 = try(local.eks_deploy_inputs.secrets, {})
-    tenants                     = [for entry in local.eks_tenant_inputs : { name = entry.name, secrets = entry.secrets }]
+    tenants                     = [for entry in local.eks_tenant_inputs : { name = entry.name, secrets = entry.secrets, settings = entry.settings }]
     image_settings = {
       OPENHANDS_AGENT_SERVER_IMAGE = var.eks_agent_server_image
       GATE_ENGINE_BUILDER_IMAGE    = var.eks_buildah_image

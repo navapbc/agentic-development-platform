@@ -8,7 +8,10 @@ activate it.
 
 On a workstation, config/local/tenants/<tenant>.env holds the settings and credentials
 only that tenant's pods receive. Validation applies its settings over config/local/platform.env,
-so a tenant whose file sets TICKET_BACKEND is validated against its own ticket backend.
+so a tenant whose file sets TICKET_BACKEND is validated against its own ticket backend. With
+--platform-dir, the settings come from that directory's platform.env and tenants/<tenant>.env
+instead, which `inv tenant-config-env` writes from the deployment, so a workstation's own
+settings, such as its local image references, never shape the validation of a deployed bundle.
 
 Validation also refuses a bundle that claims a value another tenant holds, such as the channel of a
 tenant on the shared Slack app, a Slack app ID, or a Jira project and intake label. The other
@@ -31,6 +34,8 @@ if TYPE_CHECKING:
     from scripts.config import Settings
 
 LOG = "[tenant-config]"
+PLATFORM_DIR_ENV = "PLATFORM_ENV_CONFIG_DIR"
+PLATFORM_ENV_NAME = "platform.env"
 
 
 def read_tenant_settings(tenants_dir: Path, tenant: str) -> dict[str, str] | None:
@@ -56,12 +61,21 @@ def apply_tenant_settings(settings: Settings, values: Mapping[str, str]) -> Sett
     return merged
 
 
+def platform_settings() -> Settings:
+    """The platform settings validation runs under, before any tenant's settings file."""
+    from scripts.config import Settings, get_settings
+
+    platform_dir = os.environ.get(PLATFORM_DIR_ENV, "")
+    if not platform_dir:
+        return get_settings()
+    files = [path for path in (Path(platform_dir) / PLATFORM_ENV_NAME,) if path.is_file()]
+    return Settings(_env_file=files)  # pyright: ignore[reportCallIssue]
+
+
 def _settings(tenant: str):
     from services.integration.credentials import env_config_dir
 
-    from scripts.config import get_settings
-
-    settings = get_settings()
+    settings = platform_settings()
     name = tenant or settings.tenant
     if name:
         own = read_tenant_settings(env_config_dir() / "tenants", name)
@@ -90,9 +104,7 @@ def _other_tenant_claims(platform_dir: Path, tenant: str) -> dict[str, frozenset
     from services.integration.tenant_claims import bundle_claims
     from services.orchestration.task_queues import TENANT_NAME
 
-    from scripts.config import get_settings
-
-    base = get_settings()
+    base = platform_settings()
     tenants_dir = platform_dir / "tenants"
     names = {
         entry.name
@@ -340,9 +352,7 @@ def _published_claims(settings, bucket: str, client) -> dict[str, frozenset]:
     from services.integration.tenant_claims import CLAIM_FILES, bundle_claims
     from services.integration.tenant_config import S3Source
 
-    from scripts.config import get_settings
-
-    base = get_settings()
+    base = platform_settings()
     tenants_dir = env_config_dir() / "tenants"
     paginator = client.get_paginator("list_objects_v2")
     tenants = sorted(
@@ -530,7 +540,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.platform_dir:
-        os.environ["PLATFORM_ENV_CONFIG_DIR"] = str(Path(args.platform_dir).resolve())
+        os.environ[PLATFORM_DIR_ENV] = str(Path(args.platform_dir).resolve())
     settings = _settings(args.tenant)
     from services.integration.credentials import ConfigError, env_config_dir
     from services.integration.tenant_config import refuse_platform_tenant_files

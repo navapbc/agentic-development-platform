@@ -82,7 +82,19 @@ variable "foundation_database_users" {
 variable "timezone" {
   description = "IANA time zone of the two schedules."
   type        = string
-  default     = "America/Chicago"
+  default     = "America/New_York"
+}
+
+variable "sleep_enabled" {
+  description = "Run the sleep at sleep_schedule. false keeps the schedule in the DISABLED state, and a manual run still sleeps the services."
+  type        = bool
+  default     = true
+}
+
+variable "wake_enabled" {
+  description = "Run the wake at wake_schedule. false keeps the schedule in the DISABLED state, and a manual run still wakes the services."
+  type        = bool
+  default     = true
 }
 
 variable "sleep_schedule" {

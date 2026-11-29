@@ -438,6 +438,7 @@ def build_tenant_alert_actions(settings: Any, client: Any) -> TenantAlertActions
             store=PostgresLimitGrants(),
             audit=record_audit_event,
             period=_period,
+            posts=SlackPosts(settings),
         ),
         tenant_jobs=build_tenant_jobs(settings, client),
     )

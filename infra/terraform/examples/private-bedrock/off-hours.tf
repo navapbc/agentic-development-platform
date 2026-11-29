@@ -41,6 +41,8 @@ module "off_hours" {
   timezone                  = var.off_hours_timezone
   sleep_schedule            = var.off_hours_sleep_schedule
   wake_schedule             = var.off_hours_wake_schedule
+  sleep_enabled             = var.off_hours_sleep_enabled
+  wake_enabled              = var.off_hours_wake_enabled
 
   tags = var.tags
 }

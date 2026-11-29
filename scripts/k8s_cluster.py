@@ -389,6 +389,33 @@ def scale(settings: Settings, replicas: int, run: Runner = process.run) -> None:
         )
 
 
+def suspend_cron_jobs(settings: Settings, run: Runner = process.run) -> None:
+    """Suspend the stack's CronJobs, which the manifests resume on the next apply."""
+    namespaces = {settings.k8s_namespace, *(namespace for namespace, _ in deployments(settings))}
+    for namespace in sorted(namespaces):
+        listed = run(
+            kubectl(settings, "--namespace", namespace, "get", "cronjobs", "--output", "name"),
+            timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        for name in listed.stdout.split():
+            run(
+                kubectl(
+                    settings,
+                    "--namespace",
+                    namespace,
+                    "patch",
+                    name,
+                    "--patch",
+                    '{"spec":{"suspend":true}}',
+                ),
+                timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
+                check=True,
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("reload", "deploy", "delete", "stop", "one-off"))
@@ -401,6 +428,7 @@ def main(argv: list[str] | None = None) -> int:
     settings = get_settings()
     if args.action == "stop":
         scale(settings, 0)
+        suspend_cron_jobs(settings)
         return 0
     if args.action == "one-off":
         return run_one_off(settings, args.command)

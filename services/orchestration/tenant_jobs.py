@@ -105,9 +105,20 @@ async def read_period_budget(
     tenant = settings.tenant.strip()
     if configured <= 0 or not tenant:
         return None
-    from services.integration.litellm_admin import LiteLLMAdminClient
+    from services.integration.litellm_admin import (
+        LiteLLMAdminClient,
+        LiteLLMAdminError,
+        ensure_tenant_team,
+        tenant_team_limits,
+    )
 
     admin = client or LiteLLMAdminClient.from_settings(settings)
+    try:
+        # A run's model key otherwise applies the team limits, and a spent budget parks every run
+        # before it issues one, so a budget set on an existing team would never gain its period.
+        await ensure_tenant_team(admin, tenant, tenant_team_limits(settings))
+    except LiteLLMAdminError as exc:
+        log.warning("tenant_team_limits_not_applied", tenant=tenant, error=str(exc))
     team = await admin.team_info(tenant)
     if team is None:
         return None

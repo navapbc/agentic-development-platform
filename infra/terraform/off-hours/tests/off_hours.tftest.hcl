@@ -94,10 +94,10 @@ run "the_schedules_invoke_the_function_in_the_time_zone_with_weekends_off" {
     condition = (
       aws_scheduler_schedule.scale["sleep"].schedule_expression == "cron(0 20 ? * * *)" &&
       aws_scheduler_schedule.scale["wake"].schedule_expression == "cron(0 7 ? * MON-FRI *)" &&
-      alltrue([for schedule in aws_scheduler_schedule.scale : schedule.schedule_expression_timezone == "America/Chicago"]) &&
+      alltrue([for schedule in aws_scheduler_schedule.scale : schedule.schedule_expression_timezone == "America/New_York" && schedule.state == "ENABLED"]) &&
       alltrue([for run, schedule in aws_scheduler_schedule.scale : schedule.target[0].arn == aws_lambda_function.scale[0].arn && jsondecode(schedule.target[0].input).Run == run])
     )
-    error_message = "The schedules do not invoke the off-hours function to sleep nightly and wake on weekdays in America/Chicago."
+    error_message = "The schedules do not invoke the off-hours function to sleep nightly and wake on weekdays in America/New_York."
   }
 
   assert {
@@ -248,6 +248,36 @@ run "a_weekend_wake_with_a_sunday_rotation_is_refused" {
   }
 
   expect_failures = [terraform_data.rotation_guard]
+}
+
+run "a_disabled_schedule_is_kept_in_the_disabled_state" {
+  command = apply
+
+  variables {
+    sleep_enabled = false
+  }
+
+  assert {
+    condition = (
+      aws_scheduler_schedule.scale["sleep"].state == "DISABLED" &&
+      aws_scheduler_schedule.scale["wake"].state == "ENABLED"
+    )
+    error_message = "sleep_enabled = false did not keep the sleep schedule disabled while the wake stays enabled."
+  }
+}
+
+run "a_disabled_weekend_wake_passes_the_rotation_guard" {
+  command = plan
+
+  variables {
+    wake_schedule = "cron(0 7 ? * * *)"
+    wake_enabled  = false
+  }
+
+  assert {
+    condition     = aws_scheduler_schedule.scale["wake"].state == "DISABLED"
+    error_message = "A disabled weekend wake was refused, although it never wakes during a rotation."
+  }
 }
 
 run "a_weekend_wake_is_allowed_when_the_rotation_is_not_on_a_sunday" {

@@ -395,14 +395,13 @@ def test_a_worker_without_a_tenant_refuses_to_start() -> None:
 def test_validation_settings_apply_the_tenant_file_over_the_base_settings(
     environment, monkeypatch
 ) -> None:
-    import scripts.config
     from scripts import tenant_config as tenant_config_command
     from tests.support import hermetic_settings
 
     base = hermetic_settings(
         tenant="adp", ticket_backend="jira", temporal_namespace="platform", log_level="INFO"
     )
-    monkeypatch.setattr(scripts.config, "get_settings", lambda: base)
+    monkeypatch.setattr(tenant_config_command, "platform_settings", lambda: base)
     (environment / "tenants" / "beta.env").write_text(
         "TICKET_BACKEND=rebar\nLOG_LEVEL=debug\nNOT_A_SETTING=x\n"
     )
@@ -548,3 +547,20 @@ def test_a_restart_in_the_worker_container_reads_the_rebar_tickets_config(
 
     assert restart.main() == 0
     assert roots == ["/srv/rebar-tickets"]
+
+
+def test_with_a_platform_directory_validation_reads_its_settings_and_not_the_checkouts(
+    tmp_path, monkeypatch
+) -> None:
+    import scripts.config
+    from scripts import tenant_config as tenant_config_command
+
+    def checkout_settings():
+        raise AssertionError("the checkout's config/local/platform.env was read")
+
+    monkeypatch.setattr(scripts.config, "get_settings", checkout_settings)
+    monkeypatch.delenv("SEMGREP_IMAGE", raising=False)
+    (tmp_path / "platform.env").write_text("SEMGREP_IMAGE=registry.example/semgrep:1\n")
+    monkeypatch.setenv("PLATFORM_ENV_CONFIG_DIR", str(tmp_path))
+
+    assert tenant_config_command.platform_settings().semgrep_image == "registry.example/semgrep:1"

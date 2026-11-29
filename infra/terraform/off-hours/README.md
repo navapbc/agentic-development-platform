@@ -31,7 +31,7 @@ The steps run as a chain of asynchronous invocations of one function rather than
 
 ## Schedule
 
-`sleep_schedule` defaults to `cron(0 20 ? * * *)`, 20:00 every day, and `wake_schedule` to `cron(0 7 ? * MON-FRI *)`, 07:00 Monday through Friday, both in `timezone`, which defaults to `America/Chicago`.
+`sleep_schedule` defaults to `cron(0 20 ? * * *)`, 20:00 every day, and `wake_schedule` to `cron(0 7 ? * MON-FRI *)`, 07:00 Monday through Friday, both in `timezone`, which defaults to `America/New_York`. `sleep_enabled = false` or `wake_enabled = false` keeps that schedule in the `DISABLED` state, so an apply leaves it disabled, and a manual run as [Running it outside the schedule](#running-it-outside-the-schedule) shows still works. The weekend wake guard ignores a disabled wake.
 
 ## Sleep
 

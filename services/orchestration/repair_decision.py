@@ -33,7 +33,7 @@ class RepairDecisionResult:
         if not self.signalled:
             return f"{self.issue_key} has no workflow parked for human repair, nothing to resume"
         workflows = ", ".join(self.signalled)
-        return f"{self.issue_key} sent a {verb} decision to {workflows}"
+        return f"Sent the {verb} decision for {self.issue_key} to {workflows}"
 
 
 class RepairDecisionStore(Protocol):

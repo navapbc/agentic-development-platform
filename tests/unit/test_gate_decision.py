@@ -42,7 +42,7 @@ async def test_approve_decision_signals_the_parked_workflow():
     assert result.resumed
     assert result.approved is True
     assert signaller.sent == [("draft-pr-ADSER-24-intake-39d2c862", "plan", True, "tech-lead")]
-    assert "sent a approve decision for gate plan" in result.message
+    assert "Sent the approve decision on gate plan of" in result.message
 
 
 @pytest.mark.asyncio
@@ -63,7 +63,7 @@ async def test_reject_decision_signals_the_parked_workflow():
     assert signaller.sent == [
         ("draft-pr-ADSER-24-intake-39d2c862", "security-review", False, "security-lead")
     ]
-    assert "sent a reject decision for gate security-review" in result.message
+    assert "Sent the reject decision on gate security-review of" in result.message
 
 
 @pytest.mark.asyncio

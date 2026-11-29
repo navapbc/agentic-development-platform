@@ -16,9 +16,9 @@ import math
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_DOWN, Decimal
 from typing import Any, Protocol
 
 import structlog
@@ -59,6 +59,7 @@ PERIOD_SCOPE = "period"
 REQUESTED = "requested"
 GRANTED = "granted"
 RESERVED_STATES = frozenset({REQUESTED, GRANTED})
+AMOUNT_QUANTUM = Decimal("0.0001")
 """The states whose amounts count against the band, so pending requests cannot overrun it."""
 DENIED = "denied"
 
@@ -545,6 +546,15 @@ class LimitIncreaseRequest:
     """The tenant post the request was made on, which the decision edits and replies to."""
 
 
+def stored_amount(amount: float) -> float:
+    """``amount`` rounded down to the four decimal places limit_grants.amount stores.
+
+    The band check runs on the stored amount, so an Approve that reads the row back checks the
+    same amount the request passed.
+    """
+    return float(Decimal(str(amount)).quantize(AMOUNT_QUANTUM, rounding=ROUND_DOWN))
+
+
 async def request_limit_increase(
     request: LimitIncreaseRequest,
     *,
@@ -560,6 +570,7 @@ async def request_limit_increase(
     it reached the administrators and ``refused`` when it did not.
     """
     at = now or datetime.now(UTC)
+    request = replace(request, amount=stored_amount(request.amount))
     scope = limit_scope(request.limit_name)
     if scope == RUN_SCOPE and not request.execution_id:
         raise ValueError(f"{request.limit_name} is a run limit and needs the run's execution ID")
@@ -943,12 +954,16 @@ class LimitRequests:
         audit: Callable[[AuditEvent], Awaitable[Any]],
         deliver: Callable[[AlertMessage, Any], list[str]] = deliver_admin_alert,
         period: Callable[[], Awaitable[BudgetPeriod | None]] | None = None,
+        posts: Any = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._settings = settings
         self._store = store
         self._audit = audit
         self._deliver = deliver
         self._period = period
+        self._posts = posts
+        self._clock = clock
 
     async def act(self, request: AlertRequest) -> AlertOutcome:
         ref = LimitRequestRef.parse(request.alert_id)
@@ -978,6 +993,14 @@ class LimitRequests:
             amount = math.nan
         if not math.isfinite(amount):
             return AlertOutcome(reply="Choose an amount under Request increase.")
+        # Sending the post's blocks back also clears the amount the select shows.
+        requested = status_blocks(
+            request.message_blocks,
+            PostState.INCREASE_REQUESTED,
+            actor=request.actor,
+            at=self._clock(),
+            note=f"{_amount(stored_amount(amount))} more of {ref.limit_name}.",
+        )
         outcome = await request_limit_increase(
             LimitIncreaseRequest(
                 tenant=request.tenant,
@@ -989,9 +1012,7 @@ class LimitRequests:
                 period=period,
                 requester_type=request.actor_type,
                 tenant_post=SlackPostRef(
-                    request.channel,
-                    request.message_ts,
-                    blocks=json.dumps(list(request.message_blocks)),
+                    request.channel, request.message_ts, blocks=json.dumps(requested)
                 )
                 if request.message_ts
                 else None,
@@ -1001,4 +1022,9 @@ class LimitRequests:
             audit=self._audit,
             deliver=self._deliver,
         )
+        if outcome.accepted and request.message_ts and self._posts is not None:
+            post = SlackPostRef(request.channel, request.message_ts)
+            await self._posts.update(
+                post, text=f"Increase requested by {actor_words(request.actor)}", blocks=requested
+            )
         return AlertOutcome(reply=outcome.reply, applied=outcome.accepted)

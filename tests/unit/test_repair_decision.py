@@ -35,7 +35,7 @@ async def test_retry_decision_signals_the_parked_workflow():
     assert result.resumed
     assert result.retry is True
     assert signaller.sent == [("draft-pr-ADSER-24-intake-39d2c862", True, "operator")]
-    assert "sent a retry decision" in result.message
+    assert "Sent the retry decision for" in result.message
 
 
 @pytest.mark.asyncio
@@ -49,7 +49,7 @@ async def test_abandon_decision_signals_the_parked_workflow():
 
     assert result.retry is False
     assert signaller.sent == [("draft-pr-ADSER-24-intake-39d2c862", False, "release-manager")]
-    assert "sent a abandon decision" in result.message
+    assert "Sent the abandon decision for" in result.message
 
 
 @pytest.mark.asyncio

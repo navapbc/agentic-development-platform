@@ -97,7 +97,7 @@ resource "terraform_data" "rotation_guard" {
 
   lifecycle {
     precondition {
-      condition     = !local.sunday_rotation || !local.wakes_weekends
+      condition     = !var.wake_enabled || !local.sunday_rotation || !local.wakes_weekends
       error_message = "The secret store rotates on a Sunday, and wake_schedule wakes on a weekend, so a rotation could find the services running and refuse their new connections. Wake on weekdays only, or move the rotation."
     }
   }
@@ -557,6 +557,7 @@ resource "aws_scheduler_schedule" "scale" {
   description                  = each.key == "sleep" ? "Scale the platform services to zero for the night." : "Restore the platform services for the day."
   schedule_expression          = each.value
   schedule_expression_timezone = var.timezone
+  state                        = (each.key == "sleep" ? var.sleep_enabled : var.wake_enabled) ? "ENABLED" : "DISABLED"
 
   flexible_time_window {
     mode = "OFF"

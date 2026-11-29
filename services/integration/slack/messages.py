@@ -271,6 +271,7 @@ class PostState(StrEnum):
     RESTARTED = "restarted"
     GRANTED = "granted"
     DENIED = "denied"
+    INCREASE_REQUESTED = "increase_requested"
     JOBS_PAUSED = "jobs_paused"
     JOBS_RESUMED = "jobs_resumed"
     PERIOD_RESET = "period_reset"
@@ -297,6 +298,7 @@ _STATE_LABELS = {
     PostState.RESTARTED: "Restarted",
     PostState.GRANTED: "Granted",
     PostState.DENIED: "Denied",
+    PostState.INCREASE_REQUESTED: "Increase requested",
     PostState.JOBS_PAUSED: "Jobs parked",
     PostState.JOBS_RESUMED: "Jobs resumed",
     PostState.PERIOD_RESET: "The budget period reset",
@@ -307,7 +309,7 @@ _STATE_LABELS = {
         "These buttons were replaced. Newer buttons follow in this thread"
     ),
 }
-_KEEPS_BUTTONS = frozenset({PostState.ACKNOWLEDGED})
+_KEEPS_BUTTONS = frozenset({PostState.ACKNOWLEDGED, PostState.INCREASE_REQUESTED})
 
 
 def actor_mrkdwn(actor: str) -> str:

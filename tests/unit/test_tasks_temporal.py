@@ -130,6 +130,7 @@ def test_local_up_starts_compose_then_the_cluster_with_credentials_and_repositor
         f"{COMPOSE} up -d --wait --wait-timeout 600 temporal",
         f"{COMPOSE} run --rm temporal-admin-tools namespace",
         f"{COMPOSE} up -d --wait --wait-timeout 600 --remove-orphans",
+        f"{COMPOSE} --profile registry up -d --wait registry",
         f"{tasks_module.HOST_PYTHON} -m scripts.k8s_cluster reload --build-id {BUILD_ID} "
         "--compose-file compose.yaml",
         f"{tasks_module.HOST_PYTHON} -m scripts.aws_login",
@@ -154,7 +155,10 @@ def test_local_up_accepts_a_database_at_the_target_schema(project):
     tasks_module.local_up(context)
 
     stack = [command for command, _ in context.commands if command.startswith(COMPOSE)]
-    assert stack[-1] == f"{COMPOSE} up -d --wait --wait-timeout 600 --remove-orphans"
+    assert stack[-2:] == [
+        f"{COMPOSE} up -d --wait --wait-timeout 600 --remove-orphans",
+        f"{COMPOSE} --profile registry up -d --wait registry",
+    ]
 
 
 def test_local_up_refuses_to_skip_minor_releases(project):

@@ -104,6 +104,7 @@ EXPECTED_TASKS = {
     "runtime-images",
     "tenant-config-validate",
     "tenant-config-publish",
+    "tenant-config-env",
     "tenant-config-claims",
     "tenant-verify-aws",
     "webhook-setup",

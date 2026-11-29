@@ -595,8 +595,9 @@ def _slot_state(deployment: Mapping[str, Any] | None, container: str) -> SlotSta
 def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
     """Decide the slots of each tenant worker for the inputs' platform build, changing nothing.
 
-    Raises DeployError, naming each pinned build and its executions, when a worker has no slot
-    for the build because both slots hold builds with pinned runs.
+    A worker keeps a drain slot only for its own tenant's pinned runs. Raises DeployError, naming
+    each pinned build and its executions, when a worker has no slot for the build because both
+    slots hold builds with pinned runs.
     """
     from scripts.tenant_render import CURRENT_SLOT, DRAIN_SLOT, review_namespace, worker_namespace
 
@@ -610,17 +611,19 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
     moves: list[SlotMove] = []
     refusals: list[str] = []
     for worker in [*tenant_workers(inputs), *tenant_review_workers(inputs)]:
-        container = _namespaced(worker)[1]
+        namespace, container = _namespaced(worker)
+        tenant = tenant_of.get(namespace, "")
+        tenant_pinned = PinnedRuns(lambda b, tenant=tenant: tenant_runs(pinned(b), tenant))
         current, drain = get_deployment(worker), get_deployment(drain_of(worker))
         slots = {
             CURRENT_SLOT: _slot_state(current, container),
             DRAIN_SLOT: _slot_state(drain, container),
         }
-        plan = choose_slots(slots, build, pinned)
+        plan = choose_slots(slots, build, tenant_pinned)
         if isinstance(plan, SlotRefusal):
             refusals.append(f"{worker} has no slot for build {build}, since {plan.describe()}.")
             continue
-        draining = plan.drain is not None and not may_stop(slots[plan.drain], pinned)
+        draining = plan.drain is not None and not may_stop(slots[plan.drain], tenant_pinned)
         copies_current = draining and plan.drain == CURRENT_SLOT
         current_build = slots[CURRENT_SLOT].build
         moves.append(
@@ -632,7 +635,7 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
                 copies_current,
                 drain is not None,
                 current_build if current_build not in ("", build) and not copies_current else None,
-                tenant_of.get(_namespaced(worker)[0], ""),
+                tenant,
             )
         )
     if refusals:
