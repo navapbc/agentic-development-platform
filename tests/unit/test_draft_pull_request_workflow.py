@@ -5835,10 +5835,12 @@ async def test_a_model_path_resume_before_the_resume_wait_patch_replays(monkeypa
 
     async def resume(handle) -> None:
         from services.orchestration.temporal_workflows.suspendable import STALE_DECISION
+        from temporalio.service import RPCError, RPCStatusCode
 
         key = await _await_model_path_park(handle)
-        # Before the patch, a worker that evicted the run applies the update before it replays to
-        # the park and refuses it as stale, so the resume is repeated as an operator would.
+        # Before the patch, a worker that evicted the run either refuses the update as stale,
+        # applying it before it replays to the park, or fails the task that carried it, which drops
+        # the update as NOT_FOUND. The resume is repeated as resume_park's next caller would.
         for _ in range(40):
             try:
                 await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
@@ -5846,7 +5848,10 @@ async def test_a_model_path_resume_before_the_resume_wait_patch_replays(monkeypa
             except WorkflowUpdateFailedError as exc:
                 if STALE_DECISION not in str(exc.cause):
                     raise
-                await asyncio.sleep(0.05)
+            except RPCError as exc:
+                if exc.status != RPCStatusCode.NOT_FOUND:
+                    raise
+            await asyncio.sleep(0.05)
         raise AssertionError("the run refused every resume of its model path park")
 
     result = await _record_before_patch(
