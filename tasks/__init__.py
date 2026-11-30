@@ -1172,15 +1172,17 @@ def aws_destroy(
         "var_file": "Var file in the composition root (default greenfield.tfvars).",
         "region": "AWS region for the deploy (empty uses AWS_REGION).",
         "yes": "Apply the plan without asking.",
+        "allow_sleep_window": "Release even when the off-hours sleep runs within the hour.",
     }
 )
-def aws_release(c, var_file="greenfield.tfvars", region="", yes=False):
+def aws_release(c, var_file="greenfield.tfvars", region="", yes=False, allow_sleep_window=False):
     """Plan and apply the composition root with the published images, then deploy ECS and EKS."""
     from scripts.config import get_settings
 
     flags = f" --var-file {shlex.quote(var_file)}"
     flags += f" --region {shlex.quote(region)}" if region else ""
     flags += " --yes" if yes else ""
+    flags += " --allow-sleep-window" if allow_sleep_window else ""
     c.run(f"{HOST_PYTHON} -m scripts.aws_release{flags}", pty=True, env=_aws_env(get_settings()))
 
 

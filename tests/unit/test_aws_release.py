@@ -191,3 +191,31 @@ def test_a_refused_preflight_stops_the_release_before_the_platform_deploy(monkey
 
     assert code == 1
     assert steps == [["eks-deploy", "--region", "us-east-1", "preflight"]]
+
+
+@pytest.mark.parametrize(
+    ("refusals", "verbs", "message"),
+    [
+        (["due"], [], "The release does not start"),
+        (["", "due"], ["plan", "apply"], "The apply finished and the deploy does not start"),
+    ],
+    ids=["before the plan", "after the apply"],
+)
+def test_a_sleep_due_within_the_hour_stops_the_release_before_it_deploys(
+    root: Path, refusals, verbs, message
+) -> None:
+    terraform = _Terraform(aws_release.CHANGES)
+    pending = iter(refusals)
+    deployed: list[bool] = []
+
+    with pytest.raises(aws_release.ReleaseError, match=message):
+        aws_release.release(
+            root / "greenfield.tfvars",
+            confirm=lambda: True,
+            deploy=lambda: deployed.append(True) or 0,
+            run=terraform,
+            sleep_refusal=lambda: next(pending),
+        )
+
+    assert terraform.verbs() == verbs
+    assert deployed == []

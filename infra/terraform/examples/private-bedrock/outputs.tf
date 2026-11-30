@@ -226,7 +226,7 @@ output "temporal_deploy" {
 }
 
 output "off_hours" {
-  description = "The function that runs the sleep and wake steps, the dead-letter queue of the schedule deliveries it did not receive, the parameter holding the counts the wake restores, the alert topic, and the metric namespace."
+  description = "The function that runs the sleep and wake steps, the dead-letter queue of the schedule deliveries it did not receive, the parameter holding the counts the wake restores, the alert topic, the metric namespace, and the sleep schedule."
   value = {
     function_name         = module.off_hours.function_name
     function_arn          = module.off_hours.function_arn
@@ -234,6 +234,7 @@ output "off_hours" {
     wake_counts_parameter = module.off_hours.wake_counts_parameter
     alert_topic_arn       = module.off_hours.alert_topic_arn
     metric_namespace      = module.off_hours.metric_namespace
+    sleep_schedule_name   = module.off_hours.sleep_schedule_name
   }
 }
 

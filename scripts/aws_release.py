@@ -16,6 +16,10 @@ role_bootstrap_function_name, so a database role the apply added exists before `
 the services log in. A root without that output, or with no function in it, creates no role. The
 bootstrap function refuses while a rotation is in progress on a role secret, which stops the
 release before the platform deploy.
+
+The release refuses to start, and to deploy after the apply, while the off-hours sleep is due
+within the hour, since the sleep would stop the workloads it deploys. The check after the apply
+reads the schedule the apply wrote. --allow-sleep-window skips both checks.
 """
 
 from __future__ import annotations
@@ -103,7 +107,10 @@ def release(
     confirm: Callable[[], bool],
     deploy: Callable[[], int],
     run: Runner = process.run,
+    sleep_refusal: Callable[[], str] = lambda: "",
 ) -> int:
+    if refusal := sleep_refusal():
+        raise ReleaseError(f"The release does not start, because {refusal}")
     images = read_images(IMAGES_FILE)
     shadowed = shadowing_variables(var_file, images)
     if shadowed:
@@ -117,11 +124,31 @@ def release(
                 print(f"{LOG} not applied")
                 return 1
             apply(run)
+            if refusal := sleep_refusal():
+                raise ReleaseError(
+                    f"The apply finished and the deploy does not start, because {refusal} "
+                    "Run inv aws-release again after the wake, which deploys the applied root."
+                )
         else:
             print(f"{LOG} the composition root already matches, nothing to apply")
     finally:
         (ROOT / PLAN).unlink(missing_ok=True)
     return deploy()
+
+
+def deployed_sleep_refusal(run: Runner = process.run) -> str:
+    """Why the deployed off-hours sleep keeps a release from running now, or an empty string."""
+    from datetime import UTC, datetime
+
+    import boto3
+
+    from scripts.sleep_window import read_sleep_schedule, sleep_window_refusal
+
+    off_hours = root_outputs(run).get("off_hours")
+    if not off_hours:
+        return ""
+    schedule = read_sleep_schedule(off_hours, boto3.client("scheduler"))
+    return sleep_window_refusal(schedule, datetime.now(UTC))
 
 
 def root_outputs(run: Runner = process.run) -> dict[str, Any]:
@@ -166,6 +193,11 @@ def main(argv: list[str] | None = None) -> int:
         "--region", default="", help="Region for the deploy. Defaults to AWS_REGION."
     )
     parser.add_argument("--yes", action="store_true", help="Apply without asking.")
+    parser.add_argument(
+        "--allow-sleep-window",
+        action="store_true",
+        help="Release even when the off-hours sleep runs within the hour.",
+    )
     args = parser.parse_args(argv)
 
     def confirm() -> bool:
@@ -179,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
             ROOT / args.var_file,
             confirm=confirm,
             deploy=lambda: deploy(deploy_args),
+            sleep_refusal=(lambda: "") if args.allow_sleep_window else deployed_sleep_refusal,
         )
     except ReleaseError as exc:
         print(f"{LOG} {exc}", file=sys.stderr)

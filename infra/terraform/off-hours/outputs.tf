@@ -32,3 +32,8 @@ output "metric_namespace" {
   description = "CloudWatch namespace of the Completed, Failed, and CheckFindings metrics. Null when disabled."
   value       = local.enabled ? local.metric_namespace : null
 }
+
+output "sleep_schedule_name" {
+  description = "EventBridge Scheduler schedule that starts the sleep, which inv aws-release reads to keep a release out of the sleep window. Null when disabled."
+  value       = try(aws_scheduler_schedule.scale["sleep"].name, null)
+}
