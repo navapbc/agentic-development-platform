@@ -3792,7 +3792,9 @@ class _PreParkKeyDraftPr(DraftPullRequestWorkflow):
         return False
 
 
-def _unsandboxed_worker(env, task_queue: str, activities, workflow_class):
+def _unsandboxed_worker(
+    env, task_queue: str, activities, workflow_class, *, max_cached_workflows: int = 0
+):
     from temporalio.worker import UnsandboxedWorkflowRunner
 
     return Worker(
@@ -3801,7 +3803,7 @@ def _unsandboxed_worker(env, task_queue: str, activities, workflow_class):
         workflows=[workflow_class, *_CHILD_WORKFLOWS],
         workflow_runner=UnsandboxedWorkflowRunner(),
         activities=activities,
-        max_cached_workflows=0,
+        max_cached_workflows=max_cached_workflows,
     )
 
 
@@ -4415,6 +4417,31 @@ async def _await_model_path_park(handle, previous_key: str = "") -> str:
             return key
         await asyncio.sleep(0.05)
     raise AssertionError(f"no model path park: {state}")
+
+
+async def _await_quiescent(handle) -> None:
+    """Wait until the run has no activity in flight and its last workflow task completed."""
+    from temporalio.api.enums.v1 import EventType
+
+    finished = {
+        EventType.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+        EventType.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+        EventType.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+        EventType.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+    }
+    for _ in range(200):
+        events = (await handle.fetch_history()).events
+        scheduled = sum(
+            e.event_type == EventType.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED for e in events
+        )
+        if events[
+            -1
+        ].event_type == EventType.EVENT_TYPE_WORKFLOW_TASK_COMPLETED and scheduled == sum(
+            e.event_type in finished for e in events
+        ):
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("the run did not settle at its park")
 
 
 def _plan_child_ids(history) -> list[str]:
@@ -5730,7 +5757,9 @@ async def test_a_commit_inside_the_file_impact_records_no_outside_files_event():
     assert "file impact" not in pr_opens[0].body
 
 
-async def _record_before_patch(monkeypatch, patch_id: str, activities, params, drive=None):
+async def _record_before_patch(
+    monkeypatch, patch_id: str, activities, params, drive=None, *, max_cached_workflows: int = 0
+):
     """Run a workflow whose ``workflow.patched`` answers False for ``patch_id`` without recording
     its marker, as a build before the patch ran it, and replay its history on this build."""
     from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
@@ -5742,7 +5771,13 @@ async def _record_before_patch(monkeypatch, patch_id: str, activities, params, d
             pre_patch.setattr(
                 workflow, "patched", lambda patch: patch != patch_id and patched(patch)
             )
-            async with _unsandboxed_worker(env, task_queue, activities, DraftPullRequestWorkflow):
+            async with _unsandboxed_worker(
+                env,
+                task_queue,
+                activities,
+                DraftPullRequestWorkflow,
+                max_cached_workflows=max_cached_workflows,
+            ):
                 handle = await env.client.start_workflow(
                     DraftPullRequestWorkflow.run,
                     params,
@@ -5842,28 +5877,20 @@ async def test_a_model_path_resume_before_the_resume_wait_patch_replays(monkeypa
     activities = _model_path_outages(_make_activities(None, 1, [], [], []), ["bedrock_path"], [])
 
     async def resume(handle) -> None:
-        from services.orchestration.temporal_workflows.suspendable import STALE_DECISION
-        from temporalio.service import RPCError, RPCStatusCode
-
         key = await _await_model_path_park(handle)
-        # Before the patch, a worker that evicted the run either refuses the update as stale,
-        # applying it before it replays to the park, or fails the task that carried it, which drops
-        # the update as NOT_FOUND. The resume is repeated as resume_park's next caller would.
-        for _ in range(40):
-            try:
-                await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
-                return
-            except WorkflowUpdateFailedError as exc:
-                if STALE_DECISION not in str(exc.cause):
-                    raise
-            except RPCError as exc:
-                if exc.status != RPCStatusCode.NOT_FOUND:
-                    raise
-            await asyncio.sleep(0.05)
-        raise AssertionError("the run refused every resume of its model path park")
+        # The handler before the patch checks the park without waiting, so a resume it applies
+        # reaches a cached run that is idle at the park. A run the worker rebuilds from history
+        # for the update can meet the handler before the park and refuse it as stale.
+        await _await_quiescent(handle)
+        await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
 
     result = await _record_before_patch(
-        monkeypatch, "model-path-resume-wait", activities, _ci_input(run_planning=True), resume
+        monkeypatch,
+        "model-path-resume-wait",
+        activities,
+        _ci_input(run_planning=True),
+        resume,
+        max_cached_workflows=100,
     )
 
     assert result.status == PR_PROMOTED
