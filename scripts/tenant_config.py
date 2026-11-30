@@ -224,14 +224,11 @@ def validate(directory: Path, settings, bucket: str = "", client=None) -> bool:
     return _validated_claims(directory, settings, bucket, client) is not None
 
 
-def _validated_claims(directory: Path, settings, bucket: str, client) -> frozenset | None:
-    """Return the claims of a valid bundle, or None after reporting why the bundle is invalid."""
+def bundle_problems(directory: Path, settings) -> str:
+    """Return why a worker would refuse the bundle in directory, or an empty string."""
     from services.integration.credentials import ConfigError
-    from services.integration.tenant_claims import bundle_claims
     from services.integration.tenant_config import validate_bundle
 
-    if not settings.tenant:
-        raise SystemExit(f"{LOG} name the tenant with --tenant or TENANT")
     with tempfile.TemporaryDirectory(prefix="tenant-config-") as staging:
         entries = sorted(directory.iterdir()) if directory.is_dir() else []
         for entry in entries:
@@ -240,8 +237,28 @@ def _validated_claims(directory: Path, settings, bucket: str, client) -> frozens
         try:
             validate_bundle(Path(staging), settings)
         except ConfigError as exc:
-            print(f"{LOG} {settings.tenant}: {exc}", file=sys.stderr)
-            return None
+            return str(exc)
+    return ""
+
+
+def local_bundle_problems(tenant: str) -> str:
+    """Return why the tenant's worker would refuse the bundle of config/local/tenants/<tenant>."""
+    from services.integration.credentials import env_config_dir
+
+    return bundle_problems(env_config_dir() / "tenants" / tenant, _settings(tenant))
+
+
+def _validated_claims(directory: Path, settings, bucket: str, client) -> frozenset | None:
+    """Return the claims of a valid bundle, or None after reporting why the bundle is invalid."""
+    from services.integration.credentials import ConfigError
+    from services.integration.tenant_claims import bundle_claims
+
+    if not settings.tenant:
+        raise SystemExit(f"{LOG} name the tenant with --tenant or TENANT")
+    problems = bundle_problems(directory, settings)
+    if problems:
+        print(f"{LOG} {settings.tenant}: {problems}", file=sys.stderr)
+        return None
     try:
         claims = bundle_claims(tenant_files(directory), settings.ticket_backend)
     except ConfigError as exc:

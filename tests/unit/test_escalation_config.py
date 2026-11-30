@@ -165,6 +165,17 @@ def test_config_check_refuses_a_tenant_only_file_in_the_platform_directory(
     assert "config/local/tenants/<tenant>/" in output
 
 
+def test_config_check_refuses_a_bundle_the_worker_would_refuse(environment, capsys) -> None:
+    tickets = TICKETS.replace("/srv/rebar-tickets", ".agent-workspaces/rebar-tickets")
+    (tenant_dir(environment) / "tickets.yaml").write_text(tickets)
+
+    assert config_check.main() == 1
+
+    output = capsys.readouterr().out
+    assert "[config-check] tenants/adp: INVALID, the tenant config bundle is refused" in output
+    assert "backend.repo_root must be an absolute path" in output
+
+
 def test_config_check_reports_a_current_escalation_file(environment, capsys) -> None:
     _copy_escalation_template(environment)
     (tenant_dir(environment) / "escalation.yaml").write_text(SLACK)

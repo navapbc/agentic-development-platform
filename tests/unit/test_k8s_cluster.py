@@ -645,6 +645,42 @@ def test_the_rollout_list_follows_the_checkout_config_not_platform_env_config_di
     assert ("ns", "slack-poster") in deployments(settings, root=checkout)
 
 
+@pytest.mark.parametrize("volumes", [True, False])
+def test_a_delete_with_the_volumes_removes_the_session_credentials(monkeypatch, volumes) -> None:
+    inputs: list[str] = []
+    monkeypatch.setattr(
+        "scripts.aws_login.credential_namespaces", lambda settings: ["ns", "tenant-a-review"]
+    )
+
+    def run(argv, **kwargs):
+        inputs.append(kwargs["input"])
+        return process.CompletedProcess(argv, 0, "", "")
+
+    k8s_cluster.delete(
+        hermetic_settings(k8s_namespace="ns"), [{"kind": "Deployment"}], volumes=volumes, run=run
+    )
+
+    deleted = [
+        (doc["kind"], doc.get("metadata", {}).get("namespace", ""))
+        for doc in yaml.safe_load_all(inputs[0])
+    ]
+    secrets = [("Secret", "ns"), ("Secret", "tenant-a-review")] if volumes else []
+    assert deleted == [("Deployment", ""), *secrets]
+
+
+def test_a_reload_refuses_a_tenant_whose_worker_would_refuse_its_bundle(monkeypatch) -> None:
+    problems = {"adp": "", "beta": "tickets.yaml: backend.repo_root must be an absolute path"}
+    monkeypatch.setattr("scripts.tenant_config.local_bundle_problems", problems.__getitem__)
+
+    with pytest.raises(SystemExit) as refused:
+        k8s_cluster.refuse_invalid_bundles(["adp", "beta"])
+
+    message = str(refused.value)
+    assert "tenant beta is not deployed" in message
+    assert "config/local/tenants/beta/. tickets.yaml" in message
+    assert "tenant adp" not in message
+
+
 def test_the_retired_objects_are_deleted_from_the_configured_namespaces() -> None:
     calls: list[list[str]] = []
     settings = hermetic_settings(k8s_namespace="ns", openhands_sandbox_namespace="sbx")
@@ -713,6 +749,14 @@ def _review(documents: list[dict], tenant: str) -> dict:
 def _worker_env(documents: list[dict], tenant: str) -> dict[str, str]:
     container = _worker(documents, tenant)["spec"]["template"]["spec"]["containers"][0]
     return {e["name"]: e["value"] for e in container["env"] if "value" in e}
+
+
+def test_each_tenant_worker_runs_the_gate_engines_and_scanners_in_pods(tmp_path: Path) -> None:
+    documents = _rendered(tmp_path, _beta_files(), adp=ADP_ENV)
+
+    for tenant in ("adp", "beta"):
+        env = _worker_env(documents, tenant)
+        assert (env["GATE_ENGINE_EXECUTION"], env["SCANNER_EXECUTION"]) == ("pod", "pod")
 
 
 def _bundle_sources(documents: list[dict], tenant: str) -> list[dict]:

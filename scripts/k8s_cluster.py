@@ -361,14 +361,47 @@ def removable(documents: Sequence[dict], *, volumes: bool) -> list[dict]:
     return [document for document in documents if document["kind"] not in kept]
 
 
+def refuse_invalid_bundles(names: Sequence[str]) -> None:
+    """Refuse to deploy while a tenant's worker would refuse its bundle and fail to start."""
+    from scripts.tenant_config import local_bundle_problems
+
+    refused = {name: problems for name in names if (problems := local_bundle_problems(name))}
+    if refused:
+        raise SystemExit(
+            "\n".join(
+                f"{LOG} tenant {name} is not deployed, because its worker would refuse "
+                f"config/local/tenants/{name}/. {problems}"
+                for name, problems in refused.items()
+            )
+        )
+
+
+def credential_secrets(settings: Settings) -> list[dict]:
+    """Return the aws-credentials Secrets inv aws-login writes, which no rendered manifest holds."""
+    from scripts.aws_login import CREDENTIALS_OBJECT, credential_namespaces
+
+    return [
+        {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": CREDENTIALS_OBJECT, "namespace": namespace},
+        }
+        for namespace in credential_namespaces(settings)
+    ]
+
+
 def delete(
     settings: Settings, documents: Sequence[dict], *, volumes: bool, run: Runner = process.run
 ) -> None:
+    """Delete the rendered resources, and with ``volumes`` the session credentials as well."""
     from scripts.k8s_render import dump
 
+    removed = removable(documents, volumes=volumes)
+    if volumes:
+        removed = [*removed, *credential_secrets(settings)]
     run(
         kubectl(settings, "delete", "--ignore-not-found", "-f", "-"),
-        input=dump(removable(documents, volumes=volumes)),
+        input=dump(removed),
         text=True,
         timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
         check=True,
@@ -434,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_one_off(settings, args.command)
     if not args.build_id:
         parser.error(f"{args.action} needs --build-id")
+    if args.action in ("reload", "deploy"):
+        refuse_invalid_bundles(tenants())
     documents = rendered(settings, args.build_id, args.compose_files)
     if args.action == "delete":
         delete(settings, documents, volumes=args.volumes)

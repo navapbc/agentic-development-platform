@@ -116,8 +116,9 @@ def _alert_rejected(identity: BundleIdentity, reason: str) -> None:
         AlertMessage(
             subject=f"Config bundle {identity.id} of tenant {identity.tenant} was refused",
             body=(
-                f"The workers refused config bundle {identity.id} of tenant {identity.tenant} "
-                f"and keep the last valid bundle active.\n{reason}"
+                f"The workers refused config bundle {identity.id} of tenant {identity.tenant}. "
+                "A worker that holds a valid bundle of the tenant keeps it active, and a worker "
+                f"that holds none does not start until a valid bundle replaces this one.\n{reason}"
             ),
             issue_key="",
         )

@@ -246,6 +246,18 @@ class BundleStore:
                 raise
         return target
 
+    def _rejection_record(self, identity: BundleIdentity) -> Path:
+        return self.root / f".rejected-{identity.id}"
+
+    def rejection(self, identity: BundleIdentity) -> str | None:
+        """Return the reason this store recorded for refusing the bundle, or None."""
+        record = self._rejection_record(identity)
+        return record.read_text(encoding="utf-8") if record.is_file() else None
+
+    def record_rejection(self, identity: BundleIdentity, reason: str) -> None:
+        self.root.mkdir(parents=True, exist_ok=True)
+        self._rejection_record(identity).write_text(reason, encoding="utf-8")
+
     def prune(self, keep: int, protect: set[Path]) -> None:
         entries = sorted(
             (path for path in self.root.iterdir() if path.is_dir() and path not in protect),
@@ -549,6 +561,15 @@ class TenantConfig:
                 return False
             if latest.id in self._rejected:
                 return False
+            recorded = self.store.rejection(latest)
+            if recorded is not None:
+                self._rejected.add(latest.id)
+                log.error(
+                    "bundle %s of tenant %s stays refused: %s", latest.id, self.tenant, recorded
+                )
+                if self.active is None:
+                    raise ConfigError(recorded)
+                return False
             path = self.store.get(latest) or self.store.put(self.source.fetch(latest))
             try:
                 validate_bundle(path, self.settings)
@@ -556,6 +577,7 @@ class TenantConfig:
                 self._rejected.add(latest.id)
                 shutil.rmtree(path, ignore_errors=True)
                 reason = str(exc)
+                self.store.record_rejection(latest, reason)
                 log.error("rejected bundle %s of tenant %s: %s", latest.id, self.tenant, reason)
                 if self.on_rejected is not None:
                     self.on_rejected(latest, reason)

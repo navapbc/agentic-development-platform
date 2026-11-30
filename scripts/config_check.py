@@ -116,6 +116,18 @@ def _report(name: str, label: str, settings: Settings) -> int:
     return failed
 
 
+def report_bundle(tenant: str) -> int:
+    """Print whether the tenant's worker accepts its bundle, and return 1 when it refuses it."""
+    from scripts.tenant_config import local_bundle_problems
+
+    problems = local_bundle_problems(tenant)
+    if problems:
+        print(f"[config-check] tenants/{tenant}: INVALID, {problems}")
+        return 1
+    print(f"[config-check] tenants/{tenant}: the worker accepts the bundle")
+    return 0
+
+
 def report_platform_escalation() -> int:
     """Print the administrator destination, and return 1 when the file is refused."""
     try:
@@ -160,6 +172,7 @@ def main() -> int:
             _TENANT_SECRETS,
             f"tenants/{tenant}/",
         )
+        outdated += report_bundle(tenant)
     outdated += report_required_secrets(EnvSecretResolver(), _PLATFORM_SECRETS)
     return 1 if outdated else 0
 

@@ -127,6 +127,8 @@ spec:
               value: "true"
             - name: GATE_ENGINE_EXECUTION
               value: pod
+            - name: SCANNER_EXECUTION
+              value: pod
             - name: SLACK_POSTING_URL
               value: https://slack-poster:8160
             - name: SLACK_POSTING_TOKEN_FILE

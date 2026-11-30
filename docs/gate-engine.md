@@ -161,7 +161,7 @@ Credentials reach the pod as files over the exec stream and are removed before p
 
 The `semgrep`, `trivy`, and `osv-scanner` gates are built in, so they carry no engine config. They read `SCANNER_EXECUTION` instead, which follows the same subprocess-or-pod split the external gates use.
 
-`subprocess`, the default, invokes the scanner binary on the worker. When the binary is absent the gate reports a `ScannerError` naming the binary and pointing at pod mode, rather than surfacing a bare `FileNotFoundError`.
+`subprocess`, the default, invokes the scanner binary on the worker. When the binary is absent the gate reports a `ScannerError` naming the binary and pointing at pod mode, rather than surfacing a bare `FileNotFoundError`. The activity worker manifest sets `SCANNER_EXECUTION=pod`, because the worker image carries no scanner binary, so `subprocess` applies only to a worker started on the host.
 
 `pod` runs the scanner from the image its maintainers publish, in an ephemeral pod, so the worker image carries no scanner binary and the platform's release stays decoupled from theirs. The checkout is copied into the pod at `/workspace`, and the location fields in the tool's findings are rewritten back to the worker's checkout path so results match a subprocess run.
 

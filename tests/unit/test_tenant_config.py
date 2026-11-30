@@ -283,6 +283,30 @@ def test_a_new_valid_bundle_activates_and_an_invalid_one_keeps_the_last(
     assert "web:" in (config.active_path / "repositories.yaml").read_text()
 
 
+def test_a_refused_first_bundle_alerts_once_across_worker_restarts(environment, tmp_path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    (source_dir / "repositories.yaml").write_text("config_version: 1\nrepositories: {}\n")
+    (source_dir / "tickets.yaml").write_text(TICKETS)
+    rejected = []
+
+    def start() -> TenantConfig:
+        return TenantConfig(
+            _settings(),
+            DirectorySource(source_dir, "adp"),
+            BundleStore(tmp_path / "store", "adp"),
+            on_rejected=lambda identity, reason: rejected.append(reason),
+        )
+
+    with pytest.raises(ConfigError) as first:
+        start().refresh()
+    with pytest.raises(ConfigError) as restarted:
+        start().refresh()
+
+    assert len(rejected) == 1
+    assert str(restarted.value) == str(first.value) == rejected[0]
+
+
 def test_an_empty_source_refuses_to_start_and_names_its_location(environment, tmp_path) -> None:
     source_dir = tmp_path / "source"
     source_dir.mkdir()
