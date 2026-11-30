@@ -5769,8 +5769,20 @@ async def test_a_model_path_resume_before_the_resume_wait_patch_replays(monkeypa
     activities = _model_path_outages(_make_activities(None, 1, [], [], []), ["bedrock_path"], [])
 
     async def resume(handle) -> None:
+        from services.orchestration.temporal_workflows.suspendable import STALE_DECISION
+
         key = await _await_model_path_park(handle)
-        await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
+        # Before the patch, a worker that evicted the run applies the update before it replays to
+        # the park and refuses it as stale, so the resume is repeated as an operator would.
+        for _ in range(40):
+            try:
+                await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
+                return
+            except WorkflowUpdateFailedError as exc:
+                if STALE_DECISION not in str(exc.cause):
+                    raise
+                await asyncio.sleep(0.05)
+        raise AssertionError("the run refused every resume of its model path park")
 
     result = await _record_before_patch(
         monkeypatch, "model-path-resume-wait", activities, _ci_input(run_planning=True), resume
