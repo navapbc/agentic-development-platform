@@ -75,7 +75,7 @@ async def test_a_rebar_tenant_reconciles_without_jira_config(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("enabled", [True, False])
-async def test_the_pass_gates_on_the_model_path_only_while_the_probe_is_enabled(
+async def test_the_pass_sweeps_the_model_path_whether_or_not_the_probe_is_enabled(
     monkeypatch, tmp_path, enabled
 ):
     from services.orchestration.model_path import ModelPathGate
@@ -128,4 +128,4 @@ async def test_the_pass_gates_on_the_model_path_only_while_the_probe_is_enabled(
 
     await reconcile_intake_pass(IntakeReconcileRequest())
 
-    assert isinstance(contexts[0].model_path, ModelPathGate) is enabled
+    assert isinstance(contexts[0].model_path, ModelPathGate)

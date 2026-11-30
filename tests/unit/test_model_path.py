@@ -133,6 +133,37 @@ async def test_a_recovered_model_path_resumes_only_the_tenant_s_parked_runs(monk
     assert path.probes == 2
 
 
+async def test_with_the_probe_off_intake_is_not_deferred_and_parked_runs_still_resume(monkeypatch):
+    from services.coordination.idempotency import InMemorySideEffectLedger
+    from tests.support import ModelPathStub, capture_alerts, model_path_gate
+
+    alerts = capture_alerts(monkeypatch)
+    parks = _Parks({"acme": ["draft-pr-ACME-1"]})
+    path = ModelPathStub("litellm")
+    gate = model_path_gate(
+        path,
+        ledger=InMemorySideEffectLedger(),
+        settings=hermetic_settings(tenant="acme"),
+        parks=parks,
+        defer_intake=False,
+    )
+
+    admitted = await gate.admit(issue_key="ACME-2")
+    assert admitted.healthy and path.probes == 0 and alerts == []
+
+    await gate.sweep()
+    path.hop = ""
+    path.next_pass()
+    await gate.sweep()
+
+    assert parks.resumed == ["draft-pr-ACME-1"]
+    assert path.probes == 2
+    assert [alert.subject for alert in alerts] == [
+        "Model path unavailable for tenant acme, LiteLLM gateway (litellm hop)",
+        "Model path recovered for tenant acme",
+    ]
+
+
 async def test_a_pass_with_no_parked_run_and_no_candidate_still_sends_no_probe():
     from services.coordination.idempotency import InMemorySideEffectLedger
     from tests.support import ModelPathStub, model_path_gate

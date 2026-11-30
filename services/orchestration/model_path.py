@@ -115,15 +115,23 @@ def model_unavailable_error(hop: str, detail: str) -> ApplicationError:
     )
 
 
-def model_unavailable_hop(error: BaseException | None) -> str | None:
-    """Return the hop of a ModelUnavailable failure, following the activity error's causes."""
+def model_unavailable_failure(error: BaseException | None) -> ApplicationError | None:
+    """Return the ModelUnavailable failure among the activity error's causes."""
     while error is not None:
         if isinstance(error, ApplicationError) and error.type == MODEL_UNAVAILABLE:
-            details = error.details[0] if error.details else {}
-            hop = details.get("hop") if isinstance(details, dict) else None
-            return str(hop) if hop else None
+            return error
         error = error.__cause__ or getattr(error, "cause", None)
     return None
+
+
+def model_unavailable_hop(error: BaseException | None) -> str | None:
+    """Return the hop of a ModelUnavailable failure, following the activity error's causes."""
+    failure = model_unavailable_failure(error)
+    if failure is None:
+        return None
+    details = failure.details[0] if failure.details else {}
+    hop = details.get("hop") if isinstance(details, dict) else None
+    return str(hop) if hop else None
 
 
 @dataclass(frozen=True)
@@ -546,7 +554,9 @@ class ModelPathGate:
     sending it again. Every fresh healthy answer resumes the tenant's runs parked on the model
     path, whether or not intake saw the outage that parked them. A host action the workstation's
     host agent recorded on the open episode posts in the episode's threads, and the path is probed
-    past the cache, so the fix the agent made resolves the alert in the same pass.
+    past the cache, so the fix the agent made resolves the alert in the same pass. With
+    ``defer_intake`` off, intake starts every run without a probe, and the sweep still probes for
+    the tenant's parked runs and resumes them.
     """
 
     def __init__(
@@ -558,6 +568,7 @@ class ModelPathGate:
         ledger: SideEffectLedger,
         tenant: str,
         parks: ModelPathParks | None = None,
+        defer_intake: bool = True,
     ) -> None:
         self._probe = probe
         self._episodes = episodes
@@ -565,8 +576,11 @@ class ModelPathGate:
         self._ledger = ledger
         self._tenant = tenant
         self._parks = parks
+        self._defer_intake = defer_intake
 
     async def admit(self, *, issue_key: str) -> ModelPathHealth:
+        if not self._defer_intake:
+            return ModelPathHealth()
         health, fresh = await self._probe.check()
         if fresh:
             if health.healthy:

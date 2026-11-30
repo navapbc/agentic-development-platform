@@ -274,6 +274,7 @@ def model_path_gate(
     settings: Settings | None = None,
     episodes: InMemoryModelPathEpisodes | None = None,
     parks: Any = None,
+    defer_intake: bool = True,
 ) -> Any:
     from services.orchestration.intake_runtime import ModelPathNotifier
     from services.orchestration.model_path import ModelPathGate, ModelPathProbe
@@ -286,6 +287,7 @@ def model_path_gate(
         ledger=ledger,
         tenant=resolved.tenant,
         parks=parks,
+        defer_intake=defer_intake,
     )
 
 

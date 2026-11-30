@@ -5766,13 +5766,15 @@ async def _record_before_patch(monkeypatch, patch_id: str, activities, params, d
 def _manifest_outage_once(
     activities: list[Callable[..., Any]], attempts: list[str]
 ) -> list[Callable[..., Any]]:
+    import httpx
     from services.orchestration.model_path import model_unavailable_error
 
     @activity.defn(name="record_manifest")
     async def outage_manifest(req: RecordManifestRequest) -> str:
         attempts.append(req.execution_id)
         if len(attempts) == 1:
-            raise model_unavailable_error("litellm", "GET /model/info: ConnectTimeout")
+            timeout = httpx.ConnectTimeout("")
+            raise model_unavailable_error("litellm", f"GET /model/info: {timeout!r}") from timeout
         return "manifest-1"
 
     return [outage_manifest if fn.__name__ == "fake_record_manifest" else fn for fn in activities]
@@ -5784,8 +5786,9 @@ async def test_a_litellm_outage_at_the_manifest_parks_and_a_resume_records_it_ag
 
     attempts: list[str] = []
     alerts: list[AlertHumanInterventionRequest] = []
+    audits: list[AuditEvent] = []
     activities = _manifest_outage_once(
-        _make_activities(None, 1, [], [], [], alerts=alerts), attempts
+        _make_activities(None, 1, [], [], [], alerts=alerts, audit_events=audits), attempts
     )
 
     async with await WorkflowEnvironment.start_time_skipping() as env:
@@ -5806,6 +5809,11 @@ async def test_a_litellm_outage_at_the_manifest_parks_and_a_resume_records_it_ag
     assert len(attempts) == 2
     assert result.status == PR_PROMOTED
     assert (alerts[0].reason, alerts[0].stage) == ("model_unavailable", "manifest")
+    parked = next(event for event in audits if event.event_type == "MODEL_PATH_PARKED")
+    assert parked.reason.startswith(
+        "ModelUnavailable: the model path is unavailable at the litellm"
+    )
+    assert "GET /model/info: ConnectTimeout('')" in parked.reason
     assert "manifest-model-path-park" in " ".join(_patch_markers(history))
     replayed = await Replayer(
         workflows=[DraftPullRequestWorkflow, *_CHILD_WORKFLOWS],

@@ -229,15 +229,11 @@ def _episode_posts(episode: ModelPathEpisode | None) -> tuple[Any, Any]:
     return tenant, admin
 
 
-def build_model_path_gate(
-    settings: Settings, ledger: Any, *, client: Any = None
-) -> ModelPathGate | None:
-    """Return the intake gate on the model path, or None when ``MODEL_PATH_PROBE`` is off.
+def build_model_path_gate(settings: Settings, ledger: Any, *, client: Any = None) -> ModelPathGate:
+    """Return the gate on the model path, which defers intake only while ``MODEL_PATH_PROBE`` is on.
 
     With a Temporal ``client`` the gate resumes the tenant's model path parks on recovery.
     """
-    if not settings.model_path_probe:
-        return None
     from services.orchestration.model_path_parks import ModelPathParkRegistry
 
     return ModelPathGate(
@@ -247,6 +243,7 @@ def build_model_path_gate(
         ledger=ledger,
         tenant=settings.tenant.strip(),
         parks=ModelPathParkRegistry(client) if client is not None else None,
+        defer_intake=settings.model_path_probe,
     )
 
 

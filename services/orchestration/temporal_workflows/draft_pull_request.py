@@ -32,7 +32,7 @@ with workflow.unsafe.imports_passed_through():
     from services.orchestration.gates.contract import PAUSE_FOR_HUMAN, GateContext
     from services.orchestration.gates.runner import run_gate_stage
     from services.orchestration.intake_base import declared_issue_key
-    from services.orchestration.model_path import model_unavailable_hop
+    from services.orchestration.model_path import model_unavailable_failure, model_unavailable_hop
     from services.orchestration.remedies import (
         abandoned_remedy,
         approval_rejected_remedy,
@@ -599,6 +599,10 @@ def _failure_summary(error: BaseException) -> str:
     while root.__cause__ is not None and id(root.__cause__) not in seen:
         root = root.__cause__
         seen.add(id(root))
+    return _summary_of(root)
+
+
+def _summary_of(root: BaseException) -> str:
     kind = root.type if isinstance(root, ApplicationError) and root.type else type(root).__name__
     message = root.message if isinstance(root, FailureError) else str(root)
     summary = f"{kind}: {message}" if message else kind
@@ -2118,7 +2122,8 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         park_key = self._next_park_key(
             params.execution_id, stage, reason
         ) or self._numbered_park_key(params.execution_id, stage, reason)
-        summary = _failure_summary(error)
+        failure = model_unavailable_failure(error)
+        summary = _summary_of(failure) if failure is not None else _failure_summary(error)
         commit_sha = self._head_sha
         await workflow.execute_activity(
             persist_execution_state,
