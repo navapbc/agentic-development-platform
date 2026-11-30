@@ -303,6 +303,7 @@ _IMPLEMENTATION_TASK_DESCRIPTION_PATCH = "implementation-task-description"
 _RUN_FAILED_ALERT_PATCH = "run-failed-alert"
 _MODEL_PATH_PARK_PATCH = "model-path-park"
 _MODEL_PATH_RESUME_WAIT_PATCH = "model-path-resume-wait"
+_MANIFEST_MODEL_PATH_PARK_PATCH = "manifest-model-path-park"
 _SUSPENSION_TIMEOUT = timedelta(seconds=30)
 _MODEL_PATH_RESUME_WAIT = timedelta(seconds=5)
 _LIMIT_GRANTS_PATCH = "limit-grants"
@@ -1070,18 +1071,28 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         )
         title = params.title or default_title
 
-        await workflow.execute_activity(
-            record_manifest,
-            RecordManifestRequest(
-                execution_id=params.execution_id,
-                task_id=params.task_id,
-                repository_sha=params.base_sha,
-                snapshot_version=params.snapshot_version,
-                repo=params.repo,
-            ),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
+        while True:
+            try:
+                await workflow.execute_activity(
+                    record_manifest,
+                    RecordManifestRequest(
+                        execution_id=params.execution_id,
+                        task_id=params.task_id,
+                        repository_sha=params.base_sha,
+                        snapshot_version=params.snapshot_version,
+                        repo=params.repo,
+                    ),
+                    start_to_close_timeout=short,
+                    retry_policy=retry,
+                )
+                break
+            except FailureError as exc:
+                hop = model_unavailable_hop(exc)
+                if hop is None or not workflow.patched(_MANIFEST_MODEL_PATH_PARK_PATCH):
+                    raise
+                await self._park_for_model_path(
+                    params, workflow_id, stage="manifest", hop=hop, error=exc
+                )
 
         async def linkback_existing(pr_url: str, branch: str) -> str:
             if not params.issue_key:

@@ -5763,6 +5763,71 @@ async def _record_before_patch(monkeypatch, patch_id: str, activities, params, d
     return result
 
 
+def _manifest_outage_once(
+    activities: list[Callable[..., Any]], attempts: list[str]
+) -> list[Callable[..., Any]]:
+    from services.orchestration.model_path import model_unavailable_error
+
+    @activity.defn(name="record_manifest")
+    async def outage_manifest(req: RecordManifestRequest) -> str:
+        attempts.append(req.execution_id)
+        if len(attempts) == 1:
+            raise model_unavailable_error("litellm", "GET /model/info: ConnectTimeout")
+        return "manifest-1"
+
+    return [outage_manifest if fn.__name__ == "fake_record_manifest" else fn for fn in activities]
+
+
+async def test_a_litellm_outage_at_the_manifest_parks_and_a_resume_records_it_again():
+    from services.orchestration.suspension import RESUME_MODEL_PATH_UPDATE
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+
+    attempts: list[str] = []
+    alerts: list[AlertHumanInterventionRequest] = []
+    activities = _manifest_outage_once(
+        _make_activities(None, 1, [], [], [], alerts=alerts), attempts
+    )
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        async with await _start_ci_worker(env, task_queue, activities):
+            handle = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            key = await _await_model_path_park(handle)
+            await handle.execute_update(RESUME_MODEL_PATH_UPDATE, args=[key, "op", "operator"])
+            result = await handle.result()
+            history = await handle.fetch_history()
+
+    assert key == "exec-1:manifest:model_unavailable:1"
+    assert len(attempts) == 2
+    assert result.status == PR_PROMOTED
+    assert (alerts[0].reason, alerts[0].stage) == ("model_unavailable", "manifest")
+    assert "manifest-model-path-park" in " ".join(_patch_markers(history))
+    replayed = await Replayer(
+        workflows=[DraftPullRequestWorkflow, *_CHILD_WORKFLOWS],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history, raise_on_replay_failure=False)
+    assert replayed.replay_failure is None
+
+
+async def test_a_manifest_outage_before_the_manifest_park_patch_fails_the_run_and_replays(
+    monkeypatch,
+):
+    from temporalio.client import WorkflowFailureError
+
+    attempts: list[str] = []
+    activities = _manifest_outage_once(_make_activities(None, 1, [], [], []), attempts)
+
+    with pytest.raises(WorkflowFailureError):
+        await _record_before_patch(monkeypatch, "manifest-model-path-park", activities, _ci_input())
+
+    assert len(attempts) == 1
+
+
 async def test_a_model_path_resume_before_the_resume_wait_patch_replays(monkeypatch):
     from services.orchestration.suspension import RESUME_MODEL_PATH_UPDATE
 

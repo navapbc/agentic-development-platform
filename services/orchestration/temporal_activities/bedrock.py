@@ -209,6 +209,11 @@ async def invoke_model(req: ModelRequest) -> ModelResponse:
     )
 
 
+# The connect timeout is well inside the 30 seconds the manifest activity has, so an unreachable
+# LiteLLM fails as a model path outage the run parks on rather than as an activity timeout.
+_MODEL_INFO_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
+
+
 async def resolve_logical_models(
     logical_models: Iterable[str],
     *,
@@ -218,12 +223,18 @@ async def resolve_logical_models(
     resolved = settings or get_settings()
     wanted = list(dict.fromkeys(logical_models))
     headers = _litellm_auth_headers(resolved)
-    async with httpx.AsyncClient(
-        base_url=resolved.litellm_base_url, timeout=30.0, transport=transport
-    ) as client:
-        resp = await client.get("/model/info", headers=headers)
-        resp.raise_for_status()
-        body = resp.json()
+    try:
+        async with httpx.AsyncClient(
+            base_url=resolved.litellm_base_url, timeout=_MODEL_INFO_TIMEOUT, transport=transport
+        ) as client:
+            resp = await client.get("/model/info", headers=headers)
+    except httpx.TransportError as exc:
+        hop = classify_transport_error(exc)
+        if hop is None:
+            raise
+        raise model_unavailable_error(hop, f"GET /model/info: {exc!r}") from exc
+    resp.raise_for_status()
+    body = resp.json()
 
     concrete: dict[str, str] = {}
     for entry in body.get("data") or ():
