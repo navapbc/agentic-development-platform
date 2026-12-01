@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import signal
 import subprocess
 
 import pytest
 from scripts.config import get_settings
+from services.orchestration import worker as worker_module
 from services.orchestration.worker import (
     WORKER_ROLE_ACTIVITY,
     WORKER_ROLE_ALL,
+    WORKER_ROLE_REVIEW,
     WORKER_ROLE_WORKFLOW,
     _resolve_role,
     _scrub_workspace_credentials,
+    _shut_down_on_sigterm,
     build_worker,
 )
 from services.orchestration.worker_versioning import prune_drained_versions, set_current_version
@@ -51,6 +57,80 @@ async def test_build_worker_activity_role_registers_only_activities() -> None:
             config = worker.config()
         assert config["activities"]
         assert not config["workflows"]
+
+
+@pytest.mark.parametrize("role", [WORKER_ROLE_ACTIVITY, WORKER_ROLE_REVIEW, WORKER_ROLE_ALL])
+async def test_an_activity_worker_lets_the_longest_single_attempt_activity_finish_on_shutdown(
+    role: str,
+) -> None:
+    from datetime import timedelta
+
+    from services.orchestration.temporal_workflows.draft_pull_request import (
+        DraftPullRequestInput,
+    )
+
+    longest = timedelta(seconds=DraftPullRequestInput.activity_timeout_seconds)
+    async with (
+        await WorkflowEnvironment.start_time_skipping() as env,
+        build_worker(env.client, f"q-{role}", role) as worker,
+    ):
+        config = worker.config()
+    assert config["graceful_shutdown_timeout"] >= longest
+
+
+class _SlotServices:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.started: list[str] = []
+
+        async def install(client, settings) -> None:
+            self.started.append("schedules")
+
+        async def socket_mode(settings, client):
+            self.started.append("socket_mode")
+            return "socket"
+
+        def approver_refresh(settings):
+            self.started.append("approver_refresh")
+            return "refresh"
+
+        monkeypatch.setattr(
+            "services.orchestration.tenant_pinning.install_tenant_schedules", install
+        )
+        monkeypatch.setattr(
+            "services.integration.slack.socket_client.start_socket_mode", socket_mode
+        )
+        monkeypatch.setattr(
+            "services.integration.slack.approver_groups.start_approver_group_refresh",
+            approver_refresh,
+        )
+
+
+async def test_a_drain_slot_worker_installs_no_schedule_and_takes_no_slack_interaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = _SlotServices(monkeypatch)
+    monkeypatch.setenv("WORKER_SLOT", "drain")
+
+    started = await worker_module._start_current_slot_services(
+        object(), get_settings(), WORKER_ROLE_ACTIVITY
+    )
+
+    assert started == (None, None)
+    assert services.started == []
+
+
+async def test_a_current_slot_worker_installs_its_schedules_and_opens_slack(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = _SlotServices(monkeypatch)
+    monkeypatch.delenv("WORKER_SLOT", raising=False)
+
+    started = await worker_module._start_current_slot_services(
+        object(), get_settings(), WORKER_ROLE_ACTIVITY
+    )
+
+    assert started == ("socket", "refresh")
+    assert services.started == ["schedules", "socket_mode", "approver_refresh"]
 
 
 async def test_build_worker_all_role_registers_both() -> None:
@@ -342,3 +422,307 @@ async def test_activity_worker_startup_clears_a_persisted_workspace_credential(
     config = (checkout / ".git" / "config").read_text(encoding="utf-8")
     assert "ghs-startup-secret" not in config
     assert "https://acme.ghe/acme-org/demo.git" in config
+
+
+class _StoppableWorker:
+    def __init__(self) -> None:
+        self.stopped = asyncio.Event()
+
+    async def run(self) -> None:
+        await self.stopped.wait()
+
+    async def shutdown(self) -> None:
+        self.stopped.set()
+
+
+async def test_sigterm_shuts_every_worker_down_so_run_returns() -> None:
+    workers = [_StoppableWorker(), _StoppableWorker()]
+    _shut_down_on_sigterm(workers)
+    try:
+        running = asyncio.gather(*(worker.run() for worker in workers))
+        os.kill(os.getpid(), signal.SIGTERM)
+        await asyncio.wait_for(running, timeout=5)
+    finally:
+        asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM)
+
+    assert all(worker.stopped.is_set() for worker in workers)
+
+
+@pytest.mark.parametrize(
+    ("role", "moves"),
+    [
+        (WORKER_ROLE_WORKFLOW, True),
+        (WORKER_ROLE_ALL, True),
+        (WORKER_ROLE_ACTIVITY, False),
+        (WORKER_ROLE_REVIEW, False),
+    ],
+)
+def test_only_a_worker_that_polls_workflow_queues_moves_the_current_version(
+    monkeypatch: pytest.MonkeyPatch, role: str, moves: bool
+) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        worker_module, "set_current_version", lambda _c, _s, queues: calls.append(queues)
+    )
+    settings = get_settings().model_copy(update={"worker_versioning_enabled": True})
+
+    worker_module._worker_runners(object(), settings, role, [], ["agent-platform-adp"])
+
+    assert calls == ([["agent-platform-adp"]] if moves else [])
+
+
+class _Run:
+    def __init__(
+        self,
+        pinned: str,
+        override: str = "",
+        *,
+        busy: bool = False,
+        child: bool = False,
+        grows: bool = False,
+    ) -> None:
+        from temporalio.api.workflow.v1 import WorkflowExecutionVersioningInfo
+
+        self._info = WorkflowExecutionVersioningInfo()
+        self._info.deployment_version.build_id = pinned
+        if override:
+            self._info.versioning_override.pinned.version.build_id = override
+        self._pending = ["activity"] if busy else []
+        self._children = ["child"] if child else []
+        self._grows = grows
+        self._length = 10
+        self.history_fetched = False
+
+    async def describe(self):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            raw_description=SimpleNamespace(
+                workflow_execution_info=SimpleNamespace(
+                    versioning_info=self._info, history_length=self._length
+                ),
+                pending_activities=self._pending,
+                pending_children=self._children,
+            )
+        )
+
+    async def fetch_history(self):
+        self.history_fetched = True
+        if self._grows:
+            self._length += 3
+        return "history"
+
+
+class _RunClient:
+    def __init__(self, run: _Run) -> None:
+        self._run = run
+
+    def get_workflow_handle(self, workflow_id):
+        return self._run
+
+
+OLD, CURRENT, NEWER = "0.3.0.20261127211833", "0.3.0.20261128011248", "0.3.0.20261129000000"
+
+
+@pytest.mark.parametrize(
+    ("local", "pinned", "override", "failure", "state", "status", "fetched"),
+    [
+        (CURRENT, OLD, "", None, "", "moved", True),
+        (CURRENT, OLD, "", "nondeterminism", "", "cannot_replay", True),
+        (CURRENT, CURRENT, "", None, "", "current", False),
+        (CURRENT, NEWER, "", None, "", "current", False),
+        (OLD, OLD, "", None, "", "not_deployment_current", False),
+        (CURRENT, CURRENT, OLD, None, "", "moved", True),
+        (CURRENT, OLD, CURRENT, None, "", "current", False),
+        (CURRENT, OLD, "", None, "busy", "busy", False),
+        (CURRENT, OLD, "", None, "child", "busy", False),
+        (CURRENT, OLD, "", None, "grows", "busy", True),
+    ],
+    ids=[
+        "older build replays",
+        "older build fails replay",
+        "already on the current build",
+        "pinned to a newer build",
+        "process not on the current build",
+        "override pins an older build",
+        "override pins the current build",
+        "an activity is in flight",
+        "a child workflow is in flight",
+        "history grows during the replay",
+    ],
+)
+async def test_a_parked_run_moves_to_the_current_build_only_when_that_build_replays_it(
+    monkeypatch: pytest.MonkeyPatch,
+    local: str,
+    pinned: str,
+    override: str,
+    failure: str | None,
+    state: str,
+    status: str,
+    fetched: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    import temporalio.worker
+    from services.orchestration import worker_versioning
+
+    current = CURRENT
+    moves: list[str] = []
+
+    async def describe(client, name):
+        return name
+
+    async def move(client, settings, workflow_id):
+        moves.append(workflow_id)
+
+    class _Replayer:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def replay_workflow(self, history, *, raise_on_replay_failure):
+            return SimpleNamespace(replay_failure=failure)
+
+    monkeypatch.setattr(worker_versioning, "_describe_deployment", describe)
+    monkeypatch.setattr(worker_versioning, "_current_build_id", lambda described: current)
+    monkeypatch.setattr(worker_versioning, "move_to_current_version", move)
+    monkeypatch.setattr(temporalio.worker, "Replayer", _Replayer)
+    settings = get_settings().model_copy(
+        update={"worker_versioning_enabled": True, "agent_build_id": local}
+    )
+    run = _Run(
+        pinned, override, busy=state == "busy", child=state == "child", grows=state == "grows"
+    )
+
+    result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
+
+    assert result.status == status
+    assert result.moved is (status == "moved")
+    assert moves == (["wf-1"] if result.moved else [])
+    assert run.history_fetched is fetched
+    assert result.error == (failure or "")
+    if status not in ("current", "not_deployment_current"):
+        assert result.pinned_build == (override or pinned)
+
+
+async def test_a_run_whose_history_grows_before_the_move_moves_back_when_it_does_not_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import temporalio.worker
+    from services.orchestration import worker_versioning
+
+    run = _Run(OLD)
+    failures = iter([None, "nondeterminism"])
+    pins: list[tuple[str, str]] = []
+
+    async def describe(client, name):
+        return name
+
+    async def move(client, settings, workflow_id):
+        pins.append((workflow_id, settings.agent_build_id))
+        run._length += 2
+
+    async def pin(client, settings, workflow_id, build_id):
+        pins.append((workflow_id, build_id))
+
+    class _Replayer:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def replay_workflow(self, history, *, raise_on_replay_failure):
+            return SimpleNamespace(replay_failure=next(failures))
+
+    monkeypatch.setattr(worker_versioning, "_describe_deployment", describe)
+    monkeypatch.setattr(worker_versioning, "_current_build_id", lambda described: CURRENT)
+    monkeypatch.setattr(worker_versioning, "move_to_current_version", move)
+    monkeypatch.setattr(worker_versioning, "_pin_to_build", pin)
+    monkeypatch.setattr(temporalio.worker, "Replayer", _Replayer)
+    settings = get_settings().model_copy(
+        update={"worker_versioning_enabled": True, "agent_build_id": CURRENT}
+    )
+
+    result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
+
+    assert result.status == "cannot_replay"
+    assert result.error == "nondeterminism"
+    assert pins == [("wf-1", CURRENT), ("wf-1", OLD)]
+
+
+async def test_a_repin_with_versioning_off_reports_it_and_moves_nothing() -> None:
+    from services.orchestration import worker_versioning
+
+    settings = get_settings().model_copy(update={"worker_versioning_enabled": False})
+
+    result = await worker_versioning.repin_if_replayable(_RunClient(_Run(OLD)), settings, "wf-1")
+
+    assert result.status == "versioning_off"
+    assert not result.moved
+
+
+async def test_the_release_replay_checks_only_parked_runs_on_older_builds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import temporalio.worker
+    from services.orchestration import worker_versioning
+
+    runs = {
+        "parked-old": _Run(OLD),
+        "busy-old": _Run(OLD, busy=True),
+        "on-current": _Run(CURRENT),
+        "override-current": _Run(OLD, CURRENT),
+    }
+    queries: list[str] = []
+
+    class _Client:
+        async def list_workflows(self, query):
+            queries.append(query)
+            for workflow_id in runs:
+                yield SimpleNamespace(id=workflow_id)
+
+        def get_workflow_handle(self, workflow_id):
+            return runs[workflow_id]
+
+    class _Replayer:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def replay_workflow(self, history, *, raise_on_replay_failure):
+            return SimpleNamespace(replay_failure="nondeterminism")
+
+    monkeypatch.setattr(temporalio.worker, "Replayer", _Replayer)
+    settings = get_settings().model_copy(
+        update={"worker_versioning_enabled": True, "agent_build_id": CURRENT}
+    )
+
+    failures = await worker_versioning.unreplayable_parked_runs(_Client(), settings)
+
+    assert failures == [worker_versioning.ReplayFailure("parked-old", OLD, "nondeterminism")]
+    assert [name for name, run in runs.items() if run.history_fetched] == ["parked-old"]
+    assert 'ExecutionStatus = "Running"' in queries[0]
+
+
+async def test_a_local_reload_stops_only_for_runs_in_flight_or_that_do_not_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.orchestration import worker_versioning
+
+    runs = {"parked": _Run(OLD), "broken": _Run(OLD), "running": _Run(OLD, busy=True)}
+
+    class _Client:
+        def get_workflow_handle(self, workflow_id):
+            return runs[workflow_id]
+
+    async def pinned(client, deployment, build):
+        return list(runs)
+
+    async def unreplayable(client, settings, build):
+        return [worker_versioning.ReplayFailure("broken", OLD, "Nondeterminism\nmore")]
+
+    monkeypatch.setattr(worker_versioning, "pinned_executions", pinned)
+    monkeypatch.setattr(worker_versioning, "unreplayable_parked_runs", unreplayable)
+    stranded = await worker_versioning.stranded_executions(_Client(), get_settings(), OLD, CURRENT)
+
+    assert stranded == ["broken cannot replay: Nondeterminism", "running has a step in flight"]

@@ -95,12 +95,28 @@ class _Signaller:
 _SENT: list[_Signaller] = []
 
 
+async def _connect(*args, **kwargs) -> object:
+    return object()
+
+
+class _Decider(_Signaller):
+    def __init__(self, _settings: Any = None, _client: Any = None, **kwargs: Any) -> None:
+        super().__init__(_settings)
+
+    async def decide(self, workflow_id, execution_id, *, gate, verdict, actor):
+        from services.orchestration.gate_decision import GateOutcome
+
+        self.signalled.append(workflow_id)
+        return GateOutcome(workflow_id, True, f"{verdict} sent")
+
+
 @pytest.fixture
 def platform(engine, monkeypatch) -> Iterator[None]:
     _SENT.clear()
     for module in (gate_decision, repair_decision, task_restart):
         monkeypatch.setattr(module, "create_platform_engine", lambda _url: engine)
-    monkeypatch.setattr(gate_decision, "TemporalGateSignaller", _Signaller)
+    monkeypatch.setattr(gate_decision, "TemporalGateDecider", _Decider)
+    monkeypatch.setattr("services.temporal_client.connect", _connect)
     monkeypatch.setattr(repair_decision, "TemporalRepairSignaller", _Signaller)
     monkeypatch.setattr(task_restart, "TemporalRepairSignaller", _Signaller)
     yield
@@ -113,10 +129,13 @@ def platform(engine, monkeypatch) -> Iterator[None]:
 )
 async def test_a_gate_decision_reaches_only_the_tenants_parked_run(platform, tenant, expected):
     result = await gate_decision.run_gate_decision(
-        ISSUE, gate="plan", approved=True, settings=Settings(tenant=tenant)
+        ISSUE,
+        gate="plan",
+        verdict=gate_decision.GateVerdict.APPROVE,
+        settings=Settings(tenant=tenant),
     )
 
-    assert sorted(result.signalled) == expected
+    assert sorted(outcome.workflow_id for outcome in result.outcomes) == expected
     assert sorted(_SENT[0].signalled) == expected
 
 

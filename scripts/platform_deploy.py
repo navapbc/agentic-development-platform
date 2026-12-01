@@ -22,17 +22,23 @@ import json
 import os
 from typing import Any
 
-from services import process
-
 from scripts.pinned_executions import PINNED_EXIT_CODE
-from scripts.publish_platform_images import build_id_of
-from scripts.temporal_certs import COMPOSITION_ROOT
+from scripts.temporal_certs import terraform_output
+from scripts.worker_slots import (
+    PinnedRuns,
+    SlotRefusal,
+    SlotState,
+    choose_slots,
+    image_build,
+    may_stop,
+)
 
 TASK_WAIT = {"Delay": 10, "MaxAttempts": 120}
 SERVICE_WAIT = {"Delay": 15, "MaxAttempts": 80}
 PRUNE_COMMAND = ["python", "-m", "scripts.prune_worker_versions"]
 DATA_SERVICES = ("clickhouse",)
 LOG = "[platform-deploy]"
+UNLISTED_PINNED = "executions listed in the schedule-bootstrap log group"
 
 
 class DeployError(Exception):
@@ -103,7 +109,7 @@ def _build_of(ecs: Any, task_definition: str) -> str:
     images = [
         c["image"] for c in described["containerDefinitions"] if c["name"] != "volume-permissions"
     ]
-    return build_id_of(images[0].split("@")[0].rsplit(":", 1)[1])
+    return image_build(images[0])
 
 
 def _slot_states(ecs: Any, cluster: str, slots: dict[str, str]) -> dict[str, dict[str, Any]]:
@@ -119,61 +125,78 @@ def _slot_states(ecs: Any, cluster: str, slots: dict[str, str]) -> dict[str, dic
     }
 
 
-def _pinned(ecs: Any, deploy: dict[str, Any], build: str, checked: dict[str, int]) -> bool:
-    """Report whether running executions are pinned to `build`, once per build per deploy."""
-    if build not in checked:
-        checked[build] = run_task(
+def _slot_builds(ecs: Any, states: dict[str, dict[str, Any]]) -> dict[str, SlotState]:
+    return {
+        slot: SlotState(state["count"], _build_of(ecs, state["task_definition"]))
+        for slot, state in states.items()
+    }
+
+
+def pinned_runs(ecs: Any, deploy: dict[str, Any]) -> PinnedRuns:
+    """Check the pinned executions of a build with the schedule-bootstrap task.
+
+    The task reports pinned executions only through its exit code and prints their ids to its log
+    group, so a pinned build names that log group in place of the ids.
+    """
+
+    def check(build: str) -> tuple[str, ...]:
+        exit_code = run_task(
             ecs,
             deploy,
             "schedule-bootstrap",
             ["python", "-m", "scripts.pinned_executions", build],
             accept=(0, PINNED_EXIT_CODE),
         )
-    return checked[build] == PINNED_EXIT_CODE
+        return (UNLISTED_PINNED,) if exit_code == PINNED_EXIT_CODE else ()
+
+    return PinnedRuns(check)
 
 
 def plan_versioned(
-    ecs: Any, deploy: dict[str, Any], name: str, checked: dict[str, int]
-) -> tuple[str, str | None]:
+    ecs: Any, deploy: dict[str, Any], name: str, pinned: PinnedRuns
+) -> tuple[str, str | None, str | None]:
     """Choose the slot of `name` that takes the new task definition and the slot left to drain.
 
-    A slot running the target build takes the new revision in place. Otherwise the idle slot
-    takes the new build and the running slot, if any, is left to drain. With both slots running
-    older builds, a slot whose build no running execution is pinned to takes the new build.
+    The third value is the older build the taking slot ran, which the roll replaces in place.
     """
     worker = deploy["versioned_services"][name]
-    states = _slot_states(ecs, deploy["cluster"], worker["slots"])
-    target_build = _build_of(ecs, worker["task_definition"])
-    running = [slot for slot, state in states.items() if state["count"] > 0]
-    for slot in running:
-        if _build_of(ecs, states[slot]["task_definition"]) == target_build:
-            return slot, next((other for other in running if other != slot), None)
-    if len(running) == len(states):
-        free = [
-            slot
-            for slot in running
-            if not _pinned(ecs, deploy, _build_of(ecs, states[slot]["task_definition"]), checked)
-        ]
-        if not free:
-            raise DeployError(
-                f"both {name} slots still run older builds with pinned executions, so the new "
-                "build has no slot. Let those executions finish, or resume the parked ones, and "
-                "deploy again."
-            )
-        return free[0], next(slot for slot in running if slot != free[0])
-    idle = next(slot for slot in states if slot not in running)
-    return idle, running[0] if running else None
+    slots = _slot_builds(ecs, _slot_states(ecs, deploy["cluster"], worker["slots"]))
+    target = _build_of(ecs, worker["task_definition"])
+    plan = choose_slots(slots, target, pinned)
+    if isinstance(plan, SlotRefusal):
+        raise DeployError(
+            f"both {name} slots still run older builds with pinned executions "
+            f"({plan.describe()}), so the new build has no slot. Let those executions finish, "
+            "or resume the parked ones, and deploy again."
+        )
+    taking = slots[plan.start]
+    replaced = taking.build if taking.replicas and taking.build != target else None
+    return plan.start, plan.drain, replaced
 
 
-def drain(ecs: Any, deploy: dict[str, Any], name: str, slot: str, checked: dict[str, int]) -> None:
-    """Scale the old slot of `name` to zero when no running execution is pinned to its build.
+def refuse_stranded(pinned: PinnedRuns, replaced: dict[str, str]) -> None:
+    """Fail the deploy when runs pinned during the roll to a build it replaced in place.
 
-    `checked` holds the pinned-execution report of each build already checked in this deploy.
+    That build stayed the current version until the new workers started, so intake could start
+    runs on it, and no slot serves it any longer.
     """
+    stranded = sorted({build for build in replaced.values() if pinned(build)})
+    if stranded:
+        workers = ", ".join(sorted(name for name, build in replaced.items() if build in stranded))
+        raise DeployError(
+            f"Runs pinned to build {', '.join(stranded)} while {workers} replaced it in place, so "
+            "no worker serves them. List them with `python -m scripts.pinned_executions <build>` "
+            "in the schedule-bootstrap log group, and restart each with "
+            "`inv restart --issue <issue>`."
+        )
+
+
+def drain(ecs: Any, deploy: dict[str, Any], name: str, slot: str, pinned: PinnedRuns) -> None:
+    """Scale the old slot of `name` to zero when no running execution is pinned to its build."""
     cluster = deploy["cluster"]
     state = _slot_states(ecs, cluster, deploy["versioned_services"][name]["slots"])[slot]
     build = _build_of(ecs, state["task_definition"])
-    if _pinned(ecs, deploy, build, checked):
+    if not may_stop(SlotState(state["count"], build), pinned):
         print(
             f"{LOG} {state['service']} keeps build {build}, which running executions are pinned "
             "to. A later deploy scales it to zero once they finish."
@@ -212,16 +235,16 @@ def roll_data_services(ecs: Any, deploy: dict[str, Any]) -> None:
 
 
 def plan_slots(
-    ecs: Any, deploy: dict[str, Any], checked: dict[str, int]
-) -> dict[str, tuple[str, str | None]]:
+    ecs: Any, deploy: dict[str, Any], pinned: PinnedRuns
+) -> dict[str, tuple[str, str | None, str | None]]:
     return {
-        name: plan_versioned(ecs, deploy, name, checked)
+        name: plan_versioned(ecs, deploy, name, pinned)
         for name in deploy.get("versioned_services", {})
     }
 
 
 def roll_services(
-    ecs: Any, deploy: dict[str, Any], plans: dict[str, tuple[str, str | None]]
+    ecs: Any, deploy: dict[str, Any], plans: dict[str, tuple[str, str | None, str | None]]
 ) -> dict[str, str]:
     """Move every service to its current task definition, returning the slots left to drain."""
     versioned = deploy.get("versioned_services", {})
@@ -229,17 +252,17 @@ def roll_services(
     single = _single_services(deploy)
     for service in single:
         _move(ecs, cluster, service["service"], service["task_definition"], service["count"])
-    for name, (slot, _) in plans.items():
+    for name, (slot, *_) in plans.items():
         worker = versioned[name]
         _move(ecs, cluster, worker["slots"][slot], worker["task_definition"], worker["count"])
     # The slot left to drain is not waited on, because its build's image may already be gone.
     services = [service["service"] for service in single] + [
-        versioned[name]["slots"][slot] for name, (slot, _) in plans.items()
+        versioned[name]["slots"][slot] for name, (slot, *_) in plans.items()
     ]
     ecs.get_waiter("services_stable").wait(
         cluster=cluster, services=services, WaiterConfig=SERVICE_WAIT
     )
-    return {name: old for name, (_, old) in plans.items() if old is not None}
+    return {name: old for name, (_, old, _) in plans.items() if old is not None}
 
 
 def deploy(ecs: Any, settings: dict[str, Any]) -> None:
@@ -250,26 +273,22 @@ def deploy(ecs: Any, settings: dict[str, Any]) -> None:
             "load balancer certificate, and apply private-bedrock."
         )
     run_task(ecs, settings, "db-migrate")
-    checked: dict[str, int] = {}
-    plans = plan_slots(ecs, settings, checked)
+    plans = plan_slots(ecs, settings, pinned_runs(ecs, settings))
     roll_data_services(ecs, settings)
-    for name, slot in roll_services(ecs, settings, plans).items():
-        drain(ecs, settings, name, slot, checked)
+    left_to_drain = roll_services(ecs, settings, plans)
+    # A run that starts during the roll pins to the old build, so the drain checks again.
+    pinned_after_roll = pinned_runs(ecs, settings)
+    for name, slot in left_to_drain.items():
+        drain(ecs, settings, name, slot, pinned_after_roll)
+    refuse_stranded(
+        pinned_after_roll, {name: old for name, (*_, old) in plans.items() if old is not None}
+    )
     run_task(ecs, settings, "schedule-bootstrap")
     run_task(ecs, settings, "schedule-bootstrap", PRUNE_COMMAND)
 
 
 def _terraform_deploy(env: dict[str, str]) -> dict[str, Any]:
-    result = process.run(
-        ["terraform", f"-chdir={COMPOSITION_ROOT}", "output", "-json", "container_deploy"],
-        timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if result.returncode != 0:
-        raise DeployError(f"terraform output failed: {result.stderr.strip()}")
-    return json.loads(result.stdout) or {}
+    return json.loads(terraform_output("container_deploy", env, DeployError)) or {}
 
 
 def main(argv: list[str] | None = None) -> int:

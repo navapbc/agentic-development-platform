@@ -106,6 +106,8 @@ class IntakeRetryStore(Protocol):
 
     async def clear_work_claims(self, issue_key: str) -> int: ...
 
+    async def mark_execution_cancelled(self, execution_id: str) -> int: ...
+
 
 async def retry_intake(
     issue_key: str,
@@ -257,6 +259,17 @@ class PostgresIntakeRetryStore:
                     .where(self._tenant_executions())
                     .where(executions.c.state.not_in(_TERMINAL_STATES))
                     .values(state="FAILED")
+                )
+            ).rowcount or 0
+
+    async def mark_execution_cancelled(self, execution_id: str) -> int:
+        async with self._engine.begin() as conn:
+            return (
+                await conn.execute(
+                    update(executions)
+                    .where(executions.c.execution_id == execution_id)
+                    .where(self._tenant_executions())
+                    .values(state="CANCELLED")
                 )
             ).rowcount or 0
 

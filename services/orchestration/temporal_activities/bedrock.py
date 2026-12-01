@@ -21,6 +21,11 @@ from temporalio import activity
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
+from services.orchestration.model_path import (
+    classify_gateway_answer,
+    classify_transport_error,
+    model_unavailable_error,
+)
 from services.prompts import load_prompt
 
 log = structlog.get_logger("model_gateway")
@@ -35,6 +40,11 @@ MODEL_RETRY_POLICY = RetryPolicy(
 )
 
 _RETRYABLE_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+TRUNCATED_FINISH_REASON = "length"
+# Keyed by ModelRequest.stage. Each value names where that stage's max_tokens is set.
+STAGE_MAX_TOKENS_SOURCES = {
+    "plan": "PLAN_MAX_TOKENS in services/orchestration/temporal_workflows/review.py",
+}
 
 
 @dataclass
@@ -64,6 +74,9 @@ def _raise_for_status(resp: httpx.Response) -> None:
     if resp.status_code < 400:
         return
     detail = f"litellm returned {resp.status_code}: {resp.text[:500]}"
+    hop = classify_gateway_answer(resp.text)
+    if hop is not None:
+        raise model_unavailable_error(hop, detail)
     if resp.status_code in _RETRYABLE_STATUS:
         raise ApplicationError(detail, type="LiteLLMTransient")
     raise ApplicationError(detail, type="LiteLLMRejected", non_retryable=True)
@@ -148,6 +161,11 @@ async def invoke_model(req: ModelRequest) -> ModelResponse:
             try:
                 resp = await client.post("/v1/chat/completions", json=payload, headers=headers)
             except httpx.TransportError as exc:
+                hop = classify_transport_error(exc)
+                if hop is not None:
+                    raise model_unavailable_error(
+                        hop, f"{settings.litellm_base_url} {exc.__class__.__name__} {exc}"
+                    ) from exc
                 raise _unreachable_gateway_error(settings.litellm_base_url, exc) from exc
             _raise_for_status(resp)
             data = resp.json()
@@ -162,6 +180,15 @@ async def invoke_model(req: ModelRequest) -> ModelResponse:
             response_model=model_id,
             input_tokens=usage.get("prompt_tokens"),
             output_tokens=usage.get("completion_tokens"),
+        )
+    if choice.get("finish_reason") == TRUNCATED_FINISH_REASON:
+        source = STAGE_MAX_TOKENS_SOURCES.get(req.stage or "", "the max_tokens of the call")
+        raise ApplicationError(
+            f"{req.logical_model} stopped at max_tokens {req.max_tokens} during stage "
+            f"{req.stage or 'model'}, so its answer is incomplete and is not used. Raise "
+            f"{source}, which also holds the model's thinking.",
+            type="ModelOutputTruncated",
+            non_retryable=True,
         )
     try:
         await _persist_prompt_evidence(req, prompt_version=prompt_version, model_id=model_id)
@@ -182,6 +209,11 @@ async def invoke_model(req: ModelRequest) -> ModelResponse:
     )
 
 
+# The connect timeout is well inside the 30 seconds the manifest activity has, so an unreachable
+# LiteLLM fails as a model path outage the run parks on rather than as an activity timeout.
+_MODEL_INFO_TIMEOUT = httpx.Timeout(20.0, connect=5.0)
+
+
 async def resolve_logical_models(
     logical_models: Iterable[str],
     *,
@@ -191,12 +223,18 @@ async def resolve_logical_models(
     resolved = settings or get_settings()
     wanted = list(dict.fromkeys(logical_models))
     headers = _litellm_auth_headers(resolved)
-    async with httpx.AsyncClient(
-        base_url=resolved.litellm_base_url, timeout=30.0, transport=transport
-    ) as client:
-        resp = await client.get("/model/info", headers=headers)
-        resp.raise_for_status()
-        body = resp.json()
+    try:
+        async with httpx.AsyncClient(
+            base_url=resolved.litellm_base_url, timeout=_MODEL_INFO_TIMEOUT, transport=transport
+        ) as client:
+            resp = await client.get("/model/info", headers=headers)
+    except httpx.TransportError as exc:
+        hop = classify_transport_error(exc)
+        if hop is None:
+            raise
+        raise model_unavailable_error(hop, f"GET /model/info: {exc!r}") from exc
+    resp.raise_for_status()
+    body = resp.json()
 
     concrete: dict[str, str] = {}
     for entry in body.get("data") or ():

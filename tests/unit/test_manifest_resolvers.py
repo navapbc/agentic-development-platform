@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 from services.orchestration.temporal_activities.bedrock import resolve_logical_models
 from services.orchestration.temporal_activities.review import review_prompt_versions
 
@@ -86,3 +87,18 @@ def test_litellm_auth_headers_are_shared_across_planner_calls():
 
     headers = _litellm_auth_headers(_Settings(litellm_master_key="k-123"))
     assert headers == {"Authorization": "Bearer k-123"}
+
+
+async def test_an_unreachable_litellm_fails_the_model_lookup_as_a_litellm_model_path_outage():
+    import httpx
+    from services.orchestration.model_path import model_unavailable_hop
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
+
+    with pytest.raises(Exception) as raised:
+        await resolve_logical_models(
+            ["planning"], settings=_Settings(), transport=httpx.MockTransport(refuse)
+        )
+
+    assert model_unavailable_hop(raised.value) == "litellm"

@@ -130,3 +130,16 @@ async def test_wait_exits_when_the_database_is_ahead_of_the_image():
         )
     assert "ffffffffffff" in str(excinfo.value)
     assert clock.sleeps == []
+
+
+def test_the_release_verification_checklist_expects_the_migration_head():
+    from pathlib import Path
+
+    checklist = Path(__file__).resolve().parents[2] / "docs" / "release-verification.md"
+    expected = {
+        line.rsplit("`", 2)[-2]
+        for line in checklist.read_text(encoding="utf-8").splitlines()
+        if line.startswith(("| 2.10 ", "| 3.5 "))
+    }
+
+    assert expected == {HEAD}

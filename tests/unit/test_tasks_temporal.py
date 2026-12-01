@@ -12,6 +12,7 @@ import yaml
 from invoke import Exit
 from invoke.context import Context
 from invoke.runners import Result
+from tests.support import local_tenants
 
 COMPOSE = f"{tasks_module.COMPOSE} -f compose.yaml"
 BUILD_ID = "0.3.0.20261028093000"
@@ -107,13 +108,16 @@ def test_only_the_intermediate_releases_override_the_compose_builds():
 def test_the_target_matches_the_release_the_dockerfiles_build():
     from scripts.publish_temporal_images import source_version
 
-    root = Path(tasks_module.__file__).parent
+    root = Path(tasks_module.__file__).parent.parent
     for name in ("temporal.Dockerfile", "temporal-admin-tools.Dockerfile"):
         dockerfile = (root / "docker" / name).read_text(encoding="utf-8")
         assert source_version(dockerfile) == tasks_module.TEMPORAL_TARGET.version
 
 
-def test_local_up_starts_compose_then_the_cluster_with_credentials_and_repositories(project):
+def test_local_up_starts_compose_then_the_cluster_with_credentials_and_repositories(
+    project, monkeypatch
+):
+    local_tenants(monkeypatch, project, "adp", "beta")
     context = _DatabaseContext({"temporal": None, "temporal_visibility": None})
 
     tasks_module.local_up(context)
@@ -126,11 +130,14 @@ def test_local_up_starts_compose_then_the_cluster_with_credentials_and_repositor
         f"{COMPOSE} up -d --wait --wait-timeout 600 temporal",
         f"{COMPOSE} run --rm temporal-admin-tools namespace",
         f"{COMPOSE} up -d --wait --wait-timeout 600 --remove-orphans",
+        f"{COMPOSE} --profile registry up -d --wait registry",
         f"{tasks_module.HOST_PYTHON} -m scripts.k8s_cluster reload --build-id {BUILD_ID} "
         "--compose-file compose.yaml",
         f"{tasks_module.HOST_PYTHON} -m scripts.aws_login",
         f"{tasks_module.HOST_PYTHON} -m scripts.repos_sync",
+        f"{tasks_module.HOST_PYTHON} -m scripts.repos_sync",
     ]
+    assert [env for _, env in context.commands[-2:]] == [{"TENANT": "adp"}, {"TENANT": "beta"}]
 
 
 @pytest.mark.parametrize(("databases", "created"), [(set(), ["litellm"]), ({"litellm"}, [])])
@@ -148,7 +155,10 @@ def test_local_up_accepts_a_database_at_the_target_schema(project):
     tasks_module.local_up(context)
 
     stack = [command for command, _ in context.commands if command.startswith(COMPOSE)]
-    assert stack[-1] == f"{COMPOSE} up -d --wait --wait-timeout 600 --remove-orphans"
+    assert stack[-2:] == [
+        f"{COMPOSE} up -d --wait --wait-timeout 600 --remove-orphans",
+        f"{COMPOSE} --profile registry up -d --wait registry",
+    ]
 
 
 def test_local_up_refuses_to_skip_minor_releases(project):

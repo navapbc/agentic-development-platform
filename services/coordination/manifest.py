@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 MANIFEST_EVENT_TYPE = "determinism_manifest"
+BUNDLE_ADOPTED_EVENT = "CONFIG_BUNDLE_ADOPTED"
 
 
 @dataclass(frozen=True)
@@ -101,17 +102,25 @@ class PostgresManifestStore:
         return ManifestRecord(event_id, manifest)
 
 
+def bundle_adopted_event_id(execution_id: str, epoch: int) -> str:
+    return f"{execution_id}:{BUNDLE_ADOPTED_EVENT}:{epoch}"
+
+
 async def recorded_config_bundle(
-    execution_id: str, engine: AsyncEngine | None = None
+    execution_id: str, engine: AsyncEngine | None = None, *, epoch: int = 0
 ) -> tuple[str, dict[str, Any]] | None:
-    """Return the tenant and config bundle identity a run's manifest recorded, or None."""
+    """Return the tenant and config bundle identity a run pinned, or None.
+
+    Epoch 0 is the bundle the manifest recorded, and each later epoch the bundle a Redo adopted.
+    """
     resolved = engine or shared_platform_engine()
+    event_id = (
+        bundle_adopted_event_id(execution_id, epoch) if epoch else manifest_event_id(execution_id)
+    )
     async with resolved.connect() as conn:
         row = (
             await conn.execute(
-                select(audit_events.c.correlation_ids).where(
-                    audit_events.c.event_id == manifest_event_id(execution_id)
-                )
+                select(audit_events.c.correlation_ids).where(audit_events.c.event_id == event_id)
             )
         ).first()
     if row is None or not row[0] or not row[0].get("config_bundle"):

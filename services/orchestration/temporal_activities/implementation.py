@@ -26,6 +26,7 @@ class ClaimRequest:
     agent_id: str
     file_impact: list[str] = field(default_factory=list)
     owner_workflow_id: str = ""
+    repo: str = ""
 
 
 @dataclass
@@ -113,8 +114,9 @@ def _build_materializer():
 
 async def _run_model_key(execution_id: str) -> str:
     from services.integration.litellm_admin import ensure_run_model_key
+    from services.orchestration.limit_grants import PostgresLimitGrants
 
-    return await ensure_run_model_key(execution_id)
+    return await ensure_run_model_key(execution_id, grants=PostgresLimitGrants())
 
 
 async def _model_budget_stop(execution_id: str, failure_text: str) -> str:
@@ -184,6 +186,7 @@ async def claim_work_unit(req: ClaimRequest) -> ClaimResult:
                 file_impact=tuple(req.file_impact),
                 workflow_id=owner_workflow_id,
                 tenant=get_settings().tenant,
+                repo=req.repo,
             )
         )
     except CoordinationAuthError as exc:
@@ -292,6 +295,36 @@ async def _admitted_runtime(repo: str, execution_id: str):
     return runtime
 
 
+def platform_steps_note(repo: str, settings) -> str:
+    """Tell the coding agent what the platform runs after it finishes, which this sandbox cannot.
+
+    The note is advisory, so a repository whose checks config cannot be read gets none.
+    """
+    from services.integration.credentials import ConfigError
+    from services.orchestration.checks.config import checks_for_repo
+
+    try:
+        config = checks_for_repo(repo, settings)
+    except ConfigError:
+        return ""
+    if config is None:
+        return ""
+    note = (
+        f"After you finish, the platform runs `{config.command}` in a checks pod that reaches the "
+        "package registries, and repairs a failure. This sandbox reaches no package registry, so "
+        "do not ask the reviewer to install dependencies or run the checks."
+    )
+    if config.lock_command and config.lockfiles:
+        lockfiles = ", ".join(f"`{name}`" for name in config.lockfiles)
+        manifests = ", ".join(f"`{name}`" for name in config.lock_manifests) or "the manifests"
+        note += (
+            f" Before the checks, it regenerates {lockfiles} from {manifests} with "
+            f"`{config.lock_command}`, so change only the manifests for a dependency change and "
+            f"leave {lockfiles} as they are."
+        )
+    return note
+
+
 async def _run_implementation_stage(
     req: ImplementationRequest, *, clean_workspace: bool
 ) -> ImplementationResult:
@@ -305,6 +338,9 @@ async def _run_implementation_stage(
     if req.plan:
         plan_block = f"Approved change plan:\n{req.plan}"
         context = f"{context}\n\n{plan_block}" if context else plan_block
+    note = platform_steps_note(req.repo, get_settings())
+    if note:
+        context = f"{context}\n\n{note}" if context else note
 
     materializer = _build_materializer()
     workspace = await materializer.materialize(

@@ -240,7 +240,10 @@ def test_a_third_build_with_both_slots_pinned_stops_before_any_service_moves() -
         slots={"blue": ("workflow:1", 2), "green": ("workflow:2", 2)},
     )
 
-    with pytest.raises(deployer.DeployError, match="both workflow-worker slots"):
+    with pytest.raises(
+        deployer.DeployError,
+        match=r"both workflow-worker slots .*build 0\.3\.0\.0 pinned by .* and build 0\.3\.0\.1",
+    ):
         deployer.deploy(ecs, SETTINGS)
 
     assert not any(call[0] == "update_service" for call in ecs.calls)
@@ -255,7 +258,35 @@ def test_a_third_build_takes_the_busy_slot_nothing_is_pinned_to() -> None:
     deployer.deploy(ecs, SETTINGS)
 
     assert _counts(ecs) == {"blue": ("workflow:4", 2), "green": ("workflow:2", 2)}
-    assert _steps(ecs).count(PINNED_CHECK.format("0.3.0.1")) == 1
+    steps = _steps(ecs)
+    assert steps.count(PINNED_CHECK.format("0.3.0.1")) == 2
+    assert len(steps) - steps[::-1].index(PINNED_CHECK.format("0.3.0.1")) > steps.index(
+        "services_stable"
+    )
+
+
+class _PinnedDuringRoll(_Ecs):
+    """An ECS whose pinned check for one build reports a run once the services have rolled."""
+
+    def __init__(self, check: str, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._check = check
+
+    def get_waiter(self, name: str) -> _Waiter:
+        if name == "services_stable":
+            self.exit_codes[self._check] = deployer.PINNED_EXIT_CODE
+        return super().get_waiter(name)
+
+
+def test_a_run_pinned_to_the_old_build_during_the_roll_keeps_its_slot() -> None:
+    ecs = _PinnedDuringRoll(
+        PINNED_CHECK.format("0.3.0.1"),
+        slots={"blue": ("workflow:1", 2), "green": ("workflow:2", 2)},
+    )
+
+    deployer.deploy(ecs, SETTINGS)
+
+    assert _counts(ecs) == {"blue": ("workflow:4", 2), "green": ("workflow:2", 2)}
 
 
 def test_workers_on_the_same_old_build_share_one_pinned_check() -> None:
@@ -339,3 +370,16 @@ def test_the_rollout_waits_on_the_moved_slot_and_not_the_slot_left_to_drain() ->
     waited = next(call[2]["services"] for call in ecs.calls if call[1] == "services_stable")
     assert SLOT.format("green") in waited
     assert SLOT.format("blue") not in waited
+
+
+def test_a_run_pinned_during_the_roll_to_the_build_replaced_in_place_fails_the_deploy() -> None:
+    ecs = _PinnedDuringRoll(
+        PINNED_CHECK.format("0.3.0.0"),
+        exit_codes={PINNED_CHECK.format("0.3.0.1"): deployer.PINNED_EXIT_CODE},
+        slots={"blue": ("workflow:1", 2), "green": ("workflow:2", 2)},
+    )
+
+    with pytest.raises(deployer.DeployError, match=r"build 0\.3\.0\.0 while workflow-worker"):
+        deployer.deploy(ecs, SETTINGS)
+
+    assert _counts(ecs) == {"blue": ("workflow:4", 2), "green": ("workflow:2", 2)}

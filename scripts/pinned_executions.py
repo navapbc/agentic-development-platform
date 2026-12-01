@@ -8,19 +8,55 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Awaitable, Callable
 
 from services import temporal_client
-from services.orchestration.worker_versioning import pinned_executions
+from services.orchestration.worker_versioning import pinned_execution_queues
 
 from scripts.config import get_settings, to_host_hostport
 
 PINNED_EXIT_CODE = 3
+SETTLE_POLL_SECONDS = 5.0
+SETTLE_LIMIT_SECONDS = 60.0
+
+
+async def settled(
+    query: Callable[[], Awaitable[list[str]]],
+    *,
+    poll_seconds: float = SETTLE_POLL_SECONDS,
+    limit_seconds: float = SETTLE_LIMIT_SECONDS,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> list[str]:
+    """Return the pinned executions that two consecutive checks agree on.
+
+    Scheduled runs such as intake start every minute pinned to the current build and finish in a
+    second or two, so a single check can catch one that needs no drained worker. Past the limit,
+    the executions the last check shares with the one before it are returned. When the two share
+    none, the last check's executions are returned, because each of them may be a run that
+    started during the last poll and will outlive the drain.
+    """
+    previous = await query()
+    waited = 0.0
+    while previous and waited < limit_seconds:
+        await sleep(poll_seconds)
+        waited += poll_seconds
+        latest = await query()
+        if set(latest) == set(previous):
+            return latest
+        previous = [workflow_id for workflow_id in latest if workflow_id in previous] or latest
+    return previous
 
 
 async def _pinned(build_id: str) -> list[str]:
+    """Return each settled pinned execution as ``<workflow id> <task queue>``."""
     settings = get_settings()
     client = await temporal_client.connect(to_host_hostport(settings.temporal_host), settings)
-    return await pinned_executions(client, settings.worker_deployment_name, build_id)
+
+    async def entries() -> list[str]:
+        queues = await pinned_execution_queues(client, settings.worker_deployment_name, build_id)
+        return [f"{workflow_id} {queue}" for workflow_id, queue in queues.items()]
+
+    return await settled(entries)
 
 
 def main(argv: list[str] | None = None) -> int:

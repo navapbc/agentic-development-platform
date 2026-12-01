@@ -24,7 +24,7 @@ from services.orchestration.suspension import is_newer_build
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "compose.yaml"
-ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
+ENV_EXAMPLE_PATH = REPO_ROOT / "config" / "local" / "platform.env.example"
 DOCKERFILE_PATH = REPO_ROOT / "docker" / "Dockerfile"
 
 # vendor/bin holds the acli binary the build fetches, and .gitignore keeps its contents out of
@@ -224,12 +224,12 @@ def _pin_builds(monkeypatch, outgoing: str, incoming: str, stranded: list[str]) 
     async def _connect(*args, **kwargs):
         return object()
 
-    async def _pinned(client, deployment_name, build_id, limit=20):
-        return list(stranded)
+    async def _stranded(client, settings, outgoing, build_id):
+        return [f"{workflow_id} has a step in flight" for workflow_id in stranded]
 
     monkeypatch.setattr(scripts.config, "get_settings", lambda: _Settings())
     monkeypatch.setattr(Client, "connect", _connect)
-    monkeypatch.setattr(versioning, "pinned_executions", _pinned)
+    monkeypatch.setattr(versioning, "stranded_executions", _stranded)
     monkeypatch.setattr(tasks, "resolve_build_id", lambda: incoming)
     monkeypatch.setattr(tasks, "recorded_build_id", lambda: outgoing)
     monkeypatch.setattr(tasks, "db_migrate", lambda c: None)
