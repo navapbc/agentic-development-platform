@@ -7,6 +7,33 @@ from pathlib import Path
 
 import pytest
 from scripts import eks_deploy, eks_deploy_task
+from scripts.validation_job import JobResult
+
+
+def _release_jobs(monkeypatch, results: dict[tuple[str, str], tuple[int, str]]):
+    """Answer each release Job by its entry and whether it runs the new image."""
+    jobs: list[tuple[str, list[str], str]] = []
+
+    def release_job(args, *, entry, image=""):
+        jobs.append((entry, list(args), image))
+        default = (0, "[release-floor] floor none" if entry == eks_deploy_task.FLOOR_ENTRY else "")
+        code, report = results.get((entry, "new" if image else "old"), default)
+        return JobResult(code == 0, code, report)
+
+    monkeypatch.setattr(eks_deploy_task, "release_job", release_job)
+    return jobs
+
+
+@pytest.fixture(autouse=True)
+def _release_passes(monkeypatch):
+    """Every parked run replays and the floors agree, unless a test says otherwise."""
+    _release_jobs(monkeypatch, {})
+    recorded: list[tuple[str, str]] = []
+    monkeypatch.setattr(eks_deploy_task, "recorded_release_floor", lambda: None)
+    monkeypatch.setattr(
+        eks_deploy_task, "record_release", lambda build, floor: recorded.append((build, floor))
+    )
+    return recorded
 
 
 def _pod(namespace: str, name: str, labels: dict, host: bool = False, phase: str = "Running"):
@@ -1377,3 +1404,183 @@ def test_the_current_slot_resolves_only_its_own_pods_while_a_drain_runs(monkeypa
         "tenant-adp/activity-worker-current-7d9",
         "tenant-adp/activity-worker-drain-7d9",
     ]
+
+
+def _check(**accept) -> None:
+    eks_deploy_task.check_release(
+        _slot_inputs("b3"),
+        accept_unreplayable=accept.get("unreplayable", False),
+        accept_lower_floor=accept.get("lower_floor", False),
+    )
+
+
+UNREPLAYABLE = (
+    eks_deploy_task.UNREPLAYABLE_EXIT_CODE,
+    "[replay-parked] 1 parked run(s) do not replay on build b3:\n"
+    "  draft-pr-ADSER-37-intake-1 b2 Nondeterminism at event 40",
+)
+
+
+def test_a_release_that_cannot_replay_a_parked_run_is_refused_and_names_it(monkeypatch) -> None:
+    jobs = _release_jobs(monkeypatch, {(eks_deploy_task.REPLAY_ENTRY, "new"): UNREPLAYABLE})
+
+    with pytest.raises(eks_deploy_task.DeployError) as raised:
+        _check()
+
+    assert "draft-pr-ADSER-37-intake-1 b2 Nondeterminism at event 40" in str(raised.value)
+    assert "--accept-unreplayable" in str(raised.value)
+    assert jobs[0] == (eks_deploy_task.REPLAY_ENTRY, ["--build-id", "b3"], _image("b3"))
+
+
+def test_an_accepted_unreplayable_release_proceeds_and_lists_the_held_runs(
+    monkeypatch, capsys
+) -> None:
+    _release_jobs(monkeypatch, {(eks_deploy_task.REPLAY_ENTRY, "new"): UNREPLAYABLE})
+
+    _check(unreplayable=True)
+
+    assert "draft-pr-ADSER-37-intake-1" in capsys.readouterr().out
+
+
+def test_a_replay_check_that_cannot_reach_temporal_refuses_the_release(monkeypatch) -> None:
+    _release_jobs(monkeypatch, {(eks_deploy_task.REPLAY_ENTRY, "new"): (4, "connection refused")})
+
+    with pytest.raises(eks_deploy_task.DeployError, match="connection refused"):
+        _check(unreplayable=True)
+
+
+def test_a_build_below_the_floor_it_carries_is_refused(monkeypatch) -> None:
+    _release_jobs(
+        monkeypatch,
+        {(eks_deploy_task.FLOOR_ENTRY, "new"): (eks_deploy_task.BELOW_OWN_FLOOR_EXIT, "below")},
+    )
+
+    with pytest.raises(eks_deploy_task.DeployError, match="below the release floor it carries"):
+        _check(lower_floor=True)
+
+
+def test_a_floor_lower_than_the_outgoing_image_is_refused_unless_accepted(monkeypatch) -> None:
+    jobs = _release_jobs(
+        monkeypatch,
+        {
+            (eks_deploy_task.FLOOR_ENTRY, "new"): (0, "[release-floor] floor 0.3.0.20261130160000"),
+            (eks_deploy_task.FLOOR_ENTRY, "old"): (eks_deploy_task.LOWER_FLOOR_EXIT, "higher"),
+        },
+    )
+
+    with pytest.raises(eks_deploy_task.DeployError, match="--accept-lower-floor"):
+        _check()
+    _check(lower_floor=True)
+
+    assert (eks_deploy_task.FLOOR_ENTRY, ["--not-above", "0.3.0.20261130160000"], "") in jobs
+
+
+def test_an_outgoing_image_without_the_floor_check_counts_as_no_floor(monkeypatch) -> None:
+    _release_jobs(
+        monkeypatch,
+        {(eks_deploy_task.FLOOR_ENTRY, "old"): (1, "No module named scripts.release_floor_check")},
+    )
+
+    _check()
+
+
+@pytest.mark.parametrize("failure", [(None, "the Job did not finish"), (1, "KeyError: 'floors'")])
+def test_an_outgoing_floor_check_that_fails_refuses_the_release_unless_accepted(
+    monkeypatch, failure
+) -> None:
+    _release_jobs(monkeypatch, {(eks_deploy_task.FLOOR_ENTRY, "old"): failure})
+
+    with pytest.raises(eks_deploy_task.DeployError, match="--accept-lower-floor"):
+        _check()
+    _check(lower_floor=True)
+
+
+def _runner_config(semgrep: str) -> dict:
+    return {
+        "kind": "ConfigMap",
+        "metadata": {"name": eks_deploy_task.RUNNER_CONFIG},
+        "data": {"SEMGREP_IMAGE": semgrep},
+    }
+
+
+@pytest.mark.parametrize(
+    ("live", "restarted"), [("semgrep@sha256:old", True), ("semgrep@sha256:new", False)]
+)
+def test_a_changed_scanner_image_restarts_the_kept_drain_slot(monkeypatch, live, restarted) -> None:
+    commands: list[list[str]] = []
+
+    def run(args, **kwargs):
+        commands.append(list(args))
+        if "configmap" in args:
+            return json.dumps({"data": {"SEMGREP_IMAGE": live}})
+        return ""
+
+    monkeypatch.setattr(eks_deploy_task, "run", run)
+    changed = eks_deploy_task.runner_images_changed([_runner_config("semgrep@sha256:new")])
+    move = eks_deploy_task.SlotMove(
+        "tenant-adp/activity-worker", None, "b3", "b2", False, True, None, "adp"
+    )
+    eks_deploy_task.restart_drains([move], changed)
+
+    restarts = [c for c in commands if "restart" in c]
+    assert bool(restarts) is restarted
+    if restarted:
+        assert restarts[0][-1] == "deployment/activity-worker-drain"
+
+
+def test_a_release_refused_for_slots_says_to_decide_the_named_runs(monkeypatch, capsys) -> None:
+    cluster = _Cluster(
+        _worker("tenant-adp", "activity-worker", "b2"),
+        _worker("tenant-adp", "activity-worker", "b1", slot="drain"),
+    )
+    _pinned(monkeypatch, {"b1": ["run-adp-1"], "b2": ["run-adp-2"]})
+
+    exit_code, log = _preflight(monkeypatch, cluster, "b3", capsys)
+
+    assert exit_code == 1
+    assert "Decide each named run with Redo or Reject" in log
+
+
+def test_a_floor_lower_than_the_last_completed_deploy_is_refused_unless_accepted(
+    monkeypatch,
+) -> None:
+    jobs = _release_jobs(
+        monkeypatch,
+        {(eks_deploy_task.FLOOR_ENTRY, "new"): (0, "[release-floor] floor 0.3.0.20261130160000")},
+    )
+    monkeypatch.setattr(eks_deploy_task, "recorded_release_floor", lambda: "0.3.0.20261201090000")
+
+    with pytest.raises(eks_deploy_task.DeployError, match="last completed deploy"):
+        _check()
+    assert _check_floor(lower_floor=True) == "0.3.0.20261130160000"
+    assert all(image for entry, _, image in jobs if entry == eks_deploy_task.FLOOR_ENTRY)
+
+
+def test_a_floor_at_or_above_the_last_completed_deploy_passes_without_the_outgoing_job(
+    monkeypatch,
+) -> None:
+    jobs = _release_jobs(
+        monkeypatch,
+        {(eks_deploy_task.FLOOR_ENTRY, "new"): (0, "[release-floor] floor 0.3.0.20261201090000")},
+    )
+    monkeypatch.setattr(eks_deploy_task, "recorded_release_floor", lambda: "0.3.0.20261201090000")
+
+    assert _check_floor() == "0.3.0.20261201090000"
+    assert [args for entry, args, _ in jobs if "--not-above" in args] == []
+
+
+def test_a_completed_deploy_records_its_build_and_floor(monkeypatch, _release_passes) -> None:
+    cluster = _Cluster(_worker("tenant-adp", "activity-worker", "b1"))
+    _pinned(monkeypatch, {})
+
+    _deploy_slots(monkeypatch, cluster, "b2", [_worker("tenant-adp", "activity-worker", "b2")])
+
+    assert _release_passes == [("b2", "none")]
+
+
+def _check_floor(**accept) -> str:
+    return eks_deploy_task.check_release(
+        _slot_inputs("b3"),
+        accept_unreplayable=False,
+        accept_lower_floor=accept.get("lower_floor", False),
+    )

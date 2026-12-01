@@ -1,0 +1,5 @@
+config_version: 1
+
+# Append only, in ascending order. Stamp minimum_build with the UTC time the entry is written,
+# before any build carries it, so every build minted earlier is below the floor.
+floors: []

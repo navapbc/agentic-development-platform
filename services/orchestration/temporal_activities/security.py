@@ -67,8 +67,15 @@ def _content_hash(report: ScanReport) -> str:
 
 def _scanner_content_hash(report: ScanReport, scanner: str, findings: list) -> str:
     ordered = sorted((asdict(f) for f in findings), key=lambda f: f["finding_id"])
+    image = dict(report.images).get(scanner)
     payload = json.dumps(
-        {"repo": report.repo, "ref": report.ref, "scanner": scanner, "findings": ordered},
+        {
+            "repo": report.repo,
+            "ref": report.ref,
+            "scanner": scanner,
+            "findings": ordered,
+            **({"image": image} if image else {}),
+        },
         sort_keys=True,
     )
     return f"sha256:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}"
@@ -180,6 +187,7 @@ async def scan_with(mediator, req: ScanChangeRequest) -> ScanChangeResult:
     ]
 
     sink = build_evidence_sink()
+    images = dict(report.images)
     evidence_ids: dict[str, str] = {}
     for scanner in report.scanners:
         scoped = [f for f in report.findings if f.scanner == scanner]
@@ -201,6 +209,7 @@ async def scan_with(mediator, req: ScanChangeRequest) -> ScanChangeResult:
                     "verdict": scanner_verdicts[scanner],
                     "finding_count": len(scoped),
                     "findings": [asdict(f) for f in scoped],
+                    **({"image": images[scanner]} if scanner in images else {}),
                 },
             )
         )

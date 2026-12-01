@@ -3,9 +3,11 @@
 The first activity of a run, record_manifest, records the identity of the bundle active when it
 runs. This interceptor reads that identity once per run and has every later activity of the run
 read that bundle's copy, so a bundle published while the run is in flight changes nothing the
-run reads. An activity of a run that has not recorded its manifest, such as intake, reads the
-bundle active when it starts, for its whole duration. The repository named in the activity input
-is bound for the activity, so profile lookups resolve that repository's runtime profile.
+run reads. A Redo pins the bundle active at the Redo under a new pin epoch, which the workflow
+sends as a header on every activity and child workflow it starts after the Redo. An activity of
+a run that has not recorded its manifest, such as intake, reads the bundle active when it
+starts, for its whole duration. The repository named in the activity input is bound for the
+activity, so profile lookups resolve that repository's runtime profile.
 """
 
 from __future__ import annotations
@@ -16,8 +18,20 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
+from temporalio import workflow
+from temporalio.converter import PayloadConverter
 from temporalio.exceptions import ApplicationError
-from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput
+from temporalio.worker import (
+    ActivityInboundInterceptor,
+    ExecuteActivityInput,
+    ExecuteWorkflowInput,
+    StartActivityInput,
+    StartChildWorkflowInput,
+    StartLocalActivityInput,
+    WorkflowInboundInterceptor,
+    WorkflowInterceptorClassInput,
+    WorkflowOutboundInterceptor,
+)
 from temporalio.worker import Interceptor as WorkerInterceptor
 
 from services.integration.credentials import ConfigError
@@ -32,9 +46,12 @@ from services.integration.tenant_config import (
 
 log = logging.getLogger(__name__)
 
-Lookup = Callable[[str], Awaitable[tuple[str, dict[str, Any]] | None]]
+Lookup = Callable[[str, int], Awaitable[tuple[str, dict[str, Any]] | None]]
 _CACHE_SIZE = 512
 TENANT_MISMATCH = "TenantMismatch"
+PIN_EPOCH_HEADER = "adp-pin-epoch"
+PIN_EPOCH_ATTRIBUTE = "_pin_epoch"
+"""The attribute of a workflow instance that holds the pin epoch its activities read."""
 
 
 def _value(holder: Any, name: str) -> str:
@@ -56,33 +73,44 @@ def _execution_id(args: Sequence[Any]) -> str:
     return _field(args, "execution_id")
 
 
-async def _recorded_bundle(execution_id: str) -> tuple[str, dict[str, Any]] | None:
+def _header_epoch(headers: Any) -> int:
+    payload = (headers or {}).get(PIN_EPOCH_HEADER)
+    if payload is None:
+        return 0
+    try:
+        return int(PayloadConverter.default.from_payload(payload, int))
+    except Exception:  # noqa: BLE001  an unreadable header reads the run's first pin
+        return 0
+
+
+async def _recorded_bundle(execution_id: str, epoch: int) -> tuple[str, dict[str, Any]] | None:
     from services.coordination.manifest import recorded_config_bundle
 
-    return await recorded_config_bundle(execution_id)
+    return await recorded_config_bundle(execution_id, epoch=epoch)
 
 
 class TenantConfigInterceptor(WorkerInterceptor):
     def __init__(self, config: TenantConfig, lookup: Lookup = _recorded_bundle) -> None:
         self.config = config
         self._lookup = lookup
-        self._pins: OrderedDict[str, BundleIdentity] = OrderedDict()
+        self._pins: OrderedDict[tuple[str, int], BundleIdentity] = OrderedDict()
 
     def intercept_activity(self, next: ActivityInboundInterceptor) -> ActivityInboundInterceptor:
         return _PinnedActivityInbound(next, self)
 
-    async def pinned_identity(self, execution_id: str) -> BundleIdentity | None:
+    async def pinned_identity(self, execution_id: str, epoch: int = 0) -> BundleIdentity | None:
         if not execution_id:
             return None
-        if execution_id in self._pins:
-            self._pins.move_to_end(execution_id)
-            return self._pins[execution_id]
-        recorded = await self._lookup(execution_id)
+        key = (execution_id, epoch)
+        if key in self._pins:
+            self._pins.move_to_end(key)
+            return self._pins[key]
+        recorded = await self._lookup(execution_id, epoch)
         if recorded is None:
             return None
         tenant, raw = recorded
         identity = BundleIdentity.from_manifest(tenant, raw)
-        self._pins[execution_id] = identity
+        self._pins[key] = identity
         while len(self._pins) > _CACHE_SIZE:
             self._pins.popitem(last=False)
         return identity
@@ -95,7 +123,9 @@ class _PinnedActivityInbound(ActivityInboundInterceptor):
 
     async def execute_activity(self, input: ExecuteActivityInput) -> Any:
         config = self._owner.config
-        identity = await self._owner.pinned_identity(_execution_id(input.args))
+        identity = await self._owner.pinned_identity(
+            _execution_id(input.args), _header_epoch(input.headers)
+        )
         if identity is None:
             identity, path = config.active, config.active_path
         else:
@@ -107,6 +137,50 @@ class _PinnedActivityInbound(ActivityInboundInterceptor):
                 raise ApplicationError(str(exc), type=TENANT_MISMATCH, non_retryable=True) from exc
         with pinned(path, identity), bound_repository(_field(input.args, "repo")):
             return await super().execute_activity(input)
+
+
+class PinEpochInterceptor(WorkerInterceptor):
+    """Send a workflow's pin epoch on the activities and child workflows it starts.
+
+    A child workflow passes the epoch it was started with on to what it starts in turn.
+    """
+
+    def workflow_interceptor_class(
+        self, input: WorkflowInterceptorClassInput
+    ) -> type[WorkflowInboundInterceptor]:
+        return _PinEpochWorkflowInbound
+
+
+class _PinEpochWorkflowInbound(WorkflowInboundInterceptor):
+    def init(self, outbound: WorkflowOutboundInterceptor) -> None:
+        self._outbound = _PinEpochWorkflowOutbound(outbound)
+        super().init(self._outbound)
+
+    async def execute_workflow(self, input: ExecuteWorkflowInput) -> Any:
+        self._outbound.inherited = _header_epoch(input.headers)
+        return await super().execute_workflow(input)
+
+
+class _PinEpochWorkflowOutbound(WorkflowOutboundInterceptor):
+    inherited = 0
+
+    def _headers(self, headers: Any) -> Any:
+        epoch = max(self.inherited, int(getattr(workflow.instance(), PIN_EPOCH_ATTRIBUTE, 0) or 0))
+        if not epoch:
+            return headers
+        return {**(headers or {}), PIN_EPOCH_HEADER: PayloadConverter.default.to_payload(epoch)}
+
+    def start_activity(self, input: StartActivityInput) -> Any:
+        input.headers = self._headers(input.headers)
+        return super().start_activity(input)
+
+    def start_local_activity(self, input: StartLocalActivityInput) -> Any:
+        input.headers = self._headers(input.headers)
+        return super().start_local_activity(input)
+
+    async def start_child_workflow(self, input: StartChildWorkflowInput) -> Any:
+        input.headers = self._headers(input.headers)
+        return await super().start_child_workflow(input)
 
 
 def _alert_rejected(identity: BundleIdentity, reason: str) -> None:
@@ -150,7 +224,7 @@ async def refresh_tenant_config(config: TenantConfig, interval_seconds: float) -
         await asyncio.sleep(interval_seconds)
         try:
             await asyncio.to_thread(config.refresh)
-        except Exception:  # noqa: BLE001 - a failed check keeps the active bundle
+        except Exception:  # noqa: BLE001  a failed check keeps the active bundle
             log.warning(
                 "could not refresh the config bundle of tenant %s", config.tenant, exc_info=True
             )

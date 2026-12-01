@@ -15,6 +15,12 @@ same signature, channel, and approver checks under the ``repair`` kind, then goe
 dispatcher's alert actions, which refuse a click on a resolved episode, an earlier post, or a run
 already restarted, and audit every action they take with the actor and the basis.
 
+A gate decision is first measured against the release. An Approve on a run whose build is below
+the release floor, or whose output a release invalidates, is refused with Redo and Reject offered
+in its place. A Redo on a run that can move onto the current build reruns the parked stage there,
+a Redo on a run that cannot is forwarded to the tenant worker as a restart of the ticket from the
+run's plan, and a Redo on a run that has nothing to adopt is answered that the run is current.
+
 A click on an alert button in the platform administrator channel is decided by ``dispatch_admin``
 under the administrator allowlist of platform-escalation.yaml in place of the tenant's ``repair``
 kind, with its groups read under the administrator group scope. Its refusals and the actions it
@@ -28,31 +34,39 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Protocol
 
 from services.integration.slack.messages import (
     SLACK_ACTOR_PREFIX,
+    ParkContext,
     PostState,
     actor_mrkdwn,
+    park_decision_blocks,
     status_blocks,
     title_blocks,
 )
 from services.integration.slack.tokens import (
     ACKNOWLEDGE,
     LIMIT_REQUEST_ALERT,
+    REDO,
+    REJECT,
+    RUN_ALERT,
     TENANT_JOBS_ALERT,
     ActionToken,
     LimitRequestRef,
     TokenRefusal,
     TokenRefused,
+    alert_ref,
     park_digest,
     verify_action_token,
 )
 from services.orchestration.escalation import GATE_KIND, Approvers, SlackSettings
 from services.orchestration.platform_escalation import ADMIN_GROUP_SCOPE
+from services.orchestration.redo import REDO_DECISION_UPDATE, RedoRoute, ReleaseCheck
+from services.orchestration.release_floor import load_release_floor
 
 DEFAULT_BOUND_SECONDS = 2.0
 GROUP_STALE_SECONDS = 600
@@ -65,12 +79,15 @@ GROUP_BASIS_PREFIX = "group:"
 
 _UPDATES = {GATE_KIND: "apply_gate_decision"}
 _REPAIR_UPDATE = "apply_repair_decision"
-_AFFIRMATIVE = frozenset({"approve", "retry"})
+_APPROVE = "approve"
+_AFFIRMATIVE = frozenset({_APPROVE, "retry"})
 _DECISION_WORDS = {
     "approved": "Approved",
     "rejected": "Rejected",
     "retry": "Retry requested",
     "abandon": "Abandoned",
+    "redo": "Redo on the current version requested",
+    "approval_refused": "Approval refused under the release floor",
 }
 
 
@@ -89,6 +106,8 @@ class Refusal(StrEnum):
     RESOLVED = "resolved"
     EARLIER_POST = "earlier_post"
     ALREADY_RESTARTED = "already_restarted"
+    BELOW_FLOOR = "below_floor"
+    REDO_CURRENT = "redo_current"
 
 
 _REPLIES = {
@@ -118,7 +137,16 @@ _REPLIES = {
         "This message belongs to an earlier alert of this outage. Use the most recent message."
     ),
     Refusal.ALREADY_RESTARTED: "This run was already restarted from this alert.",
+    Refusal.BELOW_FLOOR: "This run cannot be approved on its current version.",
+    Refusal.REDO_CURRENT: (
+        "This run already runs on the current version and configuration, and no release "
+        "invalidates its output, so a Redo would change nothing. Approve or Reject it."
+    ),
 }
+_RELEASE_UNCHECKED = (
+    "The run's version could not be checked against the release floor, so it cannot be approved "
+    "now. Press Redo to rerun it on the current version, or try again shortly."
+)
 _UNCONFIRMED = "The decision is not yet confirmed. Click again to see the outcome."
 REFRESHED_REPLY = "These buttons expired. Fresh buttons are posted in this message's thread."
 RENEWED_REPLY = "These buttons expired. The button on this message is renewed, so press it again."
@@ -249,6 +277,9 @@ class DispatchResult:
     """An alert action's outcome, which a reply carries without replacing the alert post."""
     post: tuple[dict[str, Any], ...] = ()
     """The blocks that replace the clicked post after an accepted decision."""
+    reply_blocks: tuple[dict[str, Any], ...] = ()
+    """The blocks of the ephemeral reply, such as the decisions offered in place of a refused
+    one."""
 
     @property
     def accepted(self) -> bool:
@@ -272,6 +303,11 @@ class WorkflowDecisions(Protocol):
 
     async def refresh(self, workflow_id: str, park_key: str, update_id: str) -> Any:
         """Ask the run to post fresh buttons for ``park_key``, or raise DecisionRejected."""
+        ...
+
+    async def release(self, workflow_id: str, execution_id: str) -> ReleaseCheck | None:
+        """Move the run onto the current build when it replays there, then measure it against
+        the release, or return None when it could not be measured."""
         ...
 
 
@@ -305,6 +341,7 @@ class AlertRequest:
     """Admitted under the administrator allowlist from the administrator channel."""
     option: str = ""
     """The option a select click chose, such as the amount of a Request increase."""
+    park_key: str = ""
     refresh: bool = False
     """Set by a webhook of an earlier build for an expired click, which the alert renews.
 
@@ -476,14 +513,40 @@ class SlackDispatcher:
         return Refusal.GROUP_STALE if stale else Refusal.NOT_ALLOWED
 
     async def _apply(self, click: SlackClick, token: ActionToken, basis: str) -> DispatchResult:
-        update = _UPDATES.get(token.kind, _REPAIR_UPDATE)
-        args = [
-            token.park_key,
-            click.action in _AFFIRMATIVE,
-            click.actor,
-            SLACK_ACTOR_TYPE,
-            basis,
-        ]
+        if token.kind == GATE_KIND and click.action in (_APPROVE, REDO, REJECT):
+            try:
+                release = await asyncio.wait_for(
+                    self._decisions.release(token.workflow_id, token.execution_id),
+                    timeout=self._bound,
+                )
+            except TimeoutError, DecisionPending:
+                # The repin keeps running, so a second click finds the run moved.
+                return DispatchResult(reply=_UNCONFIRMED, pending=True)
+            if click.action == REJECT:
+                if release is not None and release.stuck:
+                    return await self._end_on_worker(click, token, basis, release)
+            elif click.action == _APPROVE:
+                refusal = _approve_refusal(release)
+                if refusal:
+                    return await self._refuse_with_redo(click, token, refusal)
+            else:
+                route = release.redo_route() if release is not None else RedoRoute.RERUN
+                if route is RedoRoute.RESTART and release is not None:
+                    return await self._end_on_worker(click, token, basis, release)
+                if route is RedoRoute.CURRENT:
+                    return await self._refuse(click, Refusal.REDO_CURRENT, token)
+        if click.action == REDO:
+            update = REDO_DECISION_UPDATE
+            args: list[Any] = [token.park_key, click.actor, SLACK_ACTOR_TYPE, basis]
+        else:
+            update = _UPDATES.get(token.kind, _REPAIR_UPDATE)
+            args = [
+                token.park_key,
+                click.action in _AFFIRMATIVE,
+                click.actor,
+                SLACK_ACTOR_TYPE,
+                basis,
+            ]
         try:
             outcome = await asyncio.wait_for(
                 self._decisions.apply(
@@ -556,6 +619,7 @@ class SlackDispatcher:
             workflow_id=token.workflow_id,
             admin=admin,
             option=click.option,
+            park_key=token.park_key,
         )
 
     async def _apply_alert(
@@ -578,6 +642,41 @@ class SlackDispatcher:
             actor=click.actor,
             applied=outcome.applied,
             alert=True,
+        )
+
+    async def _end_on_worker(
+        self, click: SlackClick, token: ActionToken, basis: str, release: ReleaseCheck
+    ) -> DispatchResult:
+        """Forward a decision that ends the run to the tenant worker, unless the park moved on.
+
+        The workflow's own check that a decision names the park it waits on never runs on this
+        path, so a decision already recorded for the park, or a newer park the run reports, is
+        refused here. The tenant worker checks the park again before it ends the run.
+        """
+        if await self._records.decision(token.decision_event_id) is not None:
+            return await self._rejected(click, token)
+        if release.park_known and release.park_key != token.park_key:
+            return await self._refuse(click, Refusal.EARLIER_PARK, token)
+        return await self._apply_alert(click, _as_run_alert(token), basis)
+
+    async def _refuse_with_redo(
+        self, click: SlackClick, token: ActionToken, refusal: str
+    ) -> DispatchResult:
+        await self._record(click, Refusal.BELOW_FLOOR, token)
+        settings = self._slack_settings()
+        park = ParkContext(
+            tenant=self._tenant,
+            execution_id=token.execution_id,
+            workflow_id=token.workflow_id,
+            park_key=token.park_key,
+            issued_at=int(time.time()),
+            ttl_hours=settings.token_ttl_hours if settings is not None else 0,
+            action_key=self._action_key,
+        )
+        return DispatchResult(
+            reply=refusal,
+            refusal=Refusal.BELOW_FLOOR,
+            reply_blocks=tuple(park_decision_blocks(refusal, park, (REDO, REJECT))),
         )
 
     async def _rejected(self, click: SlackClick, token: ActionToken) -> DispatchResult:
@@ -627,6 +726,17 @@ class SlackDispatcher:
             admin=admin,
         )
         await self._records.record_refusal(record)
+
+
+def _approve_refusal(release: ReleaseCheck | None) -> str:
+    if release is not None:
+        return release.approve_refusal()
+    return _RELEASE_UNCHECKED if load_release_floor().entries else ""
+
+
+def _as_run_alert(token: ActionToken) -> ActionToken:
+    """Forward a gate decision to the tenant worker as an action on the run's alert."""
+    return replace(token, alert=alert_ref(RUN_ALERT, token.execution_id))
 
 
 def _refreshed_park(token: ActionToken | None) -> str:
@@ -696,11 +806,38 @@ class TemporalWorkflowDecisions:
     """
 
     def __init__(
-        self, client: Any, *, repin: Callable[[str], Awaitable[object]] | None = None
+        self,
+        client: Any,
+        *,
+        repin: Callable[[str], Awaitable[object]] | None = None,
+        settings: Any = None,
     ) -> None:
         self._client = client
         self._repin = repin
+        self._settings = settings
         self._delivering: set[asyncio.Task[Any]] = set()
+
+    async def release(self, workflow_id: str, execution_id: str) -> ReleaseCheck | None:
+        task = asyncio.ensure_future(self._measure(workflow_id, execution_id))
+        self._delivering.add(task)
+        task.add_done_callback(self._settle)
+        return await asyncio.shield(task)
+
+    async def _measure(self, workflow_id: str, execution_id: str) -> ReleaseCheck | None:
+        from services.orchestration.redo import release_check
+
+        if self._settings is None:
+            return None
+        if self._repin is not None:
+            try:
+                await self._repin(workflow_id)
+            except Exception:
+                log.exception("could not move %s to the current build", workflow_id)
+        try:
+            return await release_check(self._client, self._settings, workflow_id, execution_id)
+        except Exception:
+            log.exception("could not measure %s against the release", workflow_id)
+            return None
 
     async def apply(self, workflow_id: str, update: str, args: list[Any], update_id: str) -> Any:
         task = asyncio.ensure_future(self._bounded(workflow_id, update, args, update_id))

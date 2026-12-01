@@ -246,3 +246,10 @@ async def test_a_cursor_warning_does_not_withhold_the_abandon_or_the_restart():
     assert result.abandoned == (wf,)
     assert repair_signaller.sent == [(wf, False, "operator")]
     assert "does not list ADEV-41 as ready" in result.message
+
+
+def test_each_restart_of_a_restarted_run_numbers_the_next() -> None:
+    from services.orchestration.task_restart import restarted_execution_id
+
+    assert restarted_execution_id("intake-1a2b3c4d") == "intake-1a2b3c4d-redo1"
+    assert restarted_execution_id("intake-1a2b3c4d-redo1") == "intake-1a2b3c4d-redo2"

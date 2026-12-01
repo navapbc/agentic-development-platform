@@ -24,12 +24,23 @@ from services.integration.slack.dispatcher import (
 )
 from services.integration.slack.tokens import ActionToken, park_digest, sign_action_token
 from services.orchestration.escalation import Approvers, SlackGroup, SlackSettings, SlackUser
+from services.orchestration.redo import ReleaseCheck
+from services.orchestration.release_floor import parse_release_floor
 from services.orchestration.temporal_workflows.draft_pull_request import (
     DraftPullRequestWorkflow,
     ParkDecisionOutcome,
 )
 from services.orchestration.webhook.slack_events import follow_up_message
 from temporalio.client import WorkflowUpdateRPCTimeoutOrCancelledError
+
+
+@pytest.fixture(autouse=True)
+def _no_release_floor(monkeypatch):
+    from services.integration.slack import dispatcher
+    from services.orchestration.release_floor import ReleaseFloor
+
+    monkeypatch.setattr(dispatcher, "load_release_floor", ReleaseFloor)
+
 
 KEY = b"alpha-action-key"
 PARK = "intake-1a2b3c4d:review:security-review:1"
@@ -84,6 +95,10 @@ class _Decisions:
     waiting: str = ""
     applied: list[tuple] = field(default_factory=list)
     refreshed: list[tuple] = field(default_factory=list)
+    release_check: ReleaseCheck | None = None
+
+    async def release(self, workflow_id, execution_id):
+        return self.release_check
 
     async def apply(self, workflow_id, update, args, update_id):
         self.applied.append((workflow_id, update, tuple(args), update_id))
@@ -856,3 +871,173 @@ async def test_an_expired_click_on_a_decided_park_gets_the_decided_refusal():
 
     assert result.refusal is Refusal.ALREADY_DECIDED
     assert len(decisions.refreshed) == 1
+
+
+BUILD = "0.3.0.20261201000000"
+OLD_BUILD = "0.3.0.20261130000000"
+_DIGEST = "sha256:" + "d" * 64
+
+
+def _floor(**entry):
+    return parse_release_floor(
+        {
+            "config_version": 1,
+            "floors": [
+                {
+                    "minimum_build": "0.3.0.20261130160000",
+                    "reason": "the review gate trusted a broken semgrep",
+                    "advisory": "Redo the run on the current version",
+                    **entry,
+                }
+            ],
+        },
+        "release-floor.yaml",
+    )
+
+
+def _release(*, pinned=BUILD, output=BUILD, stage="review", offered=False, floor=None, images=()):
+    resolved = floor or _floor()
+    return ReleaseCheck(
+        build=BUILD,
+        pinned_build=pinned,
+        output_build=output,
+        park_stage=stage,
+        floor=resolved,
+        invalidated=frozenset(resolved.invalidated_stages(output, images)),
+        redo_offered=offered,
+        park_key=PARK,
+    )
+
+
+def _redo_click(**overrides) -> SlackClick:
+    return _click(_value(actions=("redo",)), action="redo", **overrides)
+
+
+async def test_an_approve_on_a_run_below_the_floor_is_refused_with_redo_and_reject_offered():
+    decisions = _Decisions(release_check=_release(pinned=OLD_BUILD, output=OLD_BUILD))
+
+    result = await _dispatcher(decisions).dispatch(_click())
+
+    assert result.refusal is Refusal.BELOW_FLOOR
+    assert "the review gate trusted a broken semgrep" in result.reply
+    assert decisions.applied == []
+    buttons = [
+        b for block in result.reply_blocks if block["type"] == "actions" for b in block["elements"]
+    ]
+    assert [b["action_id"] for b in buttons] == ["redo", "reject"]
+    reply = follow_up_message(result)
+    assert reply["blocks"] == list(result.reply_blocks)
+
+
+async def test_an_approve_on_a_policy_gate_whose_scanner_digest_is_invalidated_is_refused():
+    floor = _floor(invalidates=[{"stage": "gates", "digests": [_DIGEST]}])
+    release = _release(stage="policy", floor=floor, images=(f"semgrep:1.177.0@{_DIGEST}",))
+    decisions = _Decisions(release_check=release)
+
+    result = await _dispatcher(decisions).dispatch(_click())
+
+    assert result.refusal is Refusal.BELOW_FLOOR
+    assert "invalidates the gates output" in result.reply
+    assert decisions.applied == []
+
+
+async def test_a_redo_on_a_run_that_moved_sends_the_redo_update_under_the_park_update_id():
+    outcome = ParkDecisionOutcome("redo", "slack:E-ORG/U-LEAD", "slack", True)
+    decisions = _Decisions(outcome=outcome, release_check=_release(output=OLD_BUILD))
+
+    result = await _dispatcher(decisions).dispatch(_redo_click())
+
+    assert result.accepted
+    ((_, update, args, sent_id),) = decisions.applied
+    assert update == "apply_redo_decision"
+    assert args == (PARK, "slack:E-ORG/U-LEAD", "slack", "user")
+    assert sent_id == f"slack-decision:alpha:{park_digest(PARK)}"
+
+
+async def test_a_redo_that_reaches_a_build_without_the_update_never_rejects_the_gate():
+    decisions = _Decisions(reject=True, release_check=_release(output=OLD_BUILD))
+
+    result = await _dispatcher(decisions).dispatch(_redo_click())
+
+    assert result.refusal is Refusal.NOT_WAITING
+    assert [update for _, update, _, _ in decisions.applied] == ["apply_redo_decision"]
+
+
+async def test_a_redo_on_a_run_that_cannot_move_is_forwarded_as_a_restart():
+    alerts = _RecordingAlerts()
+    decisions = _Decisions(release_check=_release(pinned=OLD_BUILD, output=OLD_BUILD))
+    dispatcher = _dispatcher(decisions)
+    dispatcher._alert_actions = alerts
+
+    await dispatcher.dispatch(_redo_click())
+
+    (request,) = alerts.requests
+    assert (request.subject, request.alert_id, request.action) == (
+        "run",
+        "intake-1a2b3c4d",
+        "redo",
+    )
+    assert decisions.applied == []
+
+
+async def test_a_redo_on_a_current_run_is_answered_that_nothing_changes():
+    decisions = _Decisions(release_check=_release())
+
+    result = await _dispatcher(decisions).dispatch(_redo_click())
+
+    assert result.refusal is Refusal.REDO_CURRENT
+    assert decisions.applied == []
+
+
+async def test_a_user_outside_the_gate_allowlist_is_refused_a_redo():
+    decisions = _Decisions(release_check=_release(output=OLD_BUILD))
+
+    result = await _dispatcher(decisions).dispatch(_redo_click(user="U-STRANGER"))
+
+    assert result.refusal is Refusal.NOT_ALLOWED
+    assert decisions.applied == []
+
+
+async def test_a_reject_on_a_run_that_cannot_move_is_forwarded_to_end_it():
+    alerts = _RecordingAlerts()
+    decisions = _Decisions(release_check=_release(pinned=OLD_BUILD, output=OLD_BUILD))
+    dispatcher = _dispatcher(decisions)
+    dispatcher._alert_actions = alerts
+
+    await dispatcher.dispatch(_click(_value(actions=("reject",)), action="reject"))
+
+    (request,) = alerts.requests
+    assert (request.subject, request.action, request.park_key) == ("run", "reject", PARK)
+    assert decisions.applied == []
+
+
+async def test_a_reject_on_a_park_already_decided_is_not_forwarded_to_end_the_run():
+    alerts = _RecordingAlerts()
+    records = _Records()
+    records.decided[
+        ActionToken(
+            "alpha", "intake-1a2b3c4d", WORKFLOW, PARK, "gate", ("reject",), 0
+        ).decision_event_id
+    ] = RecordedDecision("approved", "slack:E-ORG/U-OTHER")
+    decisions = _Decisions(release_check=_release(pinned=OLD_BUILD, output=OLD_BUILD))
+    dispatcher = _dispatcher(decisions, records)
+    dispatcher._alert_actions = alerts
+
+    result = await dispatcher.dispatch(_click(_value(actions=("reject",)), action="reject"))
+
+    assert result.refusal is Refusal.ALREADY_DECIDED
+    assert alerts.requests == []
+
+
+async def test_a_redo_on_a_run_that_parked_again_is_not_forwarded_to_restart_it():
+    from dataclasses import replace
+
+    alerts = _RecordingAlerts()
+    release = replace(_release(pinned=OLD_BUILD, output=OLD_BUILD), park_key=f"{PARK}-later")
+    dispatcher = _dispatcher(_Decisions(release_check=release))
+    dispatcher._alert_actions = alerts
+
+    result = await dispatcher.dispatch(_redo_click())
+
+    assert result.refusal is Refusal.EARLIER_PARK
+    assert alerts.requests == []

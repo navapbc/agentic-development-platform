@@ -117,7 +117,7 @@ def follow_up_message(result: DispatchResult) -> dict[str, Any]:
     """
     if result.accepted and not result.alert and result.post:
         return {"replace_original": True, "text": result.reply, "blocks": list(result.post)}
-    return ephemeral_reply(result.reply)
+    return ephemeral_reply(result.reply, result.reply_blocks)
 
 
 def post_follow_up(follow_up: FollowUp) -> None:

@@ -163,3 +163,72 @@ async def test_review_gate_propagates_acceptance_criteria_to_the_request():
     await gate.evaluate(_context(acceptance_criteria="The size prop is removed"))
 
     assert seen["criteria"] == "The size prop is removed"
+
+
+async def test_scanner_gate_records_the_image_its_scanner_ran_in_its_evidence(monkeypatch):
+    from services.orchestration.temporal_activities import gates as gate_activities
+
+    image = "registry.example/semgrep:1.177.0@sha256:" + "a" * 64
+
+    class _Scanner:
+        image_reference = image
+
+        async def scan(self, target):
+            return []
+
+    result = await scanner_gate("semgrep", lambda: _Scanner()).evaluate(_context())
+    persisted = []
+
+    class _Sink:
+        async def persist(self, record):
+            persisted.append(record)
+            return record.artifact_id
+
+    monkeypatch.setattr("services.review.evidence.build_evidence_sink", lambda: _Sink())
+    await gate_activities._persist_gate_evidence(_context(), result)
+
+    assert result.metadata["image"] == image
+    assert persisted[0].metadata["image"] == image
+
+
+async def test_a_gate_whose_backend_runs_no_image_matches_no_digest_entry():
+    from adapters.interfaces.security_scanner import NO_SCANNER_IMAGE
+    from services.orchestration.release_floor import parse_release_floor, recorded_image
+
+    class _Engine:
+        async def scan(self, target):
+            return []
+
+    result = await scanner_gate("ai-review", lambda: _Engine()).evaluate(_context())
+    floor = parse_release_floor(
+        {
+            "config_version": 1,
+            "floors": [
+                {
+                    "minimum_build": "0.3.0.20261130160000",
+                    "reason": "semgrep missed findings",
+                    "advisory": "Redo",
+                    "invalidates": [{"stage": "gates", "digests": ["sha256:" + "a" * 64]}],
+                }
+            ],
+        },
+        "release-floor.yaml",
+    )
+
+    assert result.metadata["image"] == NO_SCANNER_IMAGE
+    assert (
+        floor.invalidated_stages("0.3.0.20261201000000", [recorded_image(result.metadata)]) == set()
+    )
+
+
+def test_a_scanner_rerun_on_another_image_keeps_its_own_evidence_row() -> None:
+    from services.orchestration.gates.contract import GateResult
+    from services.orchestration.temporal_activities.gates import _gate_content_hash
+
+    def result(image: str) -> GateResult:
+        return GateResult(name="semgrep", kind=SCANNER, verdict=PASSED, metadata={"image": image})
+
+    first = _gate_content_hash("exec-1", result("semgrep@sha256:" + "a" * 64))
+    rerun = _gate_content_hash("exec-1", result("semgrep@sha256:" + "b" * 64))
+
+    assert first != rerun

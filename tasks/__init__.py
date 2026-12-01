@@ -205,7 +205,7 @@ def local_up(c, force=False):
     outgoing = recorded_build_id()
     build_id = resolve_build_id()
     if build_id != outgoing and not force:
-        _refuse_to_strand(outgoing)
+        _refuse_to_strand(outgoing, build_id)
     print(f"[local-up] build id {build_id}")
     os.environ["AGENT_BUILD_ID"] = build_id
     repos_compose(c)
@@ -242,7 +242,7 @@ def k8s_reload(c, force=False):
     outgoing = recorded_build_id()
     build_id = resolve_build_id()
     if build_id != outgoing and not force:
-        _refuse_to_strand(outgoing)
+        _refuse_to_strand(outgoing, build_id)
     os.environ["AGENT_BUILD_ID"] = build_id
     repos_compose(c)
     files = _compose_files()
@@ -515,12 +515,14 @@ def temporal_upgrade(c, backup_dir="", skip_backup=False):
     _temporal_admin(c, "namespace")
 
 
-def _refuse_to_strand(outgoing: str) -> None:
+def _refuse_to_strand(outgoing: str, build_id: str) -> None:
     """Abort when replacing the workers would leave running executions with nowhere to run.
 
     A pinned execution only makes progress while workers on its own version poll, and this build
-    replaces them. Reaching the server is best effort, because the stack is down on a first run
-    and an unreachable server reports no executions to strand either way.
+    replaces them. A parked run that this checkout replays passes, since the new build's release
+    sweep moves it. A run with a step in flight, and a parked run this checkout cannot replay,
+    stop. Reaching the server is best effort, because the stack is down on a first run and an
+    unreachable server reports no executions to strand either way.
     """
     from scripts.config import get_settings, to_host_hostport
 
@@ -530,12 +532,12 @@ def _refuse_to_strand(outgoing: str) -> None:
 
     async def _stranded() -> list[str]:
         from services import temporal_client
-        from services.orchestration.worker_versioning import pinned_executions
+        from services.orchestration.worker_versioning import stranded_executions
 
         client = await temporal_client.connect(
             to_host_hostport(settings.temporal_host, settings), settings
         )
-        return await pinned_executions(client, settings.worker_deployment_name, outgoing)
+        return await stranded_executions(client, settings, outgoing, build_id)
 
     try:
         stranded = asyncio.run(_stranded())
@@ -544,12 +546,12 @@ def _refuse_to_strand(outgoing: str) -> None:
         return
     if not stranded:
         return
-    listed = "\n".join(f"  {workflow_id}" for workflow_id in stranded)
+    listed = "\n".join(f"  {entry}" for entry in stranded)
     raise Exit(
-        f"{len(stranded)} running execution(s) are pinned to build {outgoing}, whose workers this "
-        f"build replaces. Each one stops until a worker on that build polls again.\n{listed}\n"
-        f"Let them finish, or resume the parked ones with `inv resume-parked`, which repins them "
-        f"to the current build. Run `inv local-up --force` to replace the workers anyway."
+        f"{len(stranded)} execution(s) pinned to build {outgoing}, whose workers this build "
+        f"replaces, would stop. Each has a step in flight or a history this checkout cannot "
+        f"replay.\n{listed}\nLet the running ones finish, decide the parked ones with Redo or "
+        f"Reject, or run `inv local-up --force` to replace the workers anyway."
     )
 
 
@@ -1173,9 +1175,21 @@ def aws_destroy(
         "region": "AWS region for the deploy (empty uses AWS_REGION).",
         "yes": "Apply the plan without asking.",
         "allow_sleep_window": "Release even when the off-hours sleep runs within the hour.",
+        "accept_unreplayable": (
+            "Release although parked runs cannot replay, keeping them on their build's drain."
+        ),
+        "accept_lower_floor": "Release a build whose release floor is lower than the outgoing one.",
     }
 )
-def aws_release(c, var_file="greenfield.tfvars", region="", yes=False, allow_sleep_window=False):
+def aws_release(
+    c,
+    var_file="greenfield.tfvars",
+    region="",
+    yes=False,
+    allow_sleep_window=False,
+    accept_unreplayable=False,
+    accept_lower_floor=False,
+):
     """Plan and apply the composition root with the published images, then deploy ECS and EKS."""
     from scripts.config import get_settings
 
@@ -1183,6 +1197,8 @@ def aws_release(c, var_file="greenfield.tfvars", region="", yes=False, allow_sle
     flags += f" --region {shlex.quote(region)}" if region else ""
     flags += " --yes" if yes else ""
     flags += " --allow-sleep-window" if allow_sleep_window else ""
+    flags += " --accept-unreplayable" if accept_unreplayable else ""
+    flags += " --accept-lower-floor" if accept_lower_floor else ""
     c.run(f"{HOST_PYTHON} -m scripts.aws_release{flags}", pty=True, env=_aws_env(get_settings()))
 
 
@@ -1573,16 +1589,19 @@ def repair(c, issue, retry=False, abandon=False, local=False, tenant="", context
         "gate": "Name of the human gate to resolve, for example plan.",
         "approve": "Approve the gate and continue the run.",
         "reject": "Reject the gate and cancel the run.",
+        "redo": "Rerun the parked stage on the current version and configuration.",
         "local": "Run on the host instead of the activity worker pod.",
         "tenant": _TENANT_HELP,
         "context": _CONTEXT_HELP,
     }
 )
-def gate(c, issue, gate, approve=False, reject=False, local=False, tenant="", context=""):
-    """Release the AWAITING_HUMAN pause on a workflow parked at a configured human gate."""
-    if approve == reject:
-        raise Exit("pass exactly one of --approve or --reject")
-    decision = "--approve" if approve else "--reject"
+def gate(
+    c, issue, gate, approve=False, reject=False, redo=False, local=False, tenant="", context=""
+):
+    """Decide a workflow parked at a configured human gate: approve, reject, or redo."""
+    if [approve, reject, redo].count(True) != 1:
+        raise Exit("pass exactly one of --approve, --reject, or --redo")
+    decision = "--approve" if approve else "--reject" if reject else "--redo"
     _run_scripted(
         c,
         f"python -m scripts.gate_decision {issue} --gate {gate} {decision}",

@@ -16,6 +16,7 @@ from temporalio.exceptions import ActivityError, ApplicationError, FailureError
 with workflow.unsafe.imports_passed_through():
     from adapters.interfaces.git_host import PublishResult
 
+    from services.coordination.manifest import BUNDLE_ADOPTED_EVENT, bundle_adopted_event_id
     from services.integration.litellm_admin import (
         MODEL_BUDGET_REASONS,
         RUN_MODEL_BUDGET_EXCEEDED,
@@ -33,6 +34,14 @@ with workflow.unsafe.imports_passed_through():
     from services.orchestration.gates.runner import run_gate_stage
     from services.orchestration.intake_base import declared_issue_key
     from services.orchestration.model_path import model_unavailable_failure, model_unavailable_hop
+    from services.orchestration.redo import (
+        POLICY,
+        REDO_DECISION,
+        REDO_DECISION_UPDATE,
+        REDO_OFFERED_QUERY,
+        replans,
+        reruns_review,
+    )
     from services.orchestration.remedies import (
         abandoned_remedy,
         approval_rejected_remedy,
@@ -53,6 +62,7 @@ with workflow.unsafe.imports_passed_through():
         resync_conflict_remedy,
         review_blocked_remedy,
         run_failed_remedy,
+        with_redo,
         workflow_files_remedy,
     )
     from services.orchestration.temporal_activities.authorship import (
@@ -176,6 +186,17 @@ with workflow.unsafe.imports_passed_through():
         record_dependency_link,
         record_pr_approval,
         unmark_task_parked,
+    )
+    from services.orchestration.temporal_activities.redo import (
+        AdmitApprovalRequest,
+        AdmitApprovalResult,
+        AdoptRedoRequest,
+        AdoptRedoResult,
+        RedoOffer,
+        RedoOfferRequest,
+        admit_approval,
+        adopt_redo,
+        redo_offer,
     )
     from services.orchestration.temporal_activities.repair import (
         AnalyzeCIFailureRequest,
@@ -304,6 +325,8 @@ _RUN_FAILED_ALERT_PATCH = "run-failed-alert"
 _MODEL_PATH_PARK_PATCH = "model-path-park"
 _MODEL_PATH_RESUME_WAIT_PATCH = "model-path-resume-wait"
 _MANIFEST_MODEL_PATH_PARK_PATCH = "manifest-model-path-park"
+_REDO_DECISION_PATCH = "redo-decision"
+_REDO_REQUESTED = "redo_requested"
 _SUSPENSION_TIMEOUT = timedelta(seconds=30)
 _MODEL_PATH_RESUME_WAIT = timedelta(seconds=5)
 _LIMIT_GRANTS_PATCH = "limit-grants"
@@ -414,6 +437,13 @@ class DraftPullRequestInput:
     plan_approved: bool = False
     jira_snapshot_current: bool = True
     review_task_queue: str = ""
+    seed_plan: str = ""
+    """An approved plan a restart carries over, which the run parks at the plan gate without
+    planning again."""
+    seed_plan_verdict: str = ""
+    seed_plan_attestation: str = ""
+    seed_context_summary: str = ""
+    seed_context_package: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -482,9 +512,15 @@ class _GateDecision:
     actor: str = ""
     actor_type: str = OPERATOR_ACTOR_TYPE
     basis: str = ""
+    redo: bool = False
+    refused: bool = False
 
     @property
     def label(self) -> str:
+        if self.redo:
+            return REDO_DECISION
+        if self.refused:
+            return PostState.APPROVAL_REFUSED.value
         return "approved" if self.approved else "rejected"
 
 
@@ -630,13 +666,23 @@ def _repair_sequence(impl: ImplementationOutput, attempt: int) -> int:
     return impl.claim_version * _SEQUENCE_STRIDE + _REPAIR_BASE_OFFSET + _REPAIR_STRIDE * attempt
 
 
-def _patched_at(patch: str, point: int) -> bool:
+def _patched_at(patch: str, point: int | str) -> bool:
     """Whether `patch` applies at one numbered point of a run, such as a commit sequence.
 
     The SDK memoizes a patch at its first use, so a run moved onto a newer build that replays a
     point recorded before the patch would otherwise skip the patch at every later point too.
     """
     return workflow.patched(f"{patch}-{point}")
+
+
+def _running_build(fallback: str) -> str:
+    """The build running this workflow task, or `fallback` for a worker without versioning."""
+    version = workflow.info().get_current_deployment_version()
+    return version.build_id if version is not None and version.build_id else fallback
+
+
+def _park_ordinal(park_key: str) -> str:
+    return park_key.rsplit(":", 1)[-1]
 
 
 def _commit_park(issue_key: str, result: CommitPushResult) -> tuple[str, str, Remedy] | None:
@@ -703,6 +749,12 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         self._model_path_resumed_keys: set[str] = set()
         self._limit_resume: ParkDecisionOutcome | None = None
         self._limit_resumed_keys: set[str] = set()
+        self._start_build: str = ""
+        self._pin_epoch: int = 0
+        self._redos: int = 0
+        self._redo_invalidated: frozenset[str] = frozenset()
+        self._redo_offered: bool = False
+        self._park_refreshes: int = 0
 
     async def _record_suspension(self, workflow_id: str, suspension: Suspension) -> None:
         await workflow.execute_activity(
@@ -826,6 +878,42 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         basis: str = "",
     ) -> None:
         self._require_waiting_park(park_key, repair=False)
+
+    @workflow.update(name=REDO_DECISION_UPDATE)
+    def apply_redo_decision(
+        self,
+        park_key: str,
+        actor: str,
+        actor_type: str = _SLACK_ACTOR,
+        basis: str = "",
+    ) -> ParkDecisionOutcome:
+        recorded = self._gate_decision
+        applied = recorded is None
+        if recorded is None:
+            recorded = _GateDecision(
+                gate="",
+                approved=False,
+                actor=actor,
+                actor_type=actor_type,
+                basis=basis,
+                redo=True,
+            )
+            self._gate_decision = recorded
+        return ParkDecisionOutcome(recorded.label, recorded.actor, recorded.actor_type, applied)
+
+    @apply_redo_decision.validator
+    def _validate_redo_decision(
+        self,
+        park_key: str,
+        actor: str,
+        actor_type: str = _SLACK_ACTOR,
+        basis: str = "",
+    ) -> None:
+        self._require_waiting_park(park_key, repair=False)
+
+    @workflow.query(name=REDO_OFFERED_QUERY)
+    def redo_offered(self) -> bool:
+        return self._redo_offered
 
     @workflow.update(name="apply_repair_decision")
     def apply_repair_decision(
@@ -1068,6 +1156,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         retry = RetryPolicy(maximum_attempts=3)
         short = timedelta(seconds=30)
         workflow_id = workflow.info().workflow_id
+        self._start_build = params.build_id
 
         tracker_key = declared_issue_key(params.stored_issue.get("labels") or ())
         default_title = (
@@ -1366,16 +1455,28 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 )
             if outcome.status == CI_PASSED:
                 passed = True
-                if params.run_reviews:
-                    self._stage = "review"
-                    if await self._hold_at_period_budget(params, workflow_id, "review"):
-                        return replace(outcome, terminal_reason=HUMAN_ABANDONED)
-                    outcome = await self._review(params, impl, outcome, workflow_id)
-                    passed = outcome.status == REVIEW_PASSED
-                if passed and params.run_policy:
-                    self._stage = "policy"
-                    outcome = await self._policy(params, impl, outcome, workflow_id)
-                    passed = outcome.status == POLICY_ALLOWED
+                review = params.run_reviews
+                while True:
+                    if review:
+                        self._stage = "review"
+                        if await self._hold_at_period_budget(params, workflow_id, "review"):
+                            return replace(outcome, terminal_reason=HUMAN_ABANDONED)
+                        outcome = await self._review(params, impl, outcome, workflow_id)
+                        passed = outcome.status == REVIEW_PASSED
+                    if passed and params.run_policy:
+                        self._stage = "policy"
+                        outcome = await self._policy(params, impl, outcome, workflow_id)
+                        if outcome.status == _REDO_REQUESTED:
+                            review = params.run_reviews and reruns_review(
+                                POLICY, self._redo_invalidated
+                            )
+                            if not review and await self._hold_at_period_budget(
+                                params, workflow_id, POLICY
+                            ):
+                                return replace(outcome, terminal_reason=HUMAN_ABANDONED)
+                            continue
+                        passed = outcome.status == POLICY_ALLOWED
+                    break
                 if passed:
                     self._stage = "promotion"
                     outcome = await self._open_pull_request(
@@ -1505,7 +1606,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 )
             )
         for gate, detail, remedy in parks:
-            if not await self._park_for_gate_decision(
+            decision = await self._park_for_gate_decision(
                 params,
                 workflow_id,
                 gate=gate,
@@ -1513,7 +1614,10 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 detail=detail,
                 parked_build_id=params.build_id,
                 remedy=remedy,
-            ):
+            )
+            if decision.redo:
+                return await self._prepare_dependencies(params, workflow_id, request)
+            if not decision.approved:
                 return False
         return True
 
@@ -1546,7 +1650,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             if park is None:
                 break
             gate, detail, remedy = park
-            approved = await self._park_for_gate_decision(
+            decision = await self._park_for_gate_decision(
                 params,
                 workflow_id,
                 gate=gate,
@@ -1555,7 +1659,9 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 parked_build_id=params.build_id,
                 remedy=remedy,
             )
-            if not approved:
+            if decision.redo:
+                continue
+            if not decision.approved:
                 await self._persist_abandoned(params, workflow_id)
                 await self._alert_abandoned(params, workflow_id, stage=_COMMIT_STAGE)
                 return None
@@ -2027,8 +2133,15 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         detail: str = "",
         parked_build_id: str = "",
         remedy: Remedy,
-    ) -> bool:
+    ) -> _GateDecision:
+        """Park for a gate decision and return it. A Redo reruns the caller's stage.
+
+        The Redo branch is guarded per park at the decision, not where the park opens, so a park
+        that opened before the branch existed still accepts a Redo once its run moves here.
+        """
         park_key = self._next_park_key(params.execution_id, stage, gate)
+        ordinal = _park_ordinal(park_key)
+        park_build = _running_build(parked_build_id)
         retry = RetryPolicy(maximum_attempts=3)
         short = timedelta(seconds=30)
         commit_sha = self._head_sha
@@ -2045,6 +2158,12 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             start_to_close_timeout=short,
             retry_policy=retry,
         )
+        self._redo_offered = False
+        self._park_refreshes = 0
+        if park_key and _patched_at(_REDO_DECISION_PATCH, f"open-{ordinal}"):
+            self._redo_offered = await self._offer_redo(params.execution_id, park_build)
+            if self._redo_offered:
+                remedy = with_redo(remedy)
         rendered_remedy = await self._terminal_alert(
             params,
             workflow_id,
@@ -2075,13 +2194,20 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 reason=SuspendReason.AWAITING_HUMAN,
                 resume_on=ResumeOn.HUMAN_APPROVAL,
                 stage=stage,
-                parked_build_id=parked_build_id,
+                parked_build_id=park_build,
                 park_key=park_key,
             ),
             until=(lambda: self._gate_decision is not None) if park_key else None,
         )
         decision = self._gate_decision or _GateDecision(gate=gate, approved=False)
         self._gate_decision = None
+        if decision.redo and not _patched_at(_REDO_DECISION_PATCH, f"decide-{ordinal}"):
+            decision = replace(decision, redo=False)
+        refusal = ""
+        if decision.approved and park_key and _patched_at(_REDO_DECISION_PATCH, f"admit-{ordinal}"):
+            refusal = await self._admit_approval(params.execution_id, park_build, stage)
+            if refusal:
+                decision = replace(decision, approved=False, refused=True)
         if tracked:
             await self._settle_park_posts(decision.label, decision.actor)
         await self._audit(
@@ -2102,7 +2228,119 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 correlation_ids=_decision_correlation_ids(park_key, decision.basis),
             )
         )
-        return decision.approved
+        if decision.redo:
+            await self._adopt_redo(
+                params, workflow_id, park_key=park_key, park_build=park_build, stage=stage
+            )
+        if decision.refused:
+            return await self._park_for_gate_decision(
+                params,
+                workflow_id,
+                gate=gate,
+                stage=stage,
+                detail=detail if detail.startswith(refusal) else f"{refusal}\n\n{detail}",
+                parked_build_id=parked_build_id,
+                remedy=with_redo(remedy),
+            )
+        return decision
+
+    async def _admit_approval(self, execution_id: str, park_build: str, stage: str) -> str:
+        result: AdmitApprovalResult = await workflow.execute_activity(
+            admit_approval,
+            AdmitApprovalRequest(
+                execution_id=execution_id,
+                park_build_id=park_build or self._start_build,
+                park_stage=stage,
+            ),
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=3),
+        )
+        return result.refusal
+
+    async def _offer_redo(self, execution_id: str, park_build: str) -> bool:
+        try:
+            offer: RedoOffer = await workflow.execute_activity(
+                redo_offer,
+                RedoOfferRequest(execution_id=execution_id, park_build_id=park_build),
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=RetryPolicy(maximum_attempts=3),
+            )
+        except ActivityError:
+            workflow.logger.warning("whether the park offers Redo could not be read")
+            return False
+        return offer.offered
+
+    async def _before_park_refresh(self) -> None:
+        """Offer Redo on the fresh buttons of a gate park once the platform has moved on.
+
+        Each refresh takes its own patch point, so a park refreshed before the Redo branch
+        existed still offers Redo at a refresh made after its run moves here.
+        """
+        suspension, alert = self._suspension, self._park_alert
+        if (
+            alert is None
+            or suspension is None
+            or not suspension.park_key
+            or suspension.reason != SuspendReason.AWAITING_HUMAN
+            or suspension.stage == REPAIR_STAGE
+        ):
+            return
+        self._park_refreshes += 1
+        point = f"refresh-{_park_ordinal(suspension.park_key)}-{self._park_refreshes}"
+        if not _patched_at(_REDO_DECISION_PATCH, point):
+            return
+        self._redo_offered = await self._offer_redo(
+            alert.execution_id, suspension.parked_build_id or self._start_build
+        )
+        if self._redo_offered:
+            self._park_alert = replace(alert, remedy=with_redo(alert.remedy))
+
+    async def _adopt_redo(
+        self,
+        params: DraftPullRequestInput,
+        workflow_id: str,
+        *,
+        park_key: str,
+        park_build: str,
+        stage: str,
+    ) -> None:
+        """Pin the tenant's active bundle for the rerun, and read what the release invalidates."""
+        adopted: AdoptRedoResult = await workflow.execute_activity(
+            adopt_redo,
+            AdoptRedoRequest(
+                execution_id=params.execution_id,
+                park_build_id=park_build or self._start_build,
+                park_stage=stage,
+            ),
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=RetryPolicy(maximum_attempts=3),
+        )
+        self._redos += 1
+        self._redo_invalidated = frozenset(adopted.invalidated)
+        if not adopted.config_bundle:
+            return
+        epoch = self._pin_epoch + 1
+        await self._audit(
+            AuditEvent(
+                event_id=bundle_adopted_event_id(params.execution_id, epoch),
+                task_id=params.task_id,
+                execution_id=params.execution_id,
+                event_type=BUNDLE_ADOPTED_EVENT,
+                stage=stage,
+                workflow_id=workflow_id,
+                reason=str(adopted.config_bundle.get("id") or ""),
+                correlation_ids={
+                    "tenant": adopted.tenant,
+                    "config_bundle": adopted.config_bundle,
+                    PARK_KEY: park_key,
+                },
+            )
+        )
+        self._pin_epoch = epoch
+
+    def _redo_suffix(self) -> str:
+        """Set apart the audit events of a stage a Redo reruns from the first run's events."""
+        return f":redo-{self._redos}" if self._redos else ""
 
     def _model_path_parks_enabled(self) -> bool:
         return workflow.patched(_MODEL_PATH_PARK_PATCH)
@@ -2734,6 +2972,20 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         outcome: DraftPullRequestOutput,
         workflow_id: str,
     ) -> DraftPullRequestOutput:
+        while True:
+            reviewed = await self._review_once(params, impl, outcome, workflow_id)
+            if reviewed.status != _REDO_REQUESTED:
+                return reviewed
+            if await self._hold_at_period_budget(params, workflow_id, "review"):
+                return replace(outcome, status=REVIEW_BLOCKED, terminal_reason=HUMAN_ABANDONED)
+
+    async def _review_once(
+        self,
+        params: DraftPullRequestInput,
+        impl: ImplementationOutput,
+        outcome: DraftPullRequestOutput,
+        workflow_id: str,
+    ) -> DraftPullRequestOutput:
         retry = RetryPolicy(maximum_attempts=3)
         short = timedelta(seconds=30)
         model_timeout = timedelta(minutes=5)
@@ -2802,7 +3054,9 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             verdicts[result.name] = result.verdict
             await self._audit(
                 AuditEvent(
-                    event_id=f"{params.execution_id}:REVIEW_COMPLETED:{result.name}",
+                    event_id=(
+                        f"{params.execution_id}:REVIEW_COMPLETED:{result.name}{self._redo_suffix()}"
+                    ),
                     task_id=params.task_id,
                     execution_id=params.execution_id,
                     event_type="REVIEW_COMPLETED",
@@ -2822,7 +3076,8 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                     UsageMetrics(
                         execution_id=params.execution_id,
                         task_id=params.task_id,
-                        stage=result.name.upper().replace("-", "_"),
+                        stage=result.name.upper().replace("-", "_")
+                        + self._redo_suffix().replace(":redo-", "_REDO_"),
                         workflow_id=workflow_id,
                         model_id=result.metadata.get("model_id") or None,
                         prompt_tokens=int(result.metadata.get("prompt_tokens", 0)),
@@ -2848,7 +3103,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             paused = [name for name in blocking if on_block.get(name) == PAUSE_FOR_HUMAN]
             fail_closed = [name for name in blocking if on_block.get(name) != PAUSE_FOR_HUMAN]
             if not fail_closed and paused:
-                approved = await self._park_for_gate_decision(
+                decision = await self._park_for_gate_decision(
                     params,
                     workflow_id,
                     gate=",".join(paused),
@@ -2860,6 +3115,9 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                         params.issue_key, ",".join(paused), subject="each gate's findings"
                     ),
                 )
+                if decision.redo:
+                    return replace(outcome, status=_REDO_REQUESTED)
+                approved = decision.approved
                 blocked = not approved
                 if not approved:
                     await self._terminal_alert(
@@ -2896,24 +3154,88 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             review_summaries=summaries,
         )
 
+    async def _plan_child(
+        self, params: DraftPullRequestInput, workflow_id: str, plan_input: PlanReviewInput
+    ) -> PlanReviewOutput:
+        while True:
+            # The ordinal equals the replan count until a model path park repeats a plan child,
+            # which only a run carrying the model-path-park patch does, so earlier histories keep
+            # their child IDs.
+            child_id = f"{workflow_id}-plan-{self._plan_children}"
+            self._plan_children += 1
+            try:
+                return await workflow.execute_child_workflow(
+                    PlanReviewWorkflow.run, plan_input, id=child_id
+                )
+            except FailureError as exc:
+                hop = model_unavailable_hop(exc)
+                if hop is None or not self._model_path_parks_enabled():
+                    raise
+                await self._park_for_model_path(
+                    params, workflow_id, stage="plan", hop=hop, error=exc
+                )
+
+    async def _plan_gate(
+        self, params: DraftPullRequestInput, workflow_id: str, plan_out: PlanReviewOutput
+    ) -> _GateDecision | None:
+        """Park the approved plan at the plan gate when the gates config asks for it.
+
+        Returns None when no plan gate applies, and a Redo only when the release invalidates the
+        plan, since any other Redo parks the same plan again under the adopted config.
+        """
+        self._plan_approved = True
+        while True:
+            plan: GatePlan = await workflow.execute_activity(
+                load_gate_plan,
+                LoadGatePlanRequest(execution_id=params.execution_id, repo=params.repo),
+                start_to_close_timeout=timedelta(seconds=30),
+                retry_policy=RetryPolicy(maximum_attempts=3),
+            )
+            if not plan.plan_pause:
+                return None
+            decision = await self._park_for_gate_decision(
+                params,
+                workflow_id,
+                gate="plan",
+                stage="plan",
+                detail=f"plan approval requested\n\n{plan_out.plan}".rstrip(),
+                remedy=gate_decision_remedy(params.issue_key, "plan", subject="the plan"),
+            )
+            if not decision.redo or replans("plan", self._redo_invalidated):
+                return decision
+
     async def _produce_plan(self, params: DraftPullRequestInput, workflow_id: str) -> _PlanResult:
         retry = RetryPolicy(maximum_attempts=3)
         short = timedelta(seconds=30)
-        gathered: ContextResult = await workflow.execute_activity(
-            gather_repo_context,
-            ContextRequest(
-                repo=params.repo,
-                commit=self._base_sha,
-                focus=params.focus,
-                detail=params.task_description,
+        seeded: PlanReviewOutput | None = None
+        if params.seed_plan:
+            context_summary = params.seed_context_summary
+            context_package = dict(params.seed_context_package)
+            seeded = PlanReviewOutput(
                 execution_id=params.execution_id,
-                task_id=params.task_id,
-            ),
-            start_to_close_timeout=timedelta(minutes=5),
-            retry_policy=retry,
-        )
-        context_summary = gathered.summary
-        context_package = gathered.package
+                verdict=params.seed_plan_verdict,
+                approved=True,
+                escalated=False,
+                replans=0,
+                attestation_hash=params.seed_plan_attestation,
+                plan=params.seed_plan,
+            )
+        else:
+            gathered: ContextResult = await workflow.execute_activity(
+                gather_repo_context,
+                ContextRequest(
+                    repo=params.repo,
+                    commit=self._base_sha,
+                    focus=params.focus,
+                    detail=params.task_description,
+                    execution_id=params.execution_id,
+                    task_id=params.task_id,
+                ),
+                start_to_close_timeout=timedelta(minutes=5),
+                retry_policy=retry,
+            )
+            context_summary = gathered.summary
+            context_package = gathered.package
         plan_input = PlanReviewInput(
             task_id=params.task_id,
             execution_id=params.execution_id,
@@ -2925,24 +3247,25 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
             description=params.task_description,
             review_task_queue=params.review_task_queue,
         )
+        gate: _GateDecision | None = None
         while True:
-            # The ordinal equals the replan count until a model path park repeats a plan child,
-            # which only a run carrying the model-path-park patch does, so earlier histories keep
-            # their child IDs.
-            child_id = f"{workflow_id}-plan-{self._plan_children}"
-            self._plan_children += 1
-            try:
-                plan_out: PlanReviewOutput = await workflow.execute_child_workflow(
-                    PlanReviewWorkflow.run, plan_input, id=child_id
-                )
-                break
-            except FailureError as exc:
-                hop = model_unavailable_hop(exc)
-                if hop is None or not self._model_path_parks_enabled():
-                    raise
-                await self._park_for_model_path(
-                    params, workflow_id, stage="plan", hop=hop, error=exc
-                )
+            plan_out = seeded or await self._plan_child(params, workflow_id, plan_input)
+            seeded = None
+            if plan_out.approved:
+                gate = await self._plan_gate(params, workflow_id, plan_out)
+                if gate is None or not gate.redo:
+                    break
+                if await self._hold_at_period_budget(params, workflow_id, "plan"):
+                    return _PlanResult(
+                        rejected=True,
+                        output=DraftPullRequestOutput(
+                            execution_id=params.execution_id,
+                            status=HUMAN_ABANDONED,
+                            terminal_reason=HUMAN_ABANDONED,
+                        ),
+                    )
+                continue
+            break
         if not plan_out.approved:
             await self._terminal_alert(
                 params,
@@ -2963,42 +3286,26 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                     plan_verdict=plan_out.verdict,
                 ),
             )
-        self._plan_approved = True
-        plan: GatePlan = await workflow.execute_activity(
-            load_gate_plan,
-            LoadGatePlanRequest(execution_id=params.execution_id, repo=params.repo),
-            start_to_close_timeout=short,
-            retry_policy=retry,
-        )
-        if plan.plan_pause:
-            approved = await self._park_for_gate_decision(
+        if gate is not None and not gate.approved:
+            await self._terminal_alert(
                 params,
                 workflow_id,
-                gate="plan",
+                reason=PLAN_REJECTED,
                 stage="plan",
-                detail=f"plan approval requested\n\n{plan_out.plan}".rstrip(),
-                remedy=gate_decision_remedy(params.issue_key, "plan", subject="the plan"),
+                detail="plan rejected by human gate",
+                remedy=gate_rejected_remedy(params.issue_key, "plan"),
             )
-            if not approved:
-                await self._terminal_alert(
-                    params,
-                    workflow_id,
-                    reason=PLAN_REJECTED,
-                    stage="plan",
-                    detail="plan rejected by human gate",
-                    remedy=gate_rejected_remedy(params.issue_key, "plan"),
-                )
-                await self._persist_plan_rejected(params, workflow_id)
-                return _PlanResult(
-                    rejected=True,
-                    output=DraftPullRequestOutput(
-                        execution_id=params.execution_id,
-                        status=PLAN_REJECTED,
-                        terminal_reason=PLAN_REJECTED,
-                        plan_status="rejected",
-                        plan_verdict=plan_out.verdict,
-                    ),
-                )
+            await self._persist_plan_rejected(params, workflow_id)
+            return _PlanResult(
+                rejected=True,
+                output=DraftPullRequestOutput(
+                    execution_id=params.execution_id,
+                    status=PLAN_REJECTED,
+                    terminal_reason=PLAN_REJECTED,
+                    plan_status="rejected",
+                    plan_verdict=plan_out.verdict,
+                ),
+            )
         await workflow.execute_activity(
             record_plan_evidence,
             PlanEvidenceRequest(
@@ -3381,7 +3688,7 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
         event_type = "POLICY_EVALUATED" if decision.allow else "POLICY_DENIED"
         await self._audit(
             AuditEvent(
-                event_id=f"{params.execution_id}:{event_type}",
+                event_id=f"{params.execution_id}:{event_type}{self._redo_suffix()}",
                 task_id=params.task_id,
                 execution_id=params.execution_id,
                 event_type=event_type,
@@ -3402,11 +3709,11 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                 scanned.setdefault(finding["scanner"], []).append(
                     f"{finding['rule_id']} {finding['severity']} {finding['location']}"
                 )
-            allowed = await self._park_for_gate_decision(
+            gate_decision = await self._park_for_gate_decision(
                 params,
                 workflow_id,
                 gate=review_gates,
-                stage="policy",
+                stage=POLICY,
                 detail=f"policy human review: {review_gates}\n\n"
                 + _gate_findings(
                     review_gates.split(","),
@@ -3418,6 +3725,9 @@ class DraftPullRequestWorkflow(ParkButtonsWorkflow):
                     params.issue_key, review_gates, subject="each gate's findings"
                 ),
             )
+            if gate_decision.redo:
+                return replace(outcome, status=_REDO_REQUESTED)
+            allowed = gate_decision.approved
             if not allowed:
                 await self._terminal_alert(
                     params,

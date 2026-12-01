@@ -344,7 +344,9 @@ async def build_routes(settings: Settings, routing: TenantRouting) -> dict[str, 
     slack = TenantSlackSettings(settings, routing)
     await slack.refresh_then_start()
     decisions = TemporalWorkflowDecisions(
-        client, repin=lambda workflow_id: repin_if_replayable(client, settings, workflow_id)
+        client,
+        repin=lambda workflow_id: repin_if_replayable(client, settings, workflow_id),
+        settings=settings,
     )
     records = PostgresDecisionRecords(shared_platform_engine())
     alert_actions = ForwardedAlertActions(client, settings)

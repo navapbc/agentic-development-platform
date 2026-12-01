@@ -254,14 +254,18 @@ async def test_each_activity_binds_the_repository_its_input_names(environment, t
         async def execute_activity(self, input):
             seen.append(current_repository())
 
-    async def lookup(execution_id):
+    async def lookup(execution_id, epoch):
         return None
 
     inbound = TenantConfigInterceptor(config, lookup).intercept_activity(_Next())
     context = SimpleNamespace(execution_id="exec-1", repo="claims")
 
-    await inbound.execute_activity(SimpleNamespace(args=[SimpleNamespace(context=context)]))
-    await inbound.execute_activity(SimpleNamespace(args=[{"execution_id": "e", "repo": "api"}]))
+    await inbound.execute_activity(
+        SimpleNamespace(args=[SimpleNamespace(context=context)], headers={})
+    )
+    await inbound.execute_activity(
+        SimpleNamespace(args=[{"execution_id": "e", "repo": "api"}], headers={})
+    )
 
     assert seen == ["claims", "api"]
     assert current_repository() == ""

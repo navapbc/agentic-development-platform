@@ -17,6 +17,11 @@ the services log in. A root without that output, or with no function in it, crea
 bootstrap function refuses while a rotation is in progress on a role secret, which stops the
 release before the platform deploy.
 
+The preflight and the EKS deploy also check the release from the new platform image. A parked run
+that build cannot replay stops the release unless --accept-unreplayable keeps it on its build's
+drain slot, and a release floor lower than the outgoing build's stops it unless
+--accept-lower-floor allows the rollback.
+
 The release refuses to start, and to deploy after the apply, while the off-hours sleep is due
 within the hour, since the sleep would stop the workloads it deploys. The check after the apply
 reads the schedule the apply wrote. --allow-sleep-window skips both checks.
@@ -174,15 +179,16 @@ def bootstrap_roles(deploy_args: list[str], run: Runner = process.run) -> int:
     return db_bootstrap_roles.main(["--function-name", function_name, *deploy_args])
 
 
-def deploy(deploy_args: list[str]) -> int:
+def deploy(deploy_args: list[str], release_flags: list[str] | None = None) -> int:
     from scripts.eks_deploy import main as eks_deploy
     from scripts.platform_deploy import main as platform_deploy
 
+    flags = release_flags or []
     return (
-        eks_deploy([*deploy_args, "preflight"])
+        eks_deploy([*deploy_args, "preflight", *flags])
         or bootstrap_roles(deploy_args)
         or platform_deploy(deploy_args)
-        or eks_deploy(deploy_args)
+        or eks_deploy([*deploy_args, *(["deploy", *flags] if flags else [])])
     )
 
 
@@ -198,7 +204,25 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Release even when the off-hours sleep runs within the hour.",
     )
+    parser.add_argument(
+        "--accept-unreplayable",
+        action="store_true",
+        help="Release although parked runs cannot replay, keeping them on their build's drain.",
+    )
+    parser.add_argument(
+        "--accept-lower-floor",
+        action="store_true",
+        help="Release a build whose release floor is lower than the build it replaces.",
+    )
     args = parser.parse_args(argv)
+    release_flags = [
+        flag
+        for flag, given in (
+            ("--accept-unreplayable", args.accept_unreplayable),
+            ("--accept-lower-floor", args.accept_lower_floor),
+        )
+        if given
+    ]
 
     def confirm() -> bool:
         if args.yes:
@@ -210,7 +234,7 @@ def main(argv: list[str] | None = None) -> int:
         return release(
             ROOT / args.var_file,
             confirm=confirm,
-            deploy=lambda: deploy(deploy_args),
+            deploy=lambda: deploy(deploy_args, release_flags),
             sleep_refusal=(lambda: "") if args.allow_sleep_window else deployed_sleep_refusal,
         )
     except ReleaseError as exc:

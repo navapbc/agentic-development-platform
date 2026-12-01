@@ -30,6 +30,7 @@ _CURRENT_CONFIG_VERSIONS: dict[str, int] = {
     "image_exceptions": 1,
     "escalation": 1,
     "slack_shared_app": 1,
+    "release-floor": 1,
 }
 
 

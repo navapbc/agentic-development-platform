@@ -275,6 +275,20 @@ The workflow records the decision in the `HUMAN_INTERVENTION_DECISION` audit eve
 
 A run that started before this change parks without a key. Its alert carries no buttons, and `inv gate` and `inv repair` resolve it as before.
 
+### Redo on the current version
+
+A gate post shows Redo on the current version beside Approve and Reject once the platform build or the tenant's config bundle differs from the ones the park was made on, which the run reads when the park opens and at each button refresh. Redo is admitted by the gate allowlist and records its `approval_basis` as Approve and Reject do, and its decision event records `redo`. The dispatcher first moves the run onto the current build when that build replays its history, then measures it against the release floor.
+
+| Click | Outcome |
+|---|---|
+| Redo on a run that moved | The post shows `Redone on the current version`, the run reruns the parked stage with the tenant's active config bundle, and a new post asks for the decision |
+| Redo on a run that cannot move, or whose plan or implementation a release invalidates after the plan gate | The tenant worker ends the run and starts one new run seeded with its plan, which parks at the plan gate. A second Redo or a Restart run on the same run starts nothing more |
+| Redo on a run with nothing to adopt | An ephemeral reply that the run is current, and nothing changes |
+| Approve on a run whose build is below the release floor, or whose output a release invalidates | An ephemeral reply naming the floor's reason and advisory, with Redo and Reject buttons for the same park |
+| Approve that reaches a run whose output the floor of its running build invalidates, as from a direct workflow update | The post shows that the approval was refused under the release floor, the decision event records the approval, and the run parks again with the floor's reason in the detail and Redo offered |
+
+After each release, the tenant's worker replies once in the thread of each parked run's post, naming the build and whether the run continues on it or stays on its old build. A gate park that stays gets Redo and Reject in that reply.
+
 ## Alert buttons
 
 Each tenant alert names its buttons in its text, and each button carries a token signed under the tenant's action key that binds the tenant, the alert, the permitted action, and an expiry.

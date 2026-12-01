@@ -49,6 +49,8 @@ from services.integration.slack.tokens import (
     LIMIT_ALERT,
     LIMIT_REQUEST_ALERT,
     MODEL_PATH_ALERT,
+    REDO,
+    REJECT,
     RESTART,
     RUN_ALERT,
     TENANT_JOBS_ALERT,
@@ -128,6 +130,8 @@ class TenantAlertActions:
         posts: Any,
         restart: Callable[[str, str], Awaitable[RestartOutcome]],
         validate: Callable[[], Awaitable[str]],
+        redo_restart: Callable[[AlertRequest], Awaitable[RestartOutcome]] | None = None,
+        reject_unmovable: Callable[[AlertRequest], Awaitable[RestartOutcome]] | None = None,
         trigger_intake: Callable[[], Awaitable[None]],
         validate_platform: Callable[[], Awaitable[str]] | None = None,
         limits: AlertActions | None = None,
@@ -143,6 +147,8 @@ class TenantAlertActions:
         self._audit = audit
         self._posts = posts
         self._restart = restart
+        self._redo_restart = redo_restart
+        self._reject_unmovable = reject_unmovable
         self._validate = validate
         self._trigger_intake = trigger_intake
         self._validate_platform = validate_platform or validate
@@ -264,11 +270,26 @@ class TenantAlertActions:
             await self._acknowledge_post(request, post, self._clock())
             await self._record(request, "acknowledged")
             return AlertOutcome(reply=f"Acknowledged by <@{request.user}>.", applied=True)
-        if request.action != RESTART:
+        if request.action == REDO and self._redo_restart is not None:
+            redo_restart = self._redo_restart
+
+            async def restart() -> RestartOutcome:
+                return await redo_restart(request)
+        elif request.action == REJECT and self._reject_unmovable is not None:
+            reject_unmovable = self._reject_unmovable
+
+            async def restart() -> RestartOutcome:
+                return await reject_unmovable(request)
+        elif request.action == RESTART:
+
+            async def restart() -> RestartOutcome:
+                return await self._restart(request.execution_id, request.actor)
+        else:
             return AlertOutcome(refusal=Refusal.NOT_PERMITTED)
+        state = PostState.REJECTED if request.action == REJECT else PostState.RESTARTED
 
         async def _effect() -> dict[str, Any]:
-            outcome = await self._restart(request.execution_id, request.actor)
+            outcome = await restart()
             if not outcome.restarted:
                 raise RestartNotTaken(outcome.message)
             return {"message": outcome.message, "actor": request.actor}
@@ -286,22 +307,25 @@ class TenantAlertActions:
         if outcome.replayed or outcome.in_flight:
             if outcome.replayed and request.message_ts and shows_buttons(request.message_blocks):
                 restarter = str((outcome.result or {}).get("actor") or "")
-                await self._resolve_run_post(request, post, restarter)
+                await self._resolve_run_post(request, post, restarter, state)
             return AlertOutcome(refusal=Refusal.ALREADY_RESTARTED)
-        await self._record(request, "restarted")
+        await self._record(request, state.value)
         if request.message_ts and request.message_blocks:
-            await self._resolve_run_post(request, post, request.actor)
+            await self._resolve_run_post(request, post, request.actor, state)
         return AlertOutcome(reply=str((outcome.result or {}).get("message") or ""), applied=True)
 
     async def _resolve_run_post(
-        self, request: AlertRequest, post: SlackPostRef, restarter: str
+        self,
+        request: AlertRequest,
+        post: SlackPostRef,
+        restarter: str,
+        state: PostState = PostState.RESTARTED,
     ) -> None:
+        label = state.value.capitalize()
         await self._posts.update(
             post,
-            text=f"Restarted by {actor_words(restarter)}" if restarter else "Restarted",
-            blocks=status_blocks(
-                request.message_blocks, PostState.RESTARTED, actor=restarter, at=self._clock()
-            ),
+            text=f"{label} by {actor_words(restarter)}" if restarter else label,
+            blocks=status_blocks(request.message_blocks, state, actor=restarter, at=self._clock()),
         )
 
     async def _resolve_clicked_post(self, request: AlertRequest) -> None:
@@ -389,6 +413,42 @@ def build_tenant_alert_actions(settings: Any, client: Any) -> TenantAlertActions
 
     ledger = PostgresSideEffectLedger()
 
+    async def _redo_restart(request: AlertRequest) -> RestartOutcome:
+        from database.engine import shared_platform_engine
+
+        from services.orchestration.intake_retry import PostgresIntakeRetryStore
+        from services.orchestration.intake_runtime import PostgresExecutionSeeder
+        from services.orchestration.task_restart import restart_from_plan
+
+        result = await restart_from_plan(
+            client,
+            settings,
+            execution_id=request.execution_id,
+            workflow_id=request.workflow_id,
+            actor=request.actor,
+            store=PostgresIntakeRetryStore(shared_platform_engine(), tenant=settings.tenant),
+            seeder=PostgresExecutionSeeder(),
+            park_key=request.park_key,
+        )
+        return RestartOutcome(result.restarted, result.message)
+
+    async def _reject_unmovable(request: AlertRequest) -> RestartOutcome:
+        from database.engine import shared_platform_engine
+
+        from services.orchestration.intake_retry import PostgresIntakeRetryStore
+        from services.orchestration.task_restart import reject_unmovable
+
+        result = await reject_unmovable(
+            client,
+            execution_id=request.execution_id,
+            workflow_id=request.workflow_id,
+            park_key=request.park_key,
+            actor=request.actor,
+            store=PostgresIntakeRetryStore(shared_platform_engine(), tenant=settings.tenant),
+            audit=record_audit_event,
+        )
+        return RestartOutcome(result.restarted, result.message)
+
     async def _restart(execution_id: str, actor: str) -> RestartOutcome:
         from services.orchestration.task_restart import run_restart_task
 
@@ -429,6 +489,8 @@ def build_tenant_alert_actions(settings: Any, client: Any) -> TenantAlertActions
         audit=record_audit_event,
         posts=SlackPosts(settings),
         restart=_restart,
+        redo_restart=_redo_restart,
+        reject_unmovable=_reject_unmovable,
         validate=_validate,
         trigger_intake=_trigger_intake,
         validate_platform=_validate_platform,

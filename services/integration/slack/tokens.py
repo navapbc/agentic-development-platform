@@ -26,8 +26,10 @@ from services.orchestration.escalation import GATE_KIND, REPAIR_KIND
 from services.orchestration.suspension import park_event_id
 
 DECISION_EVENT = "HUMAN_INTERVENTION_DECISION"
+REDO = "redo"
+REJECT = "reject"
 KIND_ACTIONS = {
-    GATE_KIND: frozenset({"approve", "reject"}),
+    GATE_KIND: frozenset({"approve", REJECT, REDO}),
     REPAIR_KIND: frozenset({"retry", "abandon"}),
 }
 ACKNOWLEDGE = "acknowledge"

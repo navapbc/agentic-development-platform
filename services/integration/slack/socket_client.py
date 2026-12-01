@@ -131,7 +131,7 @@ class SocketModeTransport:
             return
         response = httpx.post(
             response_url,
-            json=ephemeral_reply(result.reply),
+            json=ephemeral_reply(result.reply, result.reply_blocks),
             timeout=RESPONSE_URL_TIMEOUT_SECONDS,
             follow_redirects=False,
         )
@@ -185,6 +185,7 @@ async def start_socket_mode(settings: Settings, temporal: Any) -> SocketModeTran
         decisions=TemporalWorkflowDecisions(
             temporal,
             repin=lambda workflow_id: repin_if_replayable(temporal, settings, workflow_id),
+            settings=settings,
         ),
         records=PostgresDecisionRecords(shared_platform_engine(settings.database_url)),
         alert_actions=build_tenant_alert_actions(settings, temporal),

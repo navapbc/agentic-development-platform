@@ -19,6 +19,7 @@ from adapters.interfaces.security_scanner import (
     LOW,
     MEDIUM,
     STATIC,
+    SUBPROCESS_IMAGE,
     UNKNOWN,
     ScanFinding,
     ScanTarget,
@@ -130,7 +131,16 @@ def _trivy_findings(payload: dict) -> list[ScanFinding]:
     return findings
 
 
-class RealSemgrepScanner:
+class _RunnerImage:
+    _runner: CommandRunner
+
+    @property
+    def image_reference(self) -> str:
+        """The image the scanner ran in, or SUBPROCESS_IMAGE when it shells out on the worker."""
+        return getattr(self._runner, "image", SUBPROCESS_IMAGE)
+
+
+class RealSemgrepScanner(_RunnerImage):
     name = "semgrep"
     _ok_codes = frozenset({0, 1})
 
@@ -153,7 +163,7 @@ class RealSemgrepScanner:
         return _semgrep_findings(json.loads(result.stdout or "{}"))
 
 
-class RealTrivyScanner:
+class RealTrivyScanner(_RunnerImage):
     """Trivy over the checkout, from the database in `cache_dir` when one is given.
 
     With a `cache_dir`, the scan reads the database already there and makes no network request.
@@ -261,7 +271,7 @@ def _osv_findings(payload: dict, repo_root: str) -> list[ScanFinding]:
     return findings
 
 
-class RealOsvScanner:
+class RealOsvScanner(_RunnerImage):
     """OSV-Scanner over the checkout's lockfiles and manifests, from its offline databases.
 
     Each scan downloads the current databases first. When the download fails, as it does

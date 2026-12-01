@@ -100,6 +100,7 @@ def _gate_content_hash(execution_id: str, result: GateResult) -> str:
                 {"severity": finding.severity, "title": finding.title, "rule_id": finding.rule_id}
                 for finding in result.findings
             ],
+            **({"image": result.metadata["image"]} if "image" in result.metadata else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -124,6 +125,7 @@ async def _persist_gate_evidence(context: GateContext, result: GateResult) -> No
             "verdict": result.verdict,
             "finding_count": len(result.findings),
             "attestation_hash": result.attestation_hash,
+            **({"image": result.metadata["image"]} if "image" in result.metadata else {}),
         },
     )
     await build_evidence_sink().persist(record)

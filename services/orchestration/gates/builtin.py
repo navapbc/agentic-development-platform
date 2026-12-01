@@ -67,6 +67,7 @@ def scanner_gate(name: str, scanner_factory: ScannerFactory) -> Gate:
     async def evaluate(context: GateContext) -> GateResult:
         from adapters.interfaces.security_scanner import (
             DEFAULT_BLOCKING_THRESHOLD,
+            NO_SCANNER_IMAGE,
             ScanTarget,
             is_blocking,
         )
@@ -98,6 +99,7 @@ def scanner_gate(name: str, scanner_factory: ScannerFactory) -> Gate:
             verdict=BLOCK if blocking else PASSED,
             findings=findings,
             summary=f"{len(findings)} findings over {len(raw)} scanned",
+            metadata={"image": getattr(scanner, "image_reference", NO_SCANNER_IMAGE)},
         )
 
     return gate_from_callable(name, SCANNER, evaluate)

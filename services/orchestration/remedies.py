@@ -15,9 +15,11 @@ from typing import assert_never
 
 from services.operator_remedy import (
     Remedy,
+    StepKind,
     abandon_repair,
     approve_gate,
     config_key,
+    redo_gate,
     reject_gate,
     remedy,
     restart_run,
@@ -305,6 +307,18 @@ def gate_decision_remedy(issue_key: str, gate: str, *, subject: str = "the findi
         " to continue, or ",
         reject_gate(issue_key, gate),
         " to cancel the run.",
+    )
+
+
+def with_redo(gate_remedy: Remedy) -> Remedy:
+    approve = next((s for s in gate_remedy.steps if s.kind == StepKind.APPROVE_GATE), None)
+    if approve is None or any(s.kind == StepKind.REDO_GATE for s in gate_remedy.steps):
+        return gate_remedy
+    return remedy(
+        *gate_remedy.steps,
+        " The platform has a newer version or configuration than this park was made on, so run ",
+        redo_gate(approve.issue_key, approve.gate),
+        " to rerun this stage on the current version.",
     )
 
 

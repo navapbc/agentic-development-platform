@@ -80,17 +80,25 @@ def scope_args(*, platform: bool = False, all_tenants: bool = False, tenant: str
 
 
 def job_from_cronjob(
-    cronjob: Mapping[str, Any], args: Sequence[str], name: str, *, entry: str = VALIDATE_ENTRY
+    cronjob: Mapping[str, Any],
+    args: Sequence[str],
+    name: str,
+    *,
+    entry: str = VALIDATE_ENTRY,
+    image: str = "",
 ) -> dict[str, Any]:
     """Return a Job of the CronJob's template that runs the module ``entry`` with ``args``.
 
     The Job is owned by the CronJob, as `kubectl create job --from` makes it, so deleting the
-    CronJob deletes it.
+    CronJob deletes it. An ``image`` runs the Job from that image in place of the CronJob's, such
+    as a build not yet deployed.
     """
     template = copy.deepcopy(cronjob["spec"]["jobTemplate"])
     for container in template["spec"]["template"]["spec"]["containers"]:
         if container["name"] == CONTAINER:
             container["args"] = ["python", "-m", entry, *args]
+            if image:
+                container["image"] = image
     metadata = cronjob["metadata"]
     return {
         "apiVersion": "batch/v1",
@@ -162,6 +170,7 @@ def run_job(
     args: Sequence[str],
     *,
     entry: str = VALIDATE_ENTRY,
+    image: str = "",
     run: Runner = process.run,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
@@ -170,7 +179,7 @@ def run_job(
     """Run the Job, whose exit code is None when its container left no terminated state."""
     cronjob = json.loads(_kubectl(run, kubectl, namespace, "get", "cronjob", CRONJOB, "-o", "json"))
     name = f"{entry.rpartition('.')[2].replace('_', '-')}-{int(time.time())}"
-    manifest = json.dumps(job_from_cronjob(cronjob, args, name, entry=entry))
+    manifest = json.dumps(job_from_cronjob(cronjob, args, name, entry=entry, image=image))
     _kubectl(run, kubectl, namespace, "create", "-f", "-", stdin=manifest)
     deadline = clock() + wait_seconds
     outcome = ""

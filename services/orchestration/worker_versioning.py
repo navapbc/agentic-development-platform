@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import dataclass
+from enum import StrEnum
 
 from google.protobuf.field_mask_pb2 import FieldMask
 from temporalio.api.common.v1 import WorkflowExecution as WorkflowExecutionProto
@@ -184,6 +186,11 @@ async def set_current_version(
     )
 
 
+async def current_build(client: Client, deployment_name: str) -> str:
+    """The build the worker deployment routes new executions to, or empty when it has none."""
+    return _current_build_id(await _describe_deployment(client, deployment_name))
+
+
 def _is_conflict(exc: RPCError) -> bool:
     return "conflict token" in str(exc).lower()
 
@@ -214,7 +221,7 @@ async def pinned_execution_queues(
     return {execution.id: execution.task_queue async for execution in client.list_workflows(query)}
 
 
-def _pinned_build(description) -> str:
+def pinned_build(description) -> str:
     """The build a run's workflow tasks route to, from its override or else its version."""
     info = description.raw_description.workflow_execution_info.versioning_info
     override = info.versioning_override
@@ -223,7 +230,46 @@ def _pinned_build(description) -> str:
     return info.deployment_version.build_id
 
 
-async def repin_if_replayable(client: Client, settings, workflow_id: str) -> bool:
+class RepinStatus(StrEnum):
+    MOVED = "moved"
+    CURRENT = "current"
+    BUSY = "busy"
+    CANNOT_REPLAY = "cannot_replay"
+    VERSIONING_OFF = "versioning_off"
+    NOT_DEPLOYMENT_CURRENT = "not_deployment_current"
+
+
+@dataclass(frozen=True)
+class RepinOutcome:
+    status: RepinStatus
+    pinned_build: str = ""
+    error: str = ""
+
+    @property
+    def moved(self) -> bool:
+        return self.status is RepinStatus.MOVED
+
+
+def _replayer():
+    from temporalio.worker import Replayer
+
+    from services.orchestration.workflow_registry import WORKFLOWS, workflow_runner
+
+    return Replayer(workflows=WORKFLOWS, workflow_runner=workflow_runner())
+
+
+async def _replay_failure(replayer, handle) -> str:
+    replayed = await replayer.replay_workflow(
+        await handle.fetch_history(), raise_on_replay_failure=False
+    )
+    return "" if replayed.replay_failure is None else str(replayed.replay_failure)
+
+
+def _in_flight(raw) -> bool:
+    return bool(raw.pending_activities or raw.pending_children)
+
+
+async def repin_if_replayable(client: Client, settings, workflow_id: str) -> RepinOutcome:
     """Move a run pinned to an older build onto this one when this build replays its history.
 
     Only a process on the deployment's current build repins, so the replay checks the code that
@@ -235,51 +281,43 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
     its build when this build cannot replay the longer history. The description that shows each
     of these comes from the server, so a run whose build no longer polls can still move.
     """
-    from temporalio.worker import Replayer
-
-    from services.orchestration.workflow_registry import WORKFLOWS, workflow_runner
-
     if not settings.worker_versioning_enabled:
-        return False
-    current = _current_build_id(await _describe_deployment(client, settings.worker_deployment_name))
+        return RepinOutcome(RepinStatus.VERSIONING_OFF)
+    current = await current_build(client, settings.worker_deployment_name)
     if not current or current != settings.agent_build_id:
-        return False
+        return RepinOutcome(RepinStatus.NOT_DEPLOYMENT_CURRENT)
     handle = client.get_workflow_handle(workflow_id)
     described = await handle.describe()
-    pinned = _pinned_build(described)
+    pinned = pinned_build(described)
     if not pinned or not is_newer_build(current, pinned):
-        return False
+        return RepinOutcome(RepinStatus.CURRENT, pinned)
     raw = described.raw_description
-    if raw.pending_activities or raw.pending_children:
+    if _in_flight(raw):
         log.info(
             "%s stays on build %s, because it is running rather than parked", workflow_id, pinned
         )
-        return False
+        return RepinOutcome(RepinStatus.BUSY, pinned)
     length = raw.workflow_execution_info.history_length
-    replayer = Replayer(workflows=WORKFLOWS, workflow_runner=workflow_runner())
-    replayed = await replayer.replay_workflow(
-        await handle.fetch_history(), raise_on_replay_failure=False
-    )
-    if replayed.replay_failure is not None:
+    replayer = _replayer()
+    failure = await _replay_failure(replayer, handle)
+    if failure:
         log.warning(
             "%s stays on build %s, because build %s does not replay its history: %s",
             workflow_id,
             pinned,
             current,
-            replayed.replay_failure,
+            failure,
         )
-        return False
+        return RepinOutcome(RepinStatus.CANNOT_REPLAY, pinned, failure)
     if (await handle.describe()).raw_description.workflow_execution_info.history_length != length:
         log.info(
             "%s stays on build %s, because its history grew during the replay", workflow_id, pinned
         )
-        return False
+        return RepinOutcome(RepinStatus.BUSY, pinned)
     await move_to_current_version(client, settings, workflow_id)
     if (await handle.describe()).raw_description.workflow_execution_info.history_length != length:
-        regrown = await replayer.replay_workflow(
-            await handle.fetch_history(), raise_on_replay_failure=False
-        )
-        if regrown.replay_failure is not None:
+        regrown = await _replay_failure(replayer, handle)
+        if regrown:
             await _pin_to_build(client, settings, workflow_id, pinned)
             log.warning(
                 "%s moved back to build %s, because its history grew before the move and "
@@ -287,11 +325,70 @@ async def repin_if_replayable(client: Client, settings, workflow_id: str) -> boo
                 workflow_id,
                 pinned,
                 current,
-                regrown.replay_failure,
+                regrown,
             )
-            return False
+            return RepinOutcome(RepinStatus.CANNOT_REPLAY, pinned, regrown)
     log.info("moved %s from build %s to build %s", workflow_id, pinned, current)
-    return True
+    return RepinOutcome(RepinStatus.MOVED, pinned)
+
+
+@dataclass(frozen=True)
+class ReplayFailure:
+    workflow_id: str
+    pinned_build: str
+    error: str
+
+
+async def unreplayable_parked_runs(
+    client: Client, settings, build_id: str = ""
+) -> list[ReplayFailure]:
+    """Replay every parked run pinned to an older build with this process's workflows.
+
+    A parked run is a running execution with no activity or child workflow in flight, across
+    every tenant. None of them moves. A run still running stays on its build's drain worker and
+    is not checked. The build comes from each run's description, because a pinning override
+    routes the run without changing the version visibility reports.
+    """
+    build = build_id or settings.agent_build_id
+    query = 'ExecutionStatus = "Running" AND TemporalWorkflowVersioningBehavior = "Pinned"'
+    replayer = _replayer()
+    failures: list[ReplayFailure] = []
+    async for execution in client.list_workflows(query):
+        handle = client.get_workflow_handle(execution.id)
+        described = await handle.describe()
+        pinned = pinned_build(described)
+        if not is_newer_build(build, pinned):
+            continue
+        if _in_flight(described.raw_description):
+            continue
+        failure = await _replay_failure(replayer, handle)
+        if failure:
+            failures.append(ReplayFailure(execution.id, pinned, failure))
+    return failures
+
+
+async def stranded_executions(client: Client, settings, outgoing: str, build_id: str) -> list[str]:
+    """The executions pinned to ``outgoing`` that a replacement of its workers would stop.
+
+    Those are the runs with a step in flight, and the parked runs this process's workflows cannot
+    replay. A parked run that replays moves to this build at the release sweep.
+    """
+    pinned = await pinned_executions(client, settings.worker_deployment_name, outgoing)
+    if not pinned:
+        return []
+    unreplayable = {
+        failure.workflow_id: failure.error.splitlines()[0] if failure.error else ""
+        for failure in await unreplayable_parked_runs(client, settings, build_id)
+    }
+    stranded = []
+    for workflow_id in pinned:
+        if workflow_id in unreplayable:
+            stranded.append(f"{workflow_id} cannot replay: {unreplayable[workflow_id]}")
+            continue
+        described = await client.get_workflow_handle(workflow_id).describe()
+        if _in_flight(described.raw_description):
+            stranded.append(f"{workflow_id} has a step in flight")
+    return stranded
 
 
 async def move_to_current_version(client: Client, settings, workflow_id: str) -> None:

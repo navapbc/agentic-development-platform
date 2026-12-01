@@ -49,7 +49,7 @@ A run that parks at a human gate keeps the build it parked on until someone deci
 
 - R8. A committed release file names the minimum safe worker build, a reason, an advisory for tenants, and the results that earlier builds or runner image digests invalidate.
 - R9. CI refuses a release file whose floor is lowered, whose version prefix is newer than the package version, whose floor timestamp is later than the commit, or whose entry has no reason.
-- R10. A run whose pinned build is below the floor and cannot move to the current build cannot be approved from Slack, the CLI, or a post that still shows Approve, and it is offered Redo and Reject.
+- R10. A run whose pinned build is below the floor and cannot move to the current build, or whose recorded output a release invalidates, cannot be approved from Slack, the CLI, or a post that still shows Approve, and it is offered Redo and Reject.
 - R11. A parked run whose recorded output came from an invalidated build or runner image digest is marked for redo, and its Redo reruns from the earliest invalidated stage at or before the park, except that a plan or implementation invalidation found after the plan gate restarts the ticket as R12 describes.
 - R12. A run that cannot move, or whose plan or implementation is invalidated after the plan gate, gets a Redo that restarts the ticket as a new run seeded with the old run's plan, context, and base commit, which spends no planning model call unless the release invalidates the plan.
 
@@ -65,6 +65,7 @@ A run that parks at a human gate keeps the build it parked on until someone deci
 - **Redo is a third gate decision.** (session-settled: user-directed — chosen over a separate rerun button: the choice belongs with the decision a team is already making.) Governs R3, R4.
 - **The config bundle stays pinned and is offered through Redo.** (session-settled: user-directed — chosen over adopting the newer bundle automatically at a decision: a run's config changes only when a person asks.) Governs R3, R4.
 - **Keep the plan where possible.** (session-settled: user-directed — chosen over replanning on every Redo: a replan charges model spend against the run and tenant limits.) Governs R5, R12.
+- **Invalidated output cannot be approved.** (session-settled: user-approved, chosen over advising redo while still allowing Approve. An invalidation the team can approve past does not stop the run committing on known-bad output.) Governs R10.
 - **Unsafe builds are declared in a committed file.** (session-settled: user-approved — chosen over an administrator command at deploy time: the declaration ships and is reviewed with the code that fixes the defect.) Governs R8, R9.
 - **Runner images keep their own content hashes and need no floor.** (session-settled: user-approved — chosen over one version for every image: a fix to one runner image rebuilds only that image, and a worker reads image references at each activity.) Governs R11, R14.
 - **The deploy refuses a release that cannot replay a parked run.** (session-settled: user-directed — chosen over relying on drains alone: a missed patch guard is found before rollout, not by a stuck run.) Governs R13.
@@ -74,7 +75,7 @@ A run that parks at a human gate keeps the build it parked on until someone deci
 - AE1. **Covers R3, R5.** Given ADSER-38 parked at the plan gate before the tenant added a failing `checks.yaml`, when the next build is deployed, its post thread names the build and its gate shows Redo, and a Redo click re-parks the same plan under the new bundle with no planning model call, so a later Approve runs the failing checks.
 - AE2. **Covers R1, R2.** Given two parked adp runs and one parked beta run, when a compatible build deploys, each run gets one thread reply, the administrators get one adp summary naming two moved runs, and a second worker pod of the same build sends nothing more.
 - AE3. **Covers R10, R12.** Given a run parked on build B that build C cannot replay, a deploy of C with `--accept-unreplayable` and a floor above B, when the team clicks Approve on the old post, the click is refused with Redo and Reject offered, and a Redo starts one new run seeded with the plan that parks at the plan gate on C.
-- AE4. **Covers R11.** Given a run parked at the policy gate whose review scanner gate recorded semgrep digest D, and a release whose floor entry invalidates digest D for the gates stage, when the team clicks Redo, the review gates rerun with the current semgrep image and the policy gate parks again, while the plan and the implementation are kept.
+- AE4. **Covers R10, R11.** Given a run parked at the policy gate whose review scanner gate recorded semgrep digest D, and a release whose floor entry invalidates digest D for the gates stage, an Approve click is refused with Redo and Reject offered, and when the team clicks Redo, the review gates rerun with the current semgrep image and the policy gate parks again, while the plan and the implementation are kept.
 
 ### Scope Boundaries
 
@@ -275,7 +276,7 @@ Which stage a Redo reruns, by park and invalidation:
   1. Add a `redo` action to the gate kind's token actions, a `REDO_GATE` remedy step with its button, and `REDONE` and `SUPERSEDED_BY_REDO` post states.
   2. Let the park's wait accept a recorded Redo decision with no patch check, and evaluate `_REDO_DECISION_PATCH` per park only after the wait returns with a Redo, and in the refresh path when it asks the visibility activity whether Redo applies (KTD5). Include the Redo step in the remedy of each refreshed post.
   3. Add `apply_redo_decision`, validated against the waiting park, recording into the gate decision slot `apply_gate_decision` checks (KTD4).
-  4. In the dispatcher, recheck visibility at click time. For Approve, read the run's pinned build as Temporal describes it after the repin attempt, and refuse whenever that pin is below the floor, including when the repin raised, reported busy, or the run could not be described. Reply with Redo and Reject buttons signed by the current build.
+  4. In the dispatcher, recheck visibility at click time. For Approve, read the run's pinned build as Temporal describes it after the repin attempt, and refuse whenever that pin is below the floor, including when the repin raised, reported busy, or the run could not be described. Also refuse when a release invalidation covers the park's recorded output, evaluated at click time. Reply with Redo and Reject buttons signed by the current build.
   5. Change `inv gate` to target one park key through `resume_park` with the dispatcher's per-park `update_id`, add `--redo`, and apply the same floor check to `--approve`.
   6. Send a Reject on a run whose pinned build has no polling worker through the terminate-and-release path of U6, recording the rejection outside the workflow.
 - **Patterns to follow:** `resume_park` in `services/orchestration/parks.py` for a keyed CLI decision, and `_patched_at` in `draft_pull_request.py` for a per-point patch.
@@ -286,6 +287,7 @@ Which stage a Redo reruns, by park and invalidation:
   - A Redo sent to a run on a build without the update is reported as not waiting and never rejects the gate.
   - An Approve on a below-floor run that cannot move is refused, and the reply carries Redo and Reject.
   - An Approve on a below-floor run whose repin raises is refused.
+  - An Approve on a policy gate whose recorded semgrep digest a release invalidates is refused, from Slack and from `inv gate`.
   - A history parked before `_REDO_DECISION_PATCH`, moved to the new build, offers Redo after a refresh and accepts it.
   - A Reject on a run whose build has no polling worker ends the run `CANCELLED` and releases its claim.
   - `inv gate --approve` on that run is refused with the same reason.
@@ -469,10 +471,3 @@ Which stage a Redo reruns, by park and invalidation:
 - The full Verification Contract passes, and `gitnexus detect-changes` shows only the expected symbols.
 - No abandoned-attempt code, temporary diagnostics, or scratch files remain in the diff.
 
----
-
-## Deferred / Open Questions
-
-### From 2026-11-30 review
-
-- **Should a park whose recorded output an invalidation covers refuse Approve?** Today R10 refuses Approve only for a below-floor run that cannot move, and R11 only marks an invalidated park for redo, so a team can still approve a policy gate whose scan ran on a digest the release declared invalid, and the run then commits on that result. Refusing Approve on such a park, from Slack and `inv gate`, evaluated at click time and offering Redo and Reject instead, enforces the invalidation but removes a team's option to accept the risk. The answer changes R10, U4's dispatcher and CLI checks, and AE4.

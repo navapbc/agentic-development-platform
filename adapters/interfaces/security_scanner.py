@@ -60,6 +60,10 @@ class ScanFinding:
     rule_id: str = ""
 
 
+SUBPROCESS_IMAGE = "subprocess"
+NO_SCANNER_IMAGE = "none"
+
+
 @dataclass(frozen=True)
 class ScanReport:
     repo: str
@@ -68,6 +72,7 @@ class ScanReport:
     findings: tuple[ScanFinding, ...]
     blocking_count: int
     threshold: str
+    images: tuple[tuple[str, str], ...] = ()
 
 
 # GitHub files a malware advisory under this weakness, and OSV names a malicious-package entry with

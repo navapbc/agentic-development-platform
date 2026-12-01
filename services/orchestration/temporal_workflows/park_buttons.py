@@ -127,9 +127,13 @@ class ParkButtonsWorkflow(SuspendableWorkflow):
             self._park_refresh_requested = False
             await self._post_fresh_park_buttons(reminder=reminder)
 
+    async def _before_park_refresh(self) -> None:
+        """Adjust the park's alert before its buttons are posted again."""
+
     async def _post_fresh_park_buttons(self, *, reminder: bool) -> None:
         if self._park_alert is None:
             return
+        await self._before_park_refresh()
         self._park_buttons_at = workflow.now()
         result: RefreshParkButtonsResult | None = None
         try:

@@ -8,7 +8,11 @@ import pytest
 from scripts.config import get_settings
 from services.integration import tenant_config
 from services.integration.tenant_config import DirectorySource, current_identity, tenant_bundle_dir
-from services.orchestration.tenant_pinning import TENANT_MISMATCH, TenantConfigInterceptor
+from services.orchestration.tenant_pinning import (
+    PIN_EPOCH_HEADER,
+    TENANT_MISMATCH,
+    TenantConfigInterceptor,
+)
 from temporalio.exceptions import ApplicationError
 from tests.support import write_image_policy
 
@@ -66,8 +70,11 @@ def config(tmp_path, monkeypatch):
     tenant_config.reset()
 
 
-def _input(execution_id: str = "exec-1"):
-    return SimpleNamespace(args=[SimpleNamespace(execution_id=execution_id)])
+def _input(execution_id: str = "exec-1", epoch: int = 0):
+    from temporalio.converter import PayloadConverter
+
+    headers = {PIN_EPOCH_HEADER: PayloadConverter.default.to_payload(epoch)} if epoch else {}
+    return SimpleNamespace(args=[SimpleNamespace(execution_id=execution_id)], headers=headers)
 
 
 async def test_a_run_reads_its_pinned_bundle_after_a_newer_one_activates(config) -> None:
@@ -75,7 +82,7 @@ async def test_a_run_reads_its_pinned_bundle_after_a_newer_one_activates(config)
     recorded = ("adp", configured.active.to_manifest())
     lookups = []
 
-    async def lookup(execution_id):
+    async def lookup(execution_id, epoch):
         lookups.append(execution_id)
         return recorded
 
@@ -93,10 +100,31 @@ async def test_a_run_reads_its_pinned_bundle_after_a_newer_one_activates(config)
     assert lookups == ["exec-1"]
 
 
+async def test_a_worker_that_cached_the_first_pin_reads_the_bundle_a_redo_adopted(config) -> None:
+    configured, source = config
+    first = configured.active
+    (source / "repositories.yaml").write_text(REPOSITORIES.format(name="web"))
+    assert configured.refresh() is True
+    pins = {0: ("adp", first.to_manifest()), 1: ("adp", configured.active.to_manifest())}
+
+    async def lookup(execution_id, epoch):
+        return pins[epoch]
+
+    next_ = _Next()
+    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(next_)
+
+    await inbound.execute_activity(_input())
+    await inbound.execute_activity(_input(epoch=1))
+
+    assert next_.seen[0][1].id == first.id
+    assert next_.seen[1][1].id == configured.active.id
+    assert "web" in (next_.seen[1][0] / "repositories.yaml").read_text()
+
+
 async def test_an_activity_before_the_manifest_reads_the_active_bundle(config) -> None:
     configured, _ = config
 
-    async def lookup(execution_id):
+    async def lookup(execution_id, epoch):
         return None
 
     next_ = _Next()
@@ -110,7 +138,7 @@ async def test_an_activity_before_the_manifest_reads_the_active_bundle(config) -
 async def test_a_run_of_another_tenant_fails_without_retry(config) -> None:
     configured, _ = config
 
-    async def lookup(execution_id):
+    async def lookup(execution_id, epoch):
         return ("payments", {"source": "directory", "files": {}})
 
     inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(_Next())
@@ -165,7 +193,7 @@ def _review_inbound(monkeypatch, configured, next_, *, recorded_tenant: str, bun
     from services.orchestration import worker
     from services.orchestration.tenant_attribution import TenantAttributionInterceptor
 
-    async def recorded_bundle(execution_id):
+    async def recorded_bundle(execution_id, epoch):
         return bundle
 
     async def execution_tenant(execution_id):

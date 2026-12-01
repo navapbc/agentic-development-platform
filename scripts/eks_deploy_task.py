@@ -12,8 +12,17 @@ chart, and the AWS overlay, so the workstation needs none of them.
   and that no NetworkPolicy selects, which strict network policy mode would deny, and ends by
   running the deployment validation of every tenant, whose failures it prints without failing the
   deploy.
-- `preflight` decides the worker slots for the inputs' build and prints the decision without
-  changing anything, and exits 1 when a worker has no slot.
+- `preflight` checks the release, then decides the worker slots for the inputs' build and prints
+  the decision without changing anything, and exits 1 when a worker has no slot.
+
+Before `preflight` and `deploy` decide the slots, they check the release from the new platform
+image. Every parked run on an older build must replay on it, or the release stops and names the
+runs, unless --accept-unreplayable keeps them on their build's drain slot. The new build must not
+be below the release floor it carries, and its floor must not be lower than the floor the last
+completed deploy recorded in the `agentic-platform-release` config map, or than the outgoing
+image's floor before any deploy recorded one, unless --accept-lower-floor allows the rollback.
+A deploy that changes a runner image setting restarts each kept drain slot, so runs on an older
+build use the new image.
 - `restart` rolls the named deployments, `namespace/name` or a platform deployment by name,
   `tenant-workers` for every tenant's activity worker, `tenant-review-workers` for every tenant's
   review worker, and `mcp-gateway` for every tenant's MCP gateway, so their pods read the current
@@ -42,6 +51,7 @@ import argparse
 import copy
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -87,6 +97,24 @@ POD_EXIT_SECONDS = 300
 POLL_SECONDS = 5
 PINNED_ENTRY = "scripts.pinned_executions"
 PINNED_EXIT_CODE = 3
+REPLAY_ENTRY = "scripts.replay_parked"
+UNREPLAYABLE_EXIT_CODE = 3
+FLOOR_ENTRY = "scripts.release_floor_check"
+BELOW_OWN_FLOOR_EXIT = 3
+LOWER_FLOOR_EXIT = 4
+NO_FLOOR = "none"
+RUNNER_CONFIG = "agentic-platform-eks"
+RELEASE_RECORD = "agentic-platform-release"
+"""The config map in which each completed deploy records its build and its release floor."""
+RUNNER_IMAGE_KEYS = (
+    "SEMGREP_IMAGE",
+    "TRIVY_IMAGE",
+    "OSV_SCANNER_IMAGE",
+    "GATE_ENGINE_BUILDER_IMAGE",
+    "OPENHANDS_AGENT_SERVER_IMAGE",
+    "GATE_ENGINE_IMAGES",
+    "RUNTIME_IMAGES",
+)
 PINNED_LOG_TAIL_LINES = 20
 # Annotations that kubectl and the Deployment controller write about the live current slot.
 SERVER_ANNOTATIONS = (
@@ -458,7 +486,7 @@ def report_unselected() -> list[str]:
     return missing
 
 
-def deploy(inputs: Mapping[str, Any], omit_secrets: list[str]) -> None:
+def deploy(inputs: Mapping[str, Any], omit_secrets: list[str], floor: str = NO_FLOOR) -> None:
     from scripts.tenant_render import GATEWAY, worker_namespace
 
     moves = plan_slots(inputs)
@@ -467,11 +495,13 @@ def deploy(inputs: Mapping[str, Any], omit_secrets: list[str]) -> None:
     for alias in skipped:
         print(f"{LOG} {alias} has no current value, so the workload starts without it")
     start_drains(moves)
+    changed = runner_images_changed(documents)
     drains = replace_changed_claims(documents)
     recreate_current(moves)
     apply(documents)
     restore_replicas(drains)
     remove_drains(moves)
+    restart_drains(moves, changed)
     delete_retired()
     from scripts.webhook_eks_render import SLACK_POSTER, runs_slack_poster
 
@@ -507,6 +537,7 @@ def deploy(inputs: Mapping[str, Any], omit_secrets: list[str]) -> None:
         print(f"{LOG} the {tenant} MCP gateway serves https://{host}/mcp from {balancer}")
     report_unselected()
     validate()
+    record_release(image_build(inputs["images"]["platform"]), floor)
 
 
 def validate() -> None:
@@ -639,7 +670,15 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
             )
         )
     if refusals:
-        raise DeployError(" ".join(["The release stops before any worker moves.", *refusals]))
+        raise DeployError(
+            " ".join(
+                [
+                    "The release stops before any worker moves.",
+                    *refusals,
+                    "Decide each named run with Redo or Reject on its post, then release again.",
+                ]
+            )
+        )
     return moves
 
 
@@ -783,6 +822,172 @@ def remove_drains(moves: Iterable[SlotMove]) -> None:
         namespace, name = _namespaced(drain_of(move.worker))
         print(f"{LOG} removing {namespace}/{name}, since no run is pinned to its build")
         run([KUBECTL, "-n", namespace, "delete", "deployment", name, "--ignore-not-found"])
+
+
+def release_job(args: list[str], *, entry: str, image: str = "") -> Any:
+    from scripts.validation_job import run_job
+
+    return run_job([KUBECTL], PLATFORM_NAMESPACE, args, entry=entry, image=image)
+
+
+def check_release(
+    inputs: Mapping[str, Any], *, accept_unreplayable: bool, accept_lower_floor: bool
+) -> str:
+    """Refuse a release that strands parked runs, is below its own floor, or lowers the floor."""
+    image = inputs["images"]["platform"]
+    build = image_build(image)
+    replay = release_job(["--build-id", build], entry=REPLAY_ENTRY, image=image)
+    if replay.exit_code == UNREPLAYABLE_EXIT_CODE:
+        runs = [line.strip() for line in replay.report.splitlines() if line.startswith("  ")]
+        listed = "\n".join(f"  {run}" for run in runs)
+        if not accept_unreplayable:
+            raise DeployError(
+                f"build {build} cannot replay these parked runs:\n{listed}\nFix the patch guard "
+                "and release again, or pass --accept-unreplayable to keep them on their build's "
+                "drain slot, where Redo restarts each from its plan."
+            )
+        print(f"{LOG} these parked runs stay on their build's drain slot:\n{listed}")
+    elif replay.exit_code != 0:
+        raise DeployError(
+            f"the replay check of build {build} exited {replay.exit_code}:\n{replay.report}"
+        )
+    own = release_job(["--build", build], entry=FLOOR_ENTRY, image=image)
+    if own.exit_code == BELOW_OWN_FLOOR_EXIT:
+        raise DeployError(f"build {build} is below the release floor it carries:\n{own.report}")
+    if own.exit_code != 0:
+        raise DeployError(f"the floor check of build {build} exited {own.exit_code}:\n{own.report}")
+    floor = _printed_floor(own.report)
+    recorded = recorded_release_floor()
+    if recorded is not None:
+        if _floor_lowered(recorded, floor) and not accept_lower_floor:
+            raise DeployError(
+                f"build {build} has floor {floor}, lower than floor {recorded} of the last "
+                "completed deploy. Pass --accept-lower-floor to roll back anyway."
+            )
+        return floor
+    outgoing = release_job(["--not-above", floor], entry=FLOOR_ENTRY)
+    if outgoing.exit_code == LOWER_FLOOR_EXIT and not accept_lower_floor:
+        raise DeployError(
+            f"build {build} has floor {floor}, lower than the image it replaces:\n"
+            f"{outgoing.report}\nPass --accept-lower-floor to roll back anyway."
+        )
+    if outgoing.exit_code in (0, LOWER_FLOOR_EXIT):
+        return floor
+    report = outgoing.report
+    if outgoing.exit_code == 1 and "No module named" in report and FLOOR_ENTRY in report:
+        print(f"{LOG} the outgoing image predates the release floor, so the rollback check passes")
+        return floor
+    if not accept_lower_floor:
+        raise DeployError(
+            f"the floor check of the outgoing image exited {outgoing.exit_code}:\n"
+            f"{outgoing.report}\nPass --accept-lower-floor to release without it."
+        )
+    return floor
+
+
+def recorded_release_floor() -> str | None:
+    """The floor the last completed deploy recorded, or None before any deploy recorded one.
+
+    A deploy that fails records nothing, so the rollback check compares against the release
+    the cluster last completed rather than against an image a failed deploy already applied.
+    """
+    try:
+        live = json.loads(
+            run(
+                [
+                    KUBECTL,
+                    "-n",
+                    PLATFORM_NAMESPACE,
+                    "get",
+                    "configmap",
+                    RELEASE_RECORD,
+                    "-o",
+                    "json",
+                ]
+            )
+        )
+    except DeployError:
+        return None
+    floor = (live.get("data") or {}).get("floor")
+    return str(floor) if floor else None
+
+
+def record_release(build: str, floor: str) -> None:
+    apply(
+        [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": RELEASE_RECORD, "namespace": PLATFORM_NAMESPACE},
+                "data": {"build": build, "floor": floor},
+            }
+        ]
+    )
+
+
+def _build_order(build: str) -> tuple[int, ...]:
+    # The same digit order as services.orchestration.suspension.is_newer_build, which the
+    # deployer image does not carry.
+    return tuple(int(part) for part in re.findall(r"\d+", build))
+
+
+def _floor_lowered(recorded: str, floor: str) -> bool:
+    if recorded == NO_FLOOR:
+        return False
+    return floor == NO_FLOOR or _build_order(recorded) > _build_order(floor)
+
+
+def _printed_floor(report: str) -> str:
+    for line in report.splitlines():
+        _, marker, floor = line.partition("[release-floor] floor ")
+        if marker:
+            return floor.strip() or NO_FLOOR
+    return NO_FLOOR
+
+
+def runner_images_changed(documents: Iterable[Mapping[str, Any]]) -> list[str]:
+    rendered = next(
+        (
+            document.get("data") or {}
+            for document in documents
+            if document.get("kind") == "ConfigMap" and document["metadata"]["name"] == RUNNER_CONFIG
+        ),
+        None,
+    )
+    if rendered is None:
+        return []
+    try:
+        live = (
+            json.loads(
+                run(
+                    [
+                        KUBECTL,
+                        "-n",
+                        PLATFORM_NAMESPACE,
+                        "get",
+                        "configmap",
+                        RUNNER_CONFIG,
+                        "-o",
+                        "json",
+                    ]
+                )
+            ).get("data")
+            or {}
+        )
+    except DeployError:
+        return []
+    return [key for key in RUNNER_IMAGE_KEYS if rendered.get(key) != live.get(key)]
+
+
+def restart_drains(moves: Iterable[SlotMove], changed: list[str]) -> None:
+    if not changed:
+        return
+    for move in moves:
+        if move.drain_build is None:
+            continue
+        namespace, name = _namespaced(drain_of(move.worker))
+        run([KUBECTL, "-n", namespace, "rollout", "restart", f"deployment/{name}"])
+        print(f"{LOG} restarted {namespace}/{name}, since {', '.join(changed)} changed")
 
 
 def preflight(inputs: Mapping[str, Any]) -> None:
@@ -958,10 +1163,13 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     deploying = commands.add_parser("deploy")
     deploying.add_argument("--omit-secret", action="append", default=[], dest="omit_secrets")
+    preflighting = commands.add_parser("preflight")
+    for checked in (deploying, preflighting):
+        checked.add_argument("--accept-unreplayable", action="store_true")
+        checked.add_argument("--accept-lower-floor", action="store_true")
     restarting = commands.add_parser("restart")
     restarting.add_argument("deployments", nargs="+")
     commands.add_parser("check-policies")
-    commands.add_parser("preflight")
     for command in ("scale-down", "scale-up", "check-stopped"):
         commands.add_parser(command).add_argument("deployments", nargs="+")
     args = parser.parse_args(argv)
@@ -972,8 +1180,15 @@ def main(argv: list[str] | None = None) -> int:
         write_kubeconfig(inputs["cluster"], kubeconfig)
         os.environ["KUBECONFIG"] = str(kubeconfig)
         try:
+            floor = NO_FLOOR
+            if args.command in ("deploy", "preflight"):
+                floor = check_release(
+                    inputs,
+                    accept_unreplayable=args.accept_unreplayable,
+                    accept_lower_floor=args.accept_lower_floor,
+                )
             if args.command == "deploy":
-                deploy(inputs, args.omit_secrets)
+                deploy(inputs, args.omit_secrets, floor)
             elif args.command == "preflight":
                 preflight(inputs)
             elif args.command == "restart":

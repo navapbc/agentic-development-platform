@@ -587,3 +587,44 @@ async def test_a_budget_stop_in_a_gate_engine_blocks_every_scanner_gate(monkeypa
     assert result.scanner_verdicts == {"semgrep": "block", "ai-security-review": "block"}
     assert result.blocking_count == 2
     assert {finding.rule_id for finding in result.findings} == {"gate-backend-error"}
+
+
+async def test_scan_change_records_each_scanner_image_in_its_evidence(monkeypatch):
+    from adapters.interfaces.security_scanner import SUBPROCESS_IMAGE
+    from services.orchestration.temporal_activities import security as security_activity
+
+    trivy_image = "registry.example/trivy:0.74.0@sha256:" + "b" * 64
+
+    async def pod_runner(args, cwd):
+        return CommandResult(returncode=0, stdout='{"Results": []}', stderr="")
+
+    pod_runner.image = trivy_image
+    mediator = SecurityScanMediator(
+        backends=(
+            RealTrivyScanner(runner=pod_runner),
+            RealOsvScanner(runner=_runner('{"results": []}')),
+        ),
+        allowed_repos=frozenset({"agentic-demo-service"}),
+        threshold=HIGH,
+    )
+    persisted: list[EvidenceRecord] = []
+
+    class _FakeSink:
+        async def persist(self, record):
+            persisted.append(record)
+            return record.artifact_id
+
+    monkeypatch.setattr("services.review.evidence.PostgresEvidenceSink", _FakeSink)
+    await security_activity.scan_with(
+        mediator,
+        security_activity.ScanChangeRequest(
+            task_id="T-1",
+            execution_id="exec-1",
+            repo="agentic-demo-service",
+            ref="c" * 40,
+            repo_root="/tmp/ws/agent-T-1",
+        ),
+    )
+
+    images = {record.metadata["gate"]: record.metadata["image"] for record in persisted}
+    assert images == {"trivy": trivy_image, "osv-scanner": SUBPROCESS_IMAGE}

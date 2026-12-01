@@ -51,7 +51,7 @@ def test_every_alert_site_supplies_a_remedy():
 
 
 def test_the_workflow_still_has_the_alert_sites_this_contract_covers():
-    assert len(_alert_calls()) == 26
+    assert len(_alert_calls()) == 27
 
 
 def test_with_remedy_appends_one_next_step_line():

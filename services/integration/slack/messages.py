@@ -20,6 +20,7 @@ from services.integration.slack.tokens import (
     FIX_DONE,
     GRANT_LIMIT,
     PAUSE_JOBS,
+    REDO,
     REQUEST_LIMIT,
     RESTART,
     RESUME_JOBS,
@@ -33,6 +34,7 @@ from services.operator_remedy import (
     FIX_DONE_LABEL,
     VALIDATE_LABEL,
     Remedy,
+    RemedyStep,
     StepKind,
 )
 from services.orchestration.detail_text import bounded_detail
@@ -44,6 +46,7 @@ SECTION_TEXT_LIMIT = 3000
 _BUTTONS: dict[str, tuple[str, str, str, str]] = {
     StepKind.APPROVE_GATE: ("approve", GATE_KIND, "Approve", "primary"),
     StepKind.REJECT_GATE: ("reject", GATE_KIND, "Reject", "danger"),
+    StepKind.REDO_GATE: (REDO, GATE_KIND, BUTTON_LABELS[StepKind.REDO_GATE], ""),
     StepKind.RETRY_REPAIR: ("retry", REPAIR_KIND, "Retry repair", "primary"),
     StepKind.ABANDON_REPAIR: ("abandon", REPAIR_KIND, "Abandon", "danger"),
 }
@@ -279,6 +282,10 @@ class PostState(StrEnum):
     """The park's buttons moved to a newer post in this post's thread."""
     BUTTONS_SUPERSEDED = "buttons_superseded"
     """A thread post's buttons moved to a later post in the same thread."""
+    REDONE = "redo"
+    """The run reran this park's stage on the current version and parked again in a new post."""
+    APPROVAL_REFUSED = "approval_refused"
+    """The run refused an approval its release floor rules out, and parked again in a new post."""
 
     @property
     def block_id(self) -> str:
@@ -307,6 +314,10 @@ _STATE_LABELS = {
     ),
     PostState.BUTTONS_SUPERSEDED: (
         "These buttons were replaced. Newer buttons follow in this thread"
+    ),
+    PostState.REDONE: "Redone on the current version, so a new post asks for the decision",
+    PostState.APPROVAL_REFUSED: (
+        "The approval was refused under the release floor, so a new post asks for the decision"
     ),
 }
 _KEEPS_BUTTONS = frozenset({PostState.ACKNOWLEDGED, PostState.INCREASE_REQUESTED})
@@ -473,5 +484,17 @@ def alert_payload(
     return text, blocks + actions_block(buttons)
 
 
-def ephemeral_reply(text: str) -> dict[str, Any]:
-    return {"response_type": "ephemeral", "replace_original": False, "text": text}
+def ephemeral_reply(text: str, blocks: Sequence[dict[str, Any]] = ()) -> dict[str, Any]:
+    reply: dict[str, Any] = {"response_type": "ephemeral", "replace_original": False, "text": text}
+    if blocks:
+        reply["blocks"] = list(blocks)
+    return reply
+
+
+def park_decision_blocks(
+    text: str, park: ParkContext, actions: Sequence[str]
+) -> list[dict[str, Any]]:
+    """A section of ``text`` above buttons for the named decisions of one park."""
+    by_action = {spec[0]: kind for kind, spec in _BUTTONS.items()}
+    steps = Remedy(tuple(RemedyStep(by_action[action]) for action in actions))
+    return [_section(escape(text)), *actions_block(_buttons(steps, park))]

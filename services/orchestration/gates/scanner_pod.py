@@ -200,6 +200,10 @@ class PodCommandRunner:
         self._privileged = privileged
         self._node_pool = node_pool
 
+    @property
+    def image(self) -> str:
+        return self._image
+
     async def __call__(self, args: Sequence[str], cwd: str) -> CommandResult:
         """Run the scanner in a pod, classifying transport failures as unavailability.
 

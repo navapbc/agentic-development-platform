@@ -285,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
             "(namespace/name, tenant-workers, tenant-review-workers, or mcp-gateway)"
         ),
     )
-    args = parser.parse_args(argv)
+    args, flags = parser.parse_known_args(argv)
 
     from scripts.aws_clients import configure_aws_fips
     from scripts.config import get_settings
@@ -296,7 +296,8 @@ def main(argv: list[str] | None = None) -> int:
 
     session = boto3.Session(region_name=args.region or settings.aws_region)
     try:
-        return deploy(session, _terraform_eks(dict(os.environ)), args.command or ["deploy"])
+        command = [*(args.command or ["deploy"]), *flags]
+        return deploy(session, _terraform_eks(dict(os.environ)), command)
     except DeployError as exc:
         print(f"{LOG} {exc}", file=sys.stderr)
         return 1

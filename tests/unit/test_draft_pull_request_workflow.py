@@ -138,6 +138,14 @@ from services.orchestration.temporal_activities.pull_request import (
     RecordDependencyLinkResult,
     UnparkTaskRequest,
 )
+from services.orchestration.temporal_activities.redo import (
+    AdmitApprovalRequest,
+    AdmitApprovalResult,
+    AdoptRedoRequest,
+    AdoptRedoResult,
+    RedoOffer,
+    RedoOfferRequest,
+)
 from services.orchestration.temporal_activities.repair import (
     AnalyzeCIFailureRequest,
     AnalyzeCIFailureResult,
@@ -262,7 +270,30 @@ def _make_activities(
     dependency_results: list[DependencyStepResult] | None = None,
     resync_requests: list[ResyncRequest] | None = None,
     resync_results: list[ResyncResult] | None = None,
+    redo_offered: bool = False,
+    redo_offers: list[RedoOfferRequest] | None = None,
+    redo_adoption: AdoptRedoResult | None = None,
+    redo_adoptions: list[AdoptRedoRequest] | None = None,
+    approval_refusals: list[str] | None = None,
 ):
+    refusals = iter(approval_refusals or [])
+
+    @activity.defn(name="admit_approval")
+    async def fake_admit_approval(req: AdmitApprovalRequest) -> AdmitApprovalResult:
+        return AdmitApprovalResult(refusal=next(refusals, ""))
+
+    @activity.defn(name="redo_offer")
+    async def fake_redo_offer(req: RedoOfferRequest) -> RedoOffer:
+        if redo_offers is not None:
+            redo_offers.append(req)
+        return RedoOffer(offered=redo_offered)
+
+    @activity.defn(name="adopt_redo")
+    async def fake_adopt_redo(req: AdoptRedoRequest) -> AdoptRedoResult:
+        if redo_adoptions is not None:
+            redo_adoptions.append(req)
+        return redo_adoption or AdoptRedoResult()
+
     @activity.defn(name="persist_execution_state")
     async def fake_persist(payload: ExecutionState) -> str:
         if persisted_states is not None:
@@ -707,6 +738,9 @@ def _make_activities(
         fake_promote,
         fake_sign_authorship,
         fake_verify_authorship_merge,
+        fake_redo_offer,
+        fake_adopt_redo,
+        fake_admit_approval,
     ]
 
 
@@ -5973,3 +6007,495 @@ async def test_a_period_park_before_the_thread_patch_replays_at_the_top_level(mo
 
     [park_alert] = [alert for alert in alerts if alert.park_key]
     assert park_alert.thread_ts == ""
+
+
+class _HeaderRecorder:
+    """Record the pin epoch header each activity of a run arrives with."""
+
+    def __init__(self) -> None:
+        self.epochs: list[tuple[str, int]] = []
+
+    def interceptor(self):
+        from services.orchestration.tenant_pinning import _header_epoch
+        from temporalio.worker import ActivityInboundInterceptor, Interceptor
+
+        recorder = self
+
+        class _Inbound(ActivityInboundInterceptor):
+            async def execute_activity(self, input):
+                recorder.epochs.append((input.fn.__name__, _header_epoch(input.headers)))
+                return await super().execute_activity(input)
+
+        class _Recording(Interceptor):
+            def intercept_activity(self, next):
+                return _Inbound(next)
+
+        return _Recording()
+
+
+def _plan_children(history) -> list[str]:
+    return [
+        event.start_child_workflow_execution_initiated_event_attributes.workflow_id
+        for event in history.events
+        if event.HasField("start_child_workflow_execution_initiated_event_attributes")
+        and "-plan-" in event.start_child_workflow_execution_initiated_event_attributes.workflow_id
+    ]
+
+
+async def _redo_plan_gate(adoption: AdoptRedoResult):
+    from services.orchestration.tenant_pinning import PinEpochInterceptor
+
+    audits: list[AuditEvent] = []
+    adoptions: list[AdoptRedoRequest] = []
+    activities = _make_activities(
+        None,
+        1,
+        [],
+        [],
+        [],
+        ci_result=SUCCESS,
+        plan_pause=True,
+        audit_events=audits,
+        redo_adoption=adoption,
+        redo_adoptions=adoptions,
+    )
+    headers = _HeaderRecorder()
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        worker = Worker(
+            env.client,
+            task_queue=task_queue,
+            workflows=[
+                DraftPullRequestWorkflow,
+                ImplementationWorkflow,
+                BranchSyncWorkflow,
+                PullRequestWorkflow,
+                PlanReviewWorkflow,
+            ],
+            workflow_runner=SandboxedWorkflowRunner(
+                restrictions=SandboxRestrictions.default.with_passthrough_modules("beartype")
+            ),
+            activities=activities,
+            interceptors=[PinEpochInterceptor(), headers.interceptor()],
+        )
+        async with worker:
+            handle = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(run_reviews=True, run_planning=True),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            first_key = await _await_park_key(handle, "plan")
+            redone = await handle.execute_update(
+                "apply_redo_decision", args=[first_key, "slack:E1/U-LEAD"]
+            )
+            second_key = await _await_park_key(handle, "plan")
+            await handle.execute_update(
+                "apply_gate_decision", args=[second_key, True, "slack:E1/U-LEAD"]
+            )
+            result = await handle.result()
+            history = await handle.fetch_history()
+    return result, redone, first_key, second_key, audits, adoptions, headers, history
+
+
+async def test_a_plan_gate_redo_parks_the_same_plan_again_under_the_adopted_bundle():
+    bundle = {"id": "b2", "source": "directory", "files": {"checks": "c2"}}
+    result, redone, first, second, audits, adoptions, headers, history = await _redo_plan_gate(
+        AdoptRedoResult(config_bundle=bundle, tenant="adp")
+    )
+
+    assert result.status == PR_PROMOTED
+    assert redone["decision"] == "redo" and redone["applied"]
+    assert first != second
+    assert len(_plan_children(history)) == 1
+    assert [request.park_stage for request in adoptions] == ["plan"]
+    (adopted,) = [e for e in audits if e.event_type == "CONFIG_BUNDLE_ADOPTED"]
+    assert adopted.event_id == "exec-1:CONFIG_BUNDLE_ADOPTED:1"
+    assert adopted.correlation_ids["config_bundle"] == bundle
+    assert adopted.correlation_ids["park_key"] == first
+    decided = {e.correlation_ids.get("park_key"): e.decision for e in _decisions(audits)}
+    assert decided == {first: "redo", second: "approved"}
+    epochs = [epoch for name, epoch in headers.epochs]
+    adopted_at = next(i for i, (name, _) in enumerate(headers.epochs) if name == "fake_adopt_redo")
+    assert set(epochs[: adopted_at + 2]) == {0}
+    assert set(epochs[adopted_at + 2 :]) == {1}
+
+
+async def test_a_plan_gate_redo_whose_release_invalidates_the_plan_plans_again():
+    result, _, first, second, _, _, _, history = await _redo_plan_gate(
+        AdoptRedoResult(invalidated=["plan"])
+    )
+
+    assert result.status == PR_PROMOTED
+    assert first != second
+    assert len(_plan_children(history)) == 2
+
+
+async def test_a_review_gate_redo_reruns_review_and_keeps_both_rounds_of_events():
+    audits: list[AuditEvent] = []
+    review_requests: list[GateContext] = []
+    activities = _make_activities(
+        None,
+        1,
+        [],
+        [],
+        [],
+        ci_result=SUCCESS,
+        security_verdict="block",
+        review_on_block={"security-review": "pause_for_human"},
+        audit_events=audits,
+        review_requests=review_requests,
+    )
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        async with await _start_ci_worker(env, task_queue, activities):
+            handle = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(run_reviews=True),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            first = await _await_park_key(handle, "review")
+            await handle.execute_update("apply_redo_decision", args=[first, "slack:E1/U-LEAD"])
+            second = await _await_park_key(handle, "review")
+            await handle.execute_update(
+                "apply_gate_decision", args=[second, True, "slack:E1/U-LEAD"]
+            )
+            result = await handle.result()
+
+    assert result.status == PR_PROMOTED
+    assert first != second
+    completed = sorted(e.event_id for e in audits if e.event_type == "REVIEW_COMPLETED")
+    assert "exec-1:REVIEW_COMPLETED:security-review" in completed
+    assert "exec-1:REVIEW_COMPLETED:security-review:redo-1" in completed
+    assert len(review_requests) == 2 * 3
+
+
+async def test_a_gate_park_recorded_before_redo_existed_replays():
+    from temporalio.worker import Replayer, UnsandboxedWorkflowRunner
+
+    activities = _make_activities(None, 1, [], [], [], ci_result=SUCCESS, plan_pause=True)
+    children = [ImplementationWorkflow, BranchSyncWorkflow, PullRequestWorkflow, PlanReviewWorkflow]
+    patched = workflow.patched
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        with pytest.MonkeyPatch.context() as pre_patch:
+            pre_patch.setattr(
+                workflow, "patched", lambda name: not name.startswith("redo-") and patched(name)
+            )
+            async with Worker(
+                env.client,
+                task_queue=task_queue,
+                workflows=[DraftPullRequestWorkflow, *children],
+                workflow_runner=UnsandboxedWorkflowRunner(),
+                activities=activities,
+            ):
+                handle = await env.client.start_workflow(
+                    DraftPullRequestWorkflow.run,
+                    _ci_input(run_reviews=True, run_planning=True),
+                    id=f"wf-{uuid.uuid4().hex[:8]}",
+                    task_queue=task_queue,
+                )
+                park = await _await_park_key(handle, "plan")
+                await handle.execute_update(
+                    "apply_gate_decision", args=[park, True, "slack:E1/U-LEAD"]
+                )
+                await handle.result()
+                history = await handle.fetch_history()
+
+    assert not any("redo-" in marker for marker in _patch_markers(history))
+    replayed = await Replayer(
+        workflows=[DraftPullRequestWorkflow, *children],
+        workflow_runner=UnsandboxedWorkflowRunner(),
+    ).replay_workflow(history, raise_on_replay_failure=False)
+    assert replayed.replay_failure is None
+
+
+class _FailingFirstStart:
+    """A Temporal client whose workflow start fails, as a frontend outage does."""
+
+    def __init__(self, client) -> None:
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    async def start_workflow(self, *args, **kwargs):
+        raise RuntimeError("frontend unavailable")
+
+
+def _waits(answer: bool):
+    async def waiting(execution_id, park_key):
+        return answer
+
+    return waiting
+
+
+class _RestartStore:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str]] = []
+
+    async def mark_execution_cancelled(self, execution_id):
+        self.calls.append(("cancelled", execution_id))
+        return 1
+
+    async def clear_work_claims(self, issue_key):
+        self.calls.append(("claims", issue_key))
+        return 1
+
+    async def clear_sequence_gate(self, issue_key):
+        self.calls.append(("sequence", issue_key))
+        return 1
+
+
+class _Seeder:
+    def __init__(self) -> None:
+        self.seeded: list[str] = []
+
+    async def seed(self, *, execution_id, task_id, repo):
+        self.seeded.append(execution_id)
+
+
+@pytest.mark.parametrize("invalidated", [frozenset(), frozenset({"plan"})])
+async def test_a_redo_restart_ends_the_run_and_parks_its_plan_in_one_new_run(
+    monkeypatch, invalidated
+):
+    from scripts.config import get_settings
+    from services.orchestration import redo, task_queues
+    from services.orchestration.redo import ReleaseCheck
+    from services.orchestration.task_restart import restart_from_plan
+    from temporalio.client import WorkflowExecutionStatus
+
+    context_requests: list[ContextRequest] = []
+    activities = _make_activities(
+        None, 1, [], [], [], plan_pause=True, context_requests=context_requests
+    )
+
+    async def check(client, settings, workflow_id, execution_id):
+        return ReleaseCheck(
+            build="b2",
+            pinned_build="b1",
+            output_build="b1",
+            park_stage="plan",
+            invalidated=invalidated,
+        )
+
+    monkeypatch.setattr(redo, "release_check", check)
+    store, seeder = _RestartStore(), _Seeder()
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        monkeypatch.setattr(task_queues, "run_task_queue", lambda settings: task_queue)
+        async with await _start_ci_worker(env, task_queue, activities):
+            old = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(run_planning=True),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            await _await_park_key(old, "plan")
+            settings = get_settings().model_copy(update={"agent_build_id": "b2"})
+            flaky = _FailingFirstStart(env.client)
+
+            async def restart(client):
+                return await restart_from_plan(
+                    client,
+                    settings,
+                    execution_id="exec-1",
+                    workflow_id=old.id,
+                    actor="slack:E1/U-LEAD",
+                    store=store,
+                    seeder=seeder,
+                    park_key="exec-1:plan:plan:1",
+                    waiting=_waits(True),
+                    start_attempts=1,
+                )
+
+            with pytest.raises(RuntimeError, match="frontend unavailable"):
+                await restart(flaky)
+            interrupted = list(store.calls)
+            result = await restart(env.client)
+            again = await restart(env.client)
+            fresh = env.client.get_workflow_handle("draft-pr-T-1-exec-1-redo1")
+            await _await_park_key(fresh, "plan")
+            ended = (await old.describe()).status
+            new_history = await fresh.fetch_history()
+            started = new_history.events[0].workflow_execution_started_event_attributes
+            (params,) = await env.client.data_converter.decode(
+                started.input.payloads, [DraftPullRequestInput]
+            )
+            await fresh.terminate()
+
+    assert interrupted == [("claims", "T-1"), ("sequence", "T-1")]
+    assert result.restarted and again.restarted
+    assert ended == WorkflowExecutionStatus.TERMINATED
+    assert store.calls[-3:] == [("claims", "T-1"), ("sequence", "T-1"), ("cancelled", "exec-1")]
+    assert set(seeder.seeded) == {"exec-1-redo1"}
+    assert params.execution_id == "exec-1-redo1"
+    assert params.build_id == "b2"
+    assert params.base_sha == "a" * 40
+    if invalidated:
+        assert params.seed_plan == ""
+        assert len(_plan_children(new_history)) == 1
+    else:
+        assert params.seed_plan
+        assert params.seed_context_package == {"nodes": ["feature.py"]}
+        assert _plan_children(new_history) == []
+        assert len(context_requests) == 1
+
+
+async def test_a_reject_of_a_run_on_an_unpolled_build_ends_it_and_records_the_decision():
+    from services.integration.slack.tokens import ActionToken
+    from services.orchestration.task_restart import reject_unmovable
+    from temporalio.client import WorkflowExecutionStatus
+
+    activities = _make_activities(None, 1, [], [], [], plan_pause=True)
+    store, audits = _RestartStore(), []
+
+    async def audit(event):
+        audits.append(event)
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        async with await _start_ci_worker(env, task_queue, activities):
+            run = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(run_planning=True),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            park = await _await_park_key(run, "plan")
+            result = await reject_unmovable(
+                env.client,
+                execution_id="exec-1",
+                workflow_id=run.id,
+                park_key=park,
+                actor="slack:E1/U-LEAD",
+                store=store,
+                audit=audit,
+                waiting=_waits(False),
+            )
+            still = (await run.describe()).status
+            result = await reject_unmovable(
+                env.client,
+                execution_id="exec-1",
+                workflow_id=run.id,
+                park_key=park,
+                actor="slack:E1/U-LEAD",
+                store=store,
+                audit=audit,
+                waiting=_waits(True),
+            )
+            ended = (await run.describe()).status
+
+    assert still == WorkflowExecutionStatus.RUNNING
+
+    assert result.restarted
+    assert ended == WorkflowExecutionStatus.TERMINATED
+    assert store.calls == [("cancelled", "exec-1"), ("claims", "T-1"), ("sequence", "T-1")]
+    (decision,) = audits
+    token = ActionToken("alpha", "exec-1", run.id, park, "gate", ("reject",), 0)
+    assert decision.event_id == token.decision_event_id
+    assert decision.decision == "rejected"
+
+
+async def test_a_park_opened_before_redo_existed_offers_redo_at_its_next_refresh():
+    from services.operator_remedy import StepKind
+    from temporalio.worker import UnsandboxedWorkflowRunner
+
+    refreshes: list = []
+
+    @activity.defn(name="redo_offer")
+    async def offered(req: RedoOfferRequest) -> RedoOffer:
+        return RedoOffer(offered=True)
+
+    activities = [
+        fn
+        for fn in _park_post_activities(refreshes, [], [])
+        if fn.__temporal_activity_definition.name != "redo_offer"
+    ] + [offered]
+    workflows = [DraftPullRequestWorkflow, *_CHILD_WORKFLOWS]
+    patched = workflow.patched
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+
+        def worker() -> Worker:
+            return Worker(
+                env.client,
+                task_queue=task_queue,
+                workflows=workflows,
+                workflow_runner=UnsandboxedWorkflowRunner(),
+                activities=activities,
+                max_cached_workflows=0,
+            )
+
+        with pytest.MonkeyPatch.context() as before_redo:
+            before_redo.setattr(
+                workflow, "patched", lambda name: not name.startswith("redo-") and patched(name)
+            )
+            async with worker():
+                handle = await env.client.start_workflow(
+                    DraftPullRequestWorkflow.run,
+                    _ci_input(run_reviews=True, run_planning=True),
+                    id=f"wf-{uuid.uuid4().hex[:8]}",
+                    task_queue=task_queue,
+                )
+                park_key = await _await_park_key(handle, "plan")
+                assert not await handle.query("redo_offered")
+        async with worker():
+            await handle.execute_update("refresh_park_buttons", args=[park_key])
+            await _until(lambda: len(refreshes) == 1)
+            assert await handle.query("redo_offered")
+            await handle.execute_update("apply_redo_decision", args=[park_key, "slack:E1/U"])
+            second = await _await_park_key(handle, "plan")
+            await handle.execute_update("apply_gate_decision", args=[second, True, "slack:E1/U"])
+            await handle.result()
+
+    steps = [step.kind for step in refreshes[0][1].alert.remedy.steps]
+    assert StepKind.REDO_GATE in steps
+    assert second != park_key
+
+
+async def test_an_approval_the_release_floor_rules_out_parks_again_with_redo_offered():
+    from services.operator_remedy import StepKind
+
+    audits: list[AuditEvent] = []
+    alerts: list[AlertHumanInterventionRequest] = []
+    refusal = "A release invalidates the plan output this decision rests on."
+    activities = _make_activities(
+        None,
+        1,
+        [],
+        [],
+        [],
+        ci_result=SUCCESS,
+        plan_pause=True,
+        audit_events=audits,
+        alerts=alerts,
+        approval_refusals=[refusal],
+    )
+
+    async with await WorkflowEnvironment.start_time_skipping() as env:
+        task_queue = f"draft-{uuid.uuid4().hex[:8]}"
+        async with await _start_ci_worker(env, task_queue, activities):
+            handle = await env.client.start_workflow(
+                DraftPullRequestWorkflow.run,
+                _ci_input(run_reviews=True, run_planning=True),
+                id=f"wf-{uuid.uuid4().hex[:8]}",
+                task_queue=task_queue,
+            )
+            first = await _await_park_key(handle, "plan")
+            await handle.execute_update("apply_gate_decision", args=[first, True, "temporal:cli"])
+            second = await _await_park_key(handle, "plan")
+            await handle.execute_update("apply_gate_decision", args=[second, True, "slack:E1/U"])
+            result = await handle.result()
+
+    assert result.status == PR_PROMOTED
+    assert first != second
+    decided = {e.correlation_ids.get("park_key"): e.decision for e in _decisions(audits)}
+    assert decided == {first: "approval_refused", second: "approved"}
+    reparked = next(alert for alert in alerts if alert.park_key == second)
+    assert reparked.detail.startswith(refusal)
+    assert StepKind.REDO_GATE in [step.kind for step in reparked.remedy.steps]

@@ -18,6 +18,7 @@ import logging
 import re
 import smtplib
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from email.message import EmailMessage
 from types import EllipsisType
@@ -854,9 +855,15 @@ def update_slack_post(
     return True
 
 
-def post_thread_reply(post: SlackPostRef, *, text: str, settings: Settings) -> bool:
-    """Post ``text`` in the thread of ``post``, in the administrator channel for an admin post
-    and in the tenant's Slack channel otherwise."""
+def post_thread_reply(
+    post: SlackPostRef,
+    *,
+    text: str,
+    settings: Settings,
+    blocks: Sequence[dict[str, Any]] = (),
+) -> bool:
+    """Post ``text``, and any ``blocks`` below it, in the thread of ``post``, in the administrator
+    channel for an admin post and in the tenant's Slack channel otherwise."""
     from services.integration.slack.messages import escape
 
     message = AlertMessage(
@@ -866,7 +873,10 @@ def post_thread_reply(post: SlackPostRef, *, text: str, settings: Settings) -> b
         thread_ts=post.ts,
         thread_owner_token=post.owner_token,
         slack_text=text,
-        slack_blocks=[{"type": "section", "text": {"type": "mrkdwn", "text": escape(text)}}],
+        slack_blocks=[
+            {"type": "section", "text": {"type": "mrkdwn", "text": escape(text)}},
+            *blocks,
+        ],
     )
     if post.admin:
         return _post_admin_slack(message, settings)

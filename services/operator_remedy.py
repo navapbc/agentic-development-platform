@@ -40,6 +40,7 @@ class StepKind(StrEnum):
     ABANDON_REPAIR = "abandon_repair"
     APPROVE_GATE = "approve_gate"
     REJECT_GATE = "reject_gate"
+    REDO_GATE = "redo_gate"
     ROLL_UP_COST = "roll_up_cost"
     CONFIG_KEY = "config_key"
     WORKER_SETTING = "worker_setting"
@@ -54,6 +55,7 @@ COMMAND_KINDS = frozenset(
         StepKind.ABANDON_REPAIR,
         StepKind.APPROVE_GATE,
         StepKind.REJECT_GATE,
+        StepKind.REDO_GATE,
         StepKind.ROLL_UP_COST,
         StepKind.RESTORE_MODEL_PATH,
         StepKind.RESUME_PARKED,
@@ -132,6 +134,17 @@ def reject_gate(issue_key: str, gate: str) -> RemedyStep:
     return RemedyStep(StepKind.REJECT_GATE, issue_key=issue_key, gate=gate)
 
 
+def redo_gate(issue_key: str, gate: str) -> RemedyStep:
+    return RemedyStep(StepKind.REDO_GATE, issue_key=issue_key, gate=gate)
+
+
+_GATE_DECISION_FLAGS = {
+    StepKind.APPROVE_GATE: "--approve",
+    StepKind.REJECT_GATE: "--reject",
+    StepKind.REDO_GATE: "--redo",
+}
+
+
 def roll_up_cost(execution_id: str) -> RemedyStep:
     return RemedyStep(StepKind.ROLL_UP_COST, execution_id=execution_id)
 
@@ -172,8 +185,8 @@ def _host_command(kind: StepKind, step: RemedyStep) -> str:
             return f"inv repair --issue {issue} --retry{tenant}"
         case StepKind.ABANDON_REPAIR:
             return f"inv repair --issue {issue} --abandon{tenant}"
-        case StepKind.APPROVE_GATE | StepKind.REJECT_GATE:
-            decision = "--approve" if kind is StepKind.APPROVE_GATE else "--reject"
+        case StepKind.APPROVE_GATE | StepKind.REJECT_GATE | StepKind.REDO_GATE:
+            decision = _GATE_DECISION_FLAGS[kind]
             gate = _value(step.gate, "<gate>")
             return f"inv gate --issue {issue} --gate {gate} {decision}{tenant}"
         case StepKind.ROLL_UP_COST:
@@ -197,8 +210,8 @@ def _worker_module(kind: StepKind, step: RemedyStep) -> str:
             return f"scripts.repair {issue} --retry"
         case StepKind.ABANDON_REPAIR:
             return f"scripts.repair {issue} --abandon"
-        case StepKind.APPROVE_GATE | StepKind.REJECT_GATE:
-            decision = "--approve" if kind is StepKind.APPROVE_GATE else "--reject"
+        case StepKind.APPROVE_GATE | StepKind.REJECT_GATE | StepKind.REDO_GATE:
+            decision = _GATE_DECISION_FLAGS[kind]
             return f"scripts.gate_decision {issue} --gate {_value(step.gate, '<gate>')} {decision}"
         case StepKind.ROLL_UP_COST:
             execution = _value(step.execution_id, "<execution_id>")
@@ -331,6 +344,7 @@ def render_step(step: RemedyStep, posture: DeploymentPosture) -> str:
             | StepKind.ABANDON_REPAIR
             | StepKind.APPROVE_GATE
             | StepKind.REJECT_GATE
+            | StepKind.REDO_GATE
             | StepKind.ROLL_UP_COST
             | StepKind.RESTORE_MODEL_PATH
             | StepKind.RESUME_PARKED
@@ -350,6 +364,7 @@ BUTTON_LABELS = {
     StepKind.ABANDON_REPAIR: "Abandon",
     StepKind.APPROVE_GATE: "Approve",
     StepKind.REJECT_GATE: "Reject",
+    StepKind.REDO_GATE: "Redo on the current version",
 }
 """The label of the Slack button each tenant action becomes."""
 

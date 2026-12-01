@@ -89,9 +89,15 @@ from services.orchestration.temporal_activities.alert_action import (
     apply_alert_action,
     renew_alert_action,
 )
+from services.orchestration.temporal_activities.redo import (
+    admit_approval,
+    adopt_redo,
+    redo_offer,
+)
 from services.orchestration.temporal_workflows.implementation import (
     STAGE_ACTIVITY_TIMEOUT_SECONDS,
 )
+from services.orchestration.tenant_pinning import PinEpochInterceptor
 from services.orchestration.worker_versioning import deployment_config, set_current_version
 from services.orchestration.workflow_registry import WORKFLOWS, workflow_runner
 
@@ -172,6 +178,9 @@ _ACTIVITIES = [
     validate_tenant,
     apply_alert_action,
     renew_alert_action,
+    redo_offer,
+    adopt_redo,
+    admit_approval,
 ]
 
 
@@ -202,13 +211,14 @@ def build_worker(client: Client, task_queue: str, role: str) -> Worker:
     if settings.worker_versioning_enabled:
         versioning = {"deployment_config": deployment_config(settings)}
     heartbeat = ActivityHeartbeatInterceptor()
+    pin_epoch = PinEpochInterceptor()
     if role == WORKER_ROLE_WORKFLOW:
         return Worker(
             client,
             task_queue=task_queue,
             workflows=WORKFLOWS,
             workflow_runner=runner,
-            interceptors=[heartbeat],
+            interceptors=[heartbeat, pin_epoch],
             **versioning,
         )
     attribution = _tenant_attribution(role, settings)
@@ -236,7 +246,7 @@ def build_worker(client: Client, task_queue: str, role: str) -> Worker:
         workflows=WORKFLOWS,
         activities=_all_activities(),
         workflow_runner=runner,
-        interceptors=[heartbeat, attribution, *_tenant_interceptors()],
+        interceptors=[heartbeat, pin_epoch, attribution, *_tenant_interceptors()],
         graceful_shutdown_timeout=ACTIVITY_SHUTDOWN_GRACE,
         **versioning,
     )
@@ -363,7 +373,19 @@ async def _start_current_slot_services(
 
     await install_tenant_schedules(client, settings)
     socket_mode = await start_socket_mode(settings, client)
+    _start_release_sweep(client, settings)
     return socket_mode, start_approver_group_refresh(settings)
+
+
+_BACKGROUND: set[asyncio.Task[None]] = set()
+
+
+def _start_release_sweep(client: Client, settings: Any) -> None:
+    from services.orchestration.release_sweep import run_release_sweep
+
+    task = asyncio.create_task(run_release_sweep(client, settings))
+    _BACKGROUND.add(task)
+    task.add_done_callback(_BACKGROUND.discard)
 
 
 async def main() -> None:
