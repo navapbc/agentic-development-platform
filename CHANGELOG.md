@@ -483,6 +483,8 @@ AWS transition and FedRAMP Medium readiness. The platform documents its local-to
 
 ### Fixed
 
+- The coding agent receives the ticket's description after its title. Intake placed the ticket body in `task_description`, which reached planning and acceptance but not the implementation task, so the coding agent worked from the title and the approved plan alone. A run started before the change keeps the title-only task on replay.
+- An implementation review receives the coding agent's completion summary. The conversation driver reads the agent's `FinishAction` message, or its last assistant message, from the conversation events. The summary the reviewers received was always empty.
 - A tenant activity or review worker whose Temporal poll fails fatally stops its liveness heartbeat, so Kubernetes restarts the pod. The worker kept `is_running` while its shutdown waited on an activity that did not end, the heartbeat stayed fresh, and the pod held its task queue for hours without polling. A worker that sent an expired projected token after the workstation's Docker VM paused failed this way.
 - An alert's Jira comment and email name its Slack post only when the post was delivered. A Slack delivery that failed left both pointing at a post that does not exist.
 - The host check of a tenant bundle, which `inv config-check` and `inv k8s-reload` run, reads only the tenant's YAML files, as the worker does. A tenant folder copied from `tenant.example`, as the first-time setup describes, held its `.yaml.example` templates, and the check refused the tenant.

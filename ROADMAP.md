@@ -4,7 +4,9 @@ This roadmap groups the remaining platform work into versions. The authoritative
 
 Every v0.2.0 feature and every v0.3.0 feature planned before the Jira board has a dedicated implementation plan. The v0.3.0 features added from the Jira board name their ticket. Later versions link to their entry in the roadmap plan until their plans are written.
 
-Total remaining scope is roughly 260 to 351 hours across 24 features.
+The platform follows semantic versioning. A release that adds features or breaking changes raises the minor version, and a release of backward-compatible fixes raises the patch version.
+
+Remaining estimated scope is roughly 65 to 69 hours across the 12 features of v0.5.0 and v0.6.0. The v0.4.0 features are not estimated yet.
 
 ## v0.1.0 Pluggable ticket and source-control backends
 
@@ -35,13 +37,13 @@ Sequencing. Native Bedrock review path first, since it settles the review path a
 
 ## v0.3.0 AWS transition and FedRAMP readiness
 
-Status. In progress. v0.3.0 is the FedRAMP Medium readiness release and does not ship until the platform-owned technical controls are met. The hosting account holds a FedRAMP Medium authorization, so the platform inherits the controls AWS owns and implements the configuration and provisioning controls on top. The scope was expanded from a design-only release to provision the production infrastructure the platform-owned controls require.
+Status. Release candidate, merged into the `v0.3.0` branch. v0.3.0 is the FedRAMP Medium readiness release. The hosting account holds a FedRAMP Medium authorization, so the platform inherits the controls AWS owns and implements the configuration and provisioning controls on top. The scope was expanded from a design-only release to provision the production infrastructure the platform-owned controls require.
 
 Delivered, as the 0.3.0 section of the [changelog](CHANGELOG.md) records, are the local-to-AWS mapping, the schema contracts, the WORM evidence and audit store, the full evidence artifact coverage, the hardening design, the control inheritance matrix, the evidence retention configuration and classification mapping, the AWS security baseline, the data tier with its tiered network, egress path, and remote state, the secret store with per-service database roles and credential rotation, the rebar ticket store bucket, the ECS Fargate services, the platform image builds in CI, the platform ECS cluster, the Temporal control plane, the local Temporal server upgrade, the sandbox teardown, the per-environment repository file, the activity worker and its services in the local cluster, the MCP gateway client authentication, the operator alert remedies, the observability terraform, the off-hours scale-down of the EKS deployments, the jump-host residual hardening, the reaping of leaked OpenHands sandbox pods, the tenant scoping of work claims and the sequence gate, and the evidence artifact deduplication per execution.
 
-Built and awaiting the ADP-168 sandbox verification session are the EKS cluster, the multi-tenant runtime profiles, the image vulnerability remediation with the validated Go FIPS module, and the Slack escalation channel, whose request URL transport and GovSlack hosts are confirmed in that session. The image remediation also needs the merge to `main` and the first release tag before its daily run and catalog signing can be verified in CI.
+The EKS cluster, the multi-tenant runtime profiles, the image vulnerability remediation with the validated Go FIPS module, the Slack escalation channel, and the connectivity and sandbox confirmations of ADP-92 are delivered and verified in the AWS sandbox through ADP-168 and the v0.3.0 release verification.
 
-Open are the connectivity and sandbox confirmations of ADP-92, whose credential and sandbox checks run in the ADP-168 session.
+Moved out of v0.3.0 are second-person approval of image vulnerability exceptions (ADP-197) and CI on self-hosted runners (ADP-201), both in v0.4.0, and the end-to-end verification of release provenance signing (ADP-191), held because a private repository on the GitHub Free plan cannot hold the release tag ruleset the signing workflow requires. GitHub Actions is off on the platform repository until ADP-201 lands. Until then the platform images are published from the release host with `inv publish-platform-images`, and the daily image rescan and catalog provenance signing do not run.
 
 Goal. The platform is technically FedRAMP Medium ready. It has documented local-to-AWS mappings, a control inheritance and shared-responsibility matrix, committed audit and evidence contracts, an S3-backed WORM evidence and audit store, and terraform that provisions the data tier, secret store, container-platform services, Temporal control plane, observability, and the rebar ticket bucket with encryption, least privilege, backups, and private networking, plus a hardened AWS security baseline. Organizational and operational control families remain the deploying organization's responsibility, recorded in the inheritance matrix.
 
@@ -84,9 +86,26 @@ Goal. The platform is technically FedRAMP Medium ready. It has documented local-
 
 Version effort. 465-686h.
 
-## v0.4.0 Production serving and demo readiness
+## v0.4.0 Shared Slack app routing, review outage parking, image exception approval, and self-hosted CI
 
-Status. Proposed. Ordering after v0.3.0 is a suggestion, not a dependency.
+Status. Planned, after v0.3.0. Jira epic ADP-206.
+Goal. Several deployments share one Slack app without misrouting its traffic, a model outage during review parks the run, a second administrator approves each image vulnerability exception, the exception list prunes itself, and CI runs on self-hosted runners without the organization's hosted minutes.
+
+| Feature | Effort | Detail |
+|---|---|---|
+| One receiving deployment per shared Slack app | Not estimated | Jira ADP-204. A deployment on the shared app is post-only by default and opens Socket Mode only when its config enables receiving. A receiving deployment that finds more connections than its replicas closes its connection and alerts the administrators. |
+| Review stage parking on a model path outage | Not estimated | Jira ADP-203. A review whose model legs all fail on the LiteLLM or Bedrock path parks and resumes, as implementation and CI repair do. |
+| Administrator approval of image vulnerability exceptions | Not estimated | Jira ADP-197. A request posts to the administrator channel, and a second administrator approves it. `IMAGE_EXCEPTION_SELF_APPROVAL` allows self-approval for solo development and trial deployments. |
+| Superseded image exception pruning and a scheduled review | Not estimated | Jira ADP-207. Prunes entries for digests no deployment runs and runs the daily review from the release host. |
+| Slack approver refusal flows | Not estimated | Jira ADP-188. Verifies the allowlist refusals and the administrator approval on the local stack and in the AWS sandbox. |
+| Self-hosted GitHub Actions runners | Not estimated | Jira ADP-201. Runs the workflows on ephemeral runners in the platform EKS cluster, retargets the OIDC trust to the platform repository, and runs the PostgreSQL-backed tests in CI. |
+| Remove the filelock dependency override | 1h | Jira ADP-62. litellm 1.108.26 allows filelock 4, so `uv lock` keeps filelock 4.3.2 without the override. |
+
+Version effort. Not estimated.
+
+## v0.5.0 Production serving and demo readiness
+
+Status. Proposed. Ordering after v0.4.0 is a suggestion, not a dependency. Jira epic ADP-81.
 Goal. The repository-intelligence service runs behind a production server boundary, prompts and database fixtures are committed and seedable, model calls carry their attribution headers and usage through rebar, and the JavaScript read path is proven with a dedicated corpus.
 
 | Feature | Effort | Detail |
@@ -97,15 +116,15 @@ Goal. The repository-intelligence service runs behind a production server bounda
 | Planner on the rebar runner | 6h | [roadmap](docs/plans/2026-09-02-1801-feat-remaining-work-roadmap-plan.md) |
 | Database seeds and reset | 5h | [roadmap](docs/plans/2026-09-02-1801-feat-remaining-work-roadmap-plan.md) |
 | JavaScript SCIP verification corpus | 6h | [roadmap](docs/plans/2026-09-02-1801-feat-remaining-work-roadmap-plan.md) |
-| Remove unwired feature code | 3h | Remove the functions that no runtime path calls, with their tests and docs: `rotate_identity_key` in `services/orchestration/authorship.py`, `should_resume` and `select_resumable` in `services/orchestration/suspension.py`, `available_models_from_litellm` in `services/orchestration/gates/model_resolver.py`, `ensure_status` and `post_comment` in `services/integration/jira/writes.py`, `webhook_enabled` in `services/integration/integrations.py`, `admit_sequence` in `services/orchestration/coordination_client.py`, `active_key_ids` in `services/review/trust_root.py`, `repo_search_structural` in the ast-grep provider, and `suspend_for` in `services/orchestration/temporal_workflows/suspendable.py`. |
-| Raise the rebar floor for the split-remote repair | 1h | Once a rebar release resolves the multi-bundle repair remote with `git remote get-url --push` ([navapbc/rebar#145](https://github.com/navapbc/rebar/issues/145)), raise the `nava-rebar` pin to it and remove the manual repair steps from the `rebar-ticket-store` README. |
+| Remove unwired feature code | 3h | Remove the functions that no runtime path calls, with their tests and docs: `rotate_identity_key` in `services/orchestration/authorship.py`, `should_resume` and `select_resumable` in `services/orchestration/suspension.py`, `available_models_from_litellm` in `services/orchestration/gates/model_resolver.py`, `ensure_status` and `post_comment` in `services/integration/jira/writes.py`, `admit_sequence` in `services/orchestration/coordination_client.py`, `active_key_ids` in `services/review/trust_root.py`, `repo_search_structural` in the ast-grep provider, and `suspend_for` in `services/orchestration/temporal_workflows/suspendable.py`. |
+| Remove the manual rebar split-remote repair steps | 1h | Jira ADP-142. v0.3.0 pins `nava-rebar` 0.15.1, past the 0.14.0 release that resolves the multi-bundle repair remote with `git remote get-url --push` ([navapbc/rebar#145](https://github.com/navapbc/rebar/issues/145)). Confirm the repair against the local MinIO split remote and remove the manual repair steps from the `rebar-ticket-store` README. |
 | Remove the cache snapshot compatibility flag | 1h | Drop `--rdb-version-check relaxed` from the `redis` service in `compose.yaml`. It exists only so Valkey can load a Redis 7.4 snapshot on the first start after upgrading to v0.3.0, and every local cache volume is in the Valkey format after that start. Remove the matching README and CHANGELOG notes. |
 
 Version effort. 41h.
 
-## v0.5.0 Runtime robustness and interactivity
+## v0.6.0 Runtime robustness and interactivity
 
-Status. Proposed. Ordering after v0.4.0 is a suggestion, not a dependency.
+Status. Proposed. Ordering after v0.5.0 is a suggestion, not a dependency. Jira epic ADP-67.
 Goal. A material Jira change during a run pauses at a drift checkpoint, interactive surfaces render streamed responses, and the review finder is tuned for cost.
 
 | Feature | Effort | Detail |
@@ -118,10 +137,9 @@ Version effort. 24-28h.
 
 ## Held, blocked on an external litellm release
 
-These items unblock on a litellm release that the `openhands-sdk` version range accepts. The first needs [BerriAI/litellm#44178](https://github.com/BerriAI/litellm/pull/44178) or an equivalent fix, and the second needs litellm to allow filelock 4.
+This item unblocks on a litellm release that the `openhands-sdk` version range accepts and that carries a fix equivalent to [BerriAI/litellm#44178](https://github.com/BerriAI/litellm/pull/44178), which was closed without merging.
 
-- Raise the litellm floor to the fixed release. litellm declares `ReadOnly` items on TypedDict classes such as `OpenAIRealtimeInputAudioBufferSpeechEvent`, and pydantic emits a `UserWarning` when the OpenHands SDK imports litellm and builds their schemas. Confirm the warning is gone from `inv ci` output after the upgrade.
-- Remove the `filelock>=4.2.1` override from `[tool.uv]` once a litellm release that the `openhands-sdk` range accepts allows filelock 4. Confirm with `uv lock` that filelock stays at 4.2.1 or newer without the override.
+- Raise the litellm floor to the fixed release (Jira ADP-41). litellm declares `ReadOnly` items on TypedDict classes such as `OpenAIRealtimeInputAudioBufferSpeechEvent`, and pydantic emits a `UserWarning` when the OpenHands SDK imports litellm and builds their schemas. Confirm the warning is gone from `inv ci` output after the upgrade.
 
 ## Source of truth
 
