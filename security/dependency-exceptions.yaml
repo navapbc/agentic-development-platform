@@ -2,7 +2,7 @@
   package: pillow
   version: 13.0.0
   reason: GHSA-rr9w-vmjp-9cg9. No pillow release holds the fix from python-pillow/Pillow#10641. pillow arrives through openhands-sdk, browser-use, and reportlab, none of which calls ImageMath, and the platform never imports it. The worst outcome is a SIGFPE crash of the one process that runs an ImageMath divide or modulo by -1 on a crafted mode I image.
-  created: 2026-12-22
-  expires: 2026-12-29
+  created: 2026-12-23
+  expires: 2027-01-22
   requester: copilot
   approver: joerobinson-nava
