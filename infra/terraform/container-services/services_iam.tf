@@ -1,12 +1,11 @@
 locals {
   role_labels = {
     workflow-worker    = "workflow"
-    review-worker      = "review"
-    coordination       = "coord"
     repo-intelligence  = "repo-intel"
     repo-index-worker  = "repo-index"
     db-migrate         = "db-migrate"
     schedule-bootstrap = "schedule"
+    tenant-admin       = "tenant-admin"
     clickhouse         = "clickhouse"
     clickhouse-migrate = "ch-migrate"
     langfuse-web       = "lf-web"
@@ -30,46 +29,80 @@ locals {
   })
 
   workload_secret_names = {
-    for name, spec in local.all_workloads : name => distinct(concat(
+    for name, spec in local.all_workloads : name => distinct(
       [for reference in concat(values(spec.secrets), values(try(spec.setup_secrets, {}))) : split(":", reference)[0]],
-      lookup(local.extra_secret_reads, name, []),
-    ))
+    )
   }
   workload_secret_arns = {
     for name, spec in local.all_workloads : name => distinct(concat(
-      spec.database ? [name == "db-migrate" ? var.database_migrator_secret_arn : var.database_app_secret_arn] : [],
+      spec.database && !contains(local.iam_database_workloads, name) ? [name == "db-migrate" ? var.database_migrator_secret_arn : var.database_app_secret_arn] : [],
       spec.temporal && local.ca_secret != null ? [local.ca_secret] : [],
       [for key in local.workload_secret_names[name] : lookup(local.secret_arn_lookup, key, "")],
     ))
   }
   workload_secret_keys = {
     for name, spec in local.all_workloads : name => compact(distinct(concat(
-      spec.database ? [var.secret_kms_key_arn] : [],
+      spec.database && !contains(local.iam_database_workloads, name) ? [var.secret_kms_key_arn] : [],
       [for key in local.workload_secret_names[name] : lookup(local.secret_kms_keys, key, "")],
       spec.temporal && local.ca_secret != null ? [try(var.temporal.ca_kms_key_arn, "")] : [],
     )))
   }
 
   # Repository intelligence reads each tenant's current and previous token at runtime, so a
-  # rotation never refuses a worker that still holds the previous token.
+  # rotation never refuses a worker that still holds the previous token. The name and alias
+  # patterns admit every tenant the management plane onboards, whose token and key follow the
+  # <name_prefix>/tenants/<tenant>/repo-intelligence-token and alias/<name_prefix>-tenant-<tenant>
+  # names.
+  tenant_token_pattern = "arn:${local.partition}:secretsmanager:${local.region}:${local.account_id}:secret:${var.name_prefix}/tenants/*/repo-intelligence-token-??????"
   tenant_token_statements = {
-    repo-intelligence = [
-      for statement in [
+    repo-intelligence = concat(
+      [
         {
-          Sid      = "ReadTheTenantTokens"
+          Sid      = "ReadTheTenantTokensByName"
           Effect   = "Allow"
           Action   = "secretsmanager:GetSecretValue"
-          Resource = [for token in values(var.repo_intelligence_tokens) : token.secret_arn]
+          Resource = local.tenant_token_pattern
         },
         {
-          Sid       = "DecryptTheTenantTokens"
-          Effect    = "Allow"
-          Action    = "kms:Decrypt"
-          Resource  = distinct([for token in values(var.repo_intelligence_tokens) : token.kms_key_arn])
-          Condition = { StringEquals = { "kms:ViaService" = "secretsmanager.${local.region}.amazonaws.com" } }
+          Sid      = "DecryptTheTenantTokensByAlias"
+          Effect   = "Allow"
+          Action   = "kms:Decrypt"
+          Resource = "arn:${local.partition}:kms:${local.region}:${local.account_id}:key/*"
+          Condition = {
+            StringEquals             = { "kms:ViaService" = "secretsmanager.${local.region}.amazonaws.com" }
+            StringLike               = { "kms:EncryptionContext:SecretARN" = local.tenant_token_pattern }
+            "ForAnyValue:StringLike" = { "kms:ResourceAliases" = "alias/${var.name_prefix}-tenant-*" }
+          }
         },
-    ] : statement if length(var.repo_intelligence_tokens) > 0]
+      ],
+    )
   }
+
+  evidence_bucket_arn = var.evidence_store == null ? "" : "arn:${local.partition}:s3:::${var.evidence_store.bucket}"
+  audit_evidence_statements = var.evidence_store == null ? [] : concat(
+    [
+      {
+        Sid      = "CheckTheEvidenceBucket"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket", "s3:GetBucketObjectLockConfiguration"]
+        Resource = local.evidence_bucket_arn
+      },
+      {
+        Sid      = "WriteTheEvidence"
+        Effect   = "Allow"
+        Action   = ["s3:PutObject", "s3:PutObjectRetention", "s3:GetObject", "s3:GetObjectRetention"]
+        Resource = "${local.evidence_bucket_arn}/*"
+      },
+    ],
+    try(var.evidence_store.kms_key_arn, "") == "" ? [] : [
+      {
+        Sid      = "EncryptTheEvidence"
+        Effect   = "Allow"
+        Action   = ["kms:GenerateDataKey", "kms:Decrypt"]
+        Resource = var.evidence_store.kms_key_arn
+      },
+    ],
+  )
 
   tenant_config_statements = concat(
     var.tenant_config_bucket_arn == "" ? [] : [
@@ -89,13 +122,20 @@ locals {
         Resource = "${var.tenant_config_bucket_arn}/tenants/*"
       },
     ],
-    var.tenant_config_bucket_arn == "" || var.tenant_config_kms_key_arn == "" ? [] : [
+    # The management plane encrypts each tenant's bundle with the tenant's own key, which carries
+    # the tenant tag. An S3 Bucket Key sets the encryption context to the bucket ARN, and an object
+    # without one to the object ARN, so the context admits both.
+    var.tenant_config_bucket_arn == "" ? [] : [
       {
-        Sid       = "DecryptTheTenantBundles"
-        Effect    = "Allow"
-        Action    = "kms:Decrypt"
-        Resource  = var.tenant_config_kms_key_arn
-        Condition = { StringEquals = { "kms:ViaService" = "s3.${local.region}.amazonaws.com" } }
+        Sid      = "DecryptTheTenantBundles"
+        Effect   = "Allow"
+        Action   = "kms:Decrypt"
+        Resource = "arn:${local.partition}:kms:${local.region}:${local.account_id}:key/*"
+        Condition = {
+          Null         = { "aws:ResourceTag/tenant" = "false" }
+          StringEquals = { "kms:ViaService" = "s3.${local.region}.amazonaws.com" }
+          StringLike   = { "kms:EncryptionContext:aws:s3:arn" = [var.tenant_config_bucket_arn, "${var.tenant_config_bucket_arn}/tenants/*"] }
+        }
       },
     ],
   )
@@ -114,7 +154,7 @@ locals {
           Sid      = "PullTheImage"
           Effect   = "Allow"
           Action   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]
-          Resource = [for repository in local.workload_repositories[name] : module.repository[repository].repository_arn]
+          Resource = [for repository in local.workload_repositories[name] : local.repository_arns[repository]]
         },
         {
           Sid      = "WriteTheLogs"
@@ -152,25 +192,10 @@ locals {
             StringEquals = { "elasticfilesystem:AccessPointArn" = aws_efs_access_point.workspace[mount.volume].arn }
           }
         }],
-        name == "review-worker" && var.evidence_bucket_arn != "" ? [
-          {
-            Sid      = "WriteTheEvidence"
-            Effect   = "Allow"
-            Action   = ["s3:PutObject", "s3:PutObjectRetention", "s3:GetObject", "s3:GetObjectRetention"]
-            Resource = "${var.evidence_bucket_arn}/*"
-          },
-        ] : [],
-        name == "review-worker" && var.evidence_bucket_arn != "" && var.evidence_kms_key_arn != "" ? [
-          {
-            Sid      = "EncryptTheEvidence"
-            Effect   = "Allow"
-            Action   = ["kms:GenerateDataKey", "kms:Decrypt"]
-            Resource = var.evidence_kms_key_arn
-          },
-        ] : [],
         [for statement in local.tenant_config_statements : statement if contains(local.tenant_config_readers, name)],
         lookup(local.extra_task_statements, name, []),
         lookup(local.tenant_token_statements, name, []),
+        [for statement in concat(local.audit_evidence_statements, local.tenant_admin_statements) : statement if contains(keys(local.tenant_admin_specs), name)],
       )
     })
   }
@@ -207,19 +232,12 @@ resource "aws_iam_role" "workload_task" {
 resource "aws_iam_role_policy" "workload_task" {
   for_each = {
     for name, spec in local.all_workloads : name => spec
-    if length(spec.mounts) > 0 || (name == "review-worker" && var.evidence_bucket_arn != "") || length(lookup(local.extra_task_statements, name, [])) > 0 || length(lookup(local.tenant_token_statements, name, [])) > 0
+    if length(spec.mounts) > 0 || length(lookup(local.extra_task_statements, name, [])) > 0 || length(lookup(local.tenant_token_statements, name, [])) > 0
   }
 
   name   = "task"
   role   = aws_iam_role.workload_task[each.key].id
   policy = local.workload_task_policies[each.key]
-}
-
-resource "aws_iam_role_policy_attachment" "review_bedrock" {
-  count = local.services_enabled ? length(var.bedrock_invoke_policy_arns) : 0
-
-  role       = aws_iam_role.workload_task["review-worker"].name
-  policy_arn = var.bedrock_invoke_policy_arns[count.index]
 }
 
 resource "aws_iam_role_policy_attachment" "workload_exec" {

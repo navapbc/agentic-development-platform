@@ -11,10 +11,12 @@ registry.
   images, the example gate engine images under `examples/gate-engines`, and the catalog sandbox
   images `agent-server-jvm`, `agent-server-go`, and `checks-*` are tagged
   `<version>-<content hash>-<arch>`.
-- trivy, semgrep, ClickHouse, LiteLLM, and Langfuse web and worker are built from the versions
-  `docker/al2023/versions.env` pins and tagged `<version>-<content hash>-<arch>`. A component whose
-  `<NAME>_IMAGE_MODE` pin is `release` is copied from its pinned upstream image instead, tagged
-  with its upstream version, and must keep the pinned digest.
+- trivy, osv-scanner, semgrep, ClickHouse, LiteLLM, and Langfuse web and worker are built on the
+  hardened base and tagged `<version>-<content hash>-<arch>`. A component whose `<NAME>_IMAGE_MODE`
+  pin is `build` builds from the versions `docker/al2023/versions.env` pins. One whose pin is
+  `release` copies the released artifacts from its pinned upstream image digest onto the base,
+  through its Dockerfile's `<name>-release` stage. The Dockerfile's ARG defaults carry the mode and
+  the upstream digest, so the content hash changes with either.
 
 The images are built from the files git tracks or would track, so ignored local artifacts such
 as the binaries under `vendor/bin` never reach an image.
@@ -23,12 +25,12 @@ The references are written to `images.auto.tfvars.json` in the `private-bedrock`
 root, which Terraform loads with no flag, and optionally to a manifest that marks the images
 this run pushed.
 
-Every image whose Dockerfile starts FROM ${AL2023_IMAGE} builds on the hardened base that
+Every image whose Dockerfile starts FROM ${AL2023_IMAGE:?...} builds on the hardened base that
 `scripts.al2023_base` describes. Every image is scanned with the Amazon Inspector SBOM generator
 and the Inspector Scan API, as `scripts.image_scan` describes, and against the CIS benchmark
 before it is pushed, and the results of each CIS scan are written under `--cis-evidence`. An
-image with an unaccepted finding at `--block-severity` or above, or a CIS rule that neither passes
-nor is accepted, is not pushed, and the run writes no references.
+image with an unaccepted finding at `--block-severity` or above or not yet scored, or a CIS rule
+that neither passes nor is accepted, is not pushed, and the run writes no references.
 
 `--stage` splits the run for parallel CI jobs. `base` pushes the hardened base and the CIS scanner,
 `group` pulls them and publishes the images one PUBLISH_GROUPS entry names into a partial file, and
@@ -38,7 +40,14 @@ step in one process.
 With a signing profile, every image a tenant pod may run from the platform catalog is signed with
 it through notation and the AWS Signer plugin, run from the buildah builder image this publish
 built, so the publishing host needs neither installed. An image that already carries a signature
-is not signed again.
+from that profile is not signed again.
+
+`--release` marks a run whose catalog images will get signed provenance. Each catalog image is
+built and pushed under `release-<version>-<content hash>-<arch>`, a form no other run pushes, even
+when its content tag already exists, and `--release-record` receives the references the run
+pushed under that form, the only images provenance is signed for. ECR tags are immutable, so a
+release tag that already exists came from another push, and the run fails unless an earlier
+attempt of the same workflow run recorded that digest in the records `--earlier-records` holds.
 """
 
 from __future__ import annotations
@@ -46,21 +55,30 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
+import threading
 from collections.abc import Callable, Collection, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from services import process
 
-from scripts import base_versions
+from scripts import base_versions, build_capacity
 from scripts.build_id import generate_build_id, release_version, source_digest
+from scripts.docker_api import Docker, DockerError, ecr_auth
+from scripts.image_signing import (
+    Signer,
+    signing_profile,
+)
 from scripts.publish_temporal_images import (
     BUILD_TIMEOUT_SECONDS,
+    GO_COMPONENTS_FILES,
     PLATFORMS,
     ImageSpec,
     _docker_login,
@@ -68,6 +86,7 @@ from scripts.publish_temporal_images import (
     build_command,
     content_hash,
 )
+from scripts.worker_slots import RELEASE_TAG_PREFIX, build_id_of
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOG = "[publish-platform-images]"
@@ -88,7 +107,9 @@ TFVARS_KEYS = {
     "buildah": "eks_buildah_image",
     "semgrep": "eks_semgrep_image",
     "trivy": "eks_trivy_image",
+    "osv-scanner": "eks_osv_scanner_image",
     "eks-deployer": "eks_deployer_image",
+    "agent-sandbox-controller": "eks_agent_sandbox_controller_image",
 }
 PLATFORM = ImageSpec("platform", "docker/Dockerfile", ())
 REPO_INTELLIGENCE = ImageSpec(
@@ -106,7 +127,6 @@ REPO_INTELLIGENCE = ImageSpec(
         "database",
         "scripts",
         "docker/platform-entrypoint.sh",
-        "docker/al2023/go-component.sh",
     ),
 )
 COLLECTOR = ImageSpec(
@@ -114,21 +134,28 @@ COLLECTOR = ImageSpec(
     "docker/otel-collector.Dockerfile",
     ("docker/healthprobe", "docker/al2023/go-component.sh"),
 )
-OPA = ImageSpec(
-    "opa", "docker/opa.Dockerfile", ("docker/healthprobe", "docker/al2023/go-component.sh")
-)
+OPA = ImageSpec("opa", "docker/opa.Dockerfile", ("docker/healthprobe",))
 EKS_DEPLOYER = ImageSpec(
     "eks-deployer",
     "docker/eks-deployer.Dockerfile",
     (
-        "docker/al2023/go-component.sh",
         "LICENSE",
         "NOTICE",
+        "docker/eks-deployer",
         "scripts/__init__.py",
+        "scripts/agent_sandbox.py",
+        "scripts/kube_api.py",
         "scripts/eks_render.py",
         "scripts/tenant_render.py",
+        "scripts/tenant_registry.py",
+        "scripts/tenant_settings.py",
+        "scripts/webhook_eks_render.py",
+        "scripts/validation_job.py",
+        "scripts/worker_slots.py",
         "scripts/eks_deploy_task.py",
+        "scripts/eks_token.py",
         "services/__init__.py",
+        "services/litellm_ca.py",
         "services/process.py",
         "deploy/kubernetes",
         "openhands/policies",
@@ -137,7 +164,7 @@ EKS_DEPLOYER = ImageSpec(
         "config/policies",
     ),
 )
-BUILDAH = ImageSpec("buildah", "docker/buildah.Dockerfile", ("docker/al2023/go-component.sh",))
+BUILDAH = ImageSpec("buildah", "docker/buildah.Dockerfile", ("docker/buildah",))
 TLS_SIDECAR = ImageSpec(
     "tls-sidecar", "docker/tls-sidecar.Dockerfile", ("docker/tls-sidecar", "docker/healthprobe")
 )
@@ -148,7 +175,8 @@ GATE_ENGINES = {
     for name in ("security-policy", "test-policy")
 }
 RUNTIME_IMAGES_KEY = "eks_runtime_images"
-TRIVY = ImageSpec("trivy", "docker/trivy.Dockerfile", ("docker/al2023/go-component.sh",))
+TRIVY = ImageSpec("trivy", "docker/trivy.Dockerfile", ())
+OSV_SCANNER = ImageSpec("osv-scanner", "docker/osv-scanner.Dockerfile", ())
 SEMGREP = ImageSpec("semgrep", "docker/semgrep.Dockerfile", ("docker/semgrep",))
 CLICKHOUSE = ImageSpec("clickhouse", "docker/clickhouse.Dockerfile", ())
 LITELLM = ImageSpec("litellm", "docker/litellm.Dockerfile", ("docker/litellm",))
@@ -166,16 +194,20 @@ LANGFUSE_WORKER = ImageSpec(
 )
 BUILD = "build"
 RELEASE = "release"
-# Third-party images the platform builds, or mirrors from the pinned upstream image when the
-# component's <NAME>_IMAGE_MODE pin in docker/al2023/versions.env is release.
+# Third-party images the platform builds on the hardened base, with the versions.env key of each
+# one's upstream image. The <NAME>_IMAGE_MODE pin selects the Dockerfile's <name>-build stage, or
+# its <name>-release stage, which copies the artifacts from the <name>-upstream stage.
 IMAGE_COMPONENTS = {
     "trivy": (TRIVY, "TRIVY_UPSTREAM_IMAGE"),
+    "osv-scanner": (OSV_SCANNER, "OSV_SCANNER_UPSTREAM_IMAGE"),
     "semgrep": (SEMGREP, "SEMGREP_UPSTREAM_IMAGE"),
     "clickhouse": (CLICKHOUSE, "CLICKHOUSE_IMAGE"),
     "litellm": (LITELLM, "LITELLM_UPSTREAM_IMAGE"),
     "langfuse-web": (LANGFUSE_WEB, "LANGFUSE_WEB_UPSTREAM_IMAGE"),
     "langfuse-worker": (LANGFUSE_WORKER, "LANGFUSE_WORKER_UPSTREAM_IMAGE"),
 }
+# Third-party images the platform only mirrors from the pinned upstream release.
+MIRRORED_IMAGES = {"agent-sandbox-controller": "AGENT_SANDBOX_CONTROLLER_IMAGE"}
 AGENT_SERVER_DOCKERFILE = "docker/agent-server.Dockerfile"
 AGENT_SERVER_INPUTS = ("docker/agent-server", "docker/al2023/go-component.sh")
 # The repository keeps the name the mirrored upstream image used, so its signatures and the
@@ -203,9 +235,11 @@ SIGNED_CATALOG = frozenset(
     {
         "semgrep",
         "trivy",
+        "osv-scanner",
         "gate-engine-security-policy",
         "gate-engine-test-policy",
         "openhands-agent-server",
+        "tls-sidecar",
         "agent-server-jvm",
         "agent-server-go",
         "checks-python",
@@ -215,7 +249,6 @@ SIGNED_CATALOG = frozenset(
         "buildah",
     }
 )
-SIGNER_PLUGIN = "com.amazonaws.signer.notation.plugin"
 _PINNED_REFERENCE = re.compile(
     r"^(?P<source>[^@\s]+):(?P<tag>[\w.-]+)@(?P<digest>sha256:[0-9a-f]{64})$"
 )
@@ -241,17 +274,73 @@ def pinned(name: str, reference: str, origin: str) -> Mirror:
     return Mirror(name, match["source"], match["tag"], match["digest"], origin)
 
 
+def mode_pin(name: str) -> str:
+    return f"{name.upper().replace('-', '_')}_IMAGE_MODE"
+
+
 def component_mode(pins: Mapping[str, str], name: str) -> str:
-    return pins.get(f"{name.upper().replace('-', '_')}_IMAGE_MODE", BUILD)
+    return pins.get(mode_pin(name), BUILD)
 
 
-def release_mirrors(pins: Mapping[str, str]) -> list[Mirror]:
-    """Return the upstream image of each component whose IMAGE_MODE pin is release."""
-    return [
-        pinned(name, pins[upstream], "docker/al2023/versions.env")
-        for name, (_, upstream) in IMAGE_COMPONENTS.items()
-        if component_mode(pins, name) == RELEASE
-    ]
+def image_mode(root: Path, name: str) -> str:
+    """Return the image mode versions.env pins for a third-party component, else an empty string.
+
+    The Dockerfile's `<NAME>_IMAGE_MODE` ARG default repeats the pin, so it is the mode the build
+    runs in.
+    """
+    if name not in IMAGE_COMPONENTS:
+        return ""
+    return component_mode(base_versions.load(root / "docker" / "al2023" / "versions.env"), name)
+
+
+def release_stage(dockerfile: str, name: str) -> bool:
+    """Return whether the Dockerfile has the `<name>-release` stage that release mode selects."""
+    stage = rf"^FROM\s+\S+\s+AS\s+{re.escape(name)}-release\s*$"
+    return re.search(stage, dockerfile, re.M | re.I) is not None
+
+
+def build_inputs_stage(dockerfile: str, name: str) -> bool:
+    """Return whether the Dockerfile has the `<name>-build-inputs` stage the findings compare."""
+    stage = rf"^FROM\s+scratch\s+AS\s+{re.escape(name)}-build-inputs\s*$"
+    return re.search(stage, dockerfile, re.M | re.I) is not None
+
+
+def upstream_artifacts(dockerfile: str, name: str) -> tuple[str, ...]:
+    """Return the paths the Dockerfile copies from its `<name>-upstream` stage."""
+    paths: list[str] = []
+    copies = rf"^COPY\s+(.*--from={re.escape(name)}-upstream\s.*)$"
+    for line in re.findall(copies, dockerfile, re.M):
+        arguments = [part for part in line.split() if not part.startswith("--")]
+        paths.extend(arguments[:-1])
+    return tuple(dict.fromkeys(paths))
+
+
+def image_mode_problems(pins: Mapping[str, str], root: Path) -> list[str]:
+    """Return one problem for each <NAME>_IMAGE_MODE pin that its Dockerfile cannot build.
+
+    A component that declares a build-mode memory requirement also needs the
+    `<name>-build-inputs` stage that a refusal compares the release findings against.
+    """
+    problems = []
+    for name, (spec, _) in IMAGE_COMPONENTS.items():
+        mode = component_mode(pins, name)
+        if name in build_capacity.BUILD_MODE_MEMORY_MIB and not build_inputs_stage(
+            (root / spec.dockerfile).read_text(encoding="utf-8"), name
+        ):
+            problems.append(
+                f"{name} declares a build-mode memory requirement, and {spec.dockerfile} has no "
+                f"{name}-build-inputs stage to compare its release findings with."
+            )
+        if mode not in (BUILD, RELEASE):
+            problems.append(f"{mode_pin(name)} is {mode}, not {BUILD} or {RELEASE}.")
+        elif mode == RELEASE and not release_stage(
+            (root / spec.dockerfile).read_text(encoding="utf-8"), name
+        ):
+            problems.append(
+                f"{mode_pin(name)} is {RELEASE}, and {spec.dockerfile} has no {name}-release "
+                "stage to install the upstream artifacts on the hardened base."
+            )
+    return problems
 
 
 def base_image_version(dockerfile: str, image: str) -> str:
@@ -295,10 +384,6 @@ def published_platform_tag(ecr, repository: str, source_hash: str, arch: str) ->
     return "", ""
 
 
-def build_id_of(tag: str) -> str:
-    return tag.rsplit("-", 2)[0]
-
-
 @contextmanager
 def build_context(root: Path) -> Iterator[Path]:
     """Copy the files git tracks or would track into a temporary build context."""
@@ -331,8 +416,12 @@ class Publisher:
         run=None,
         log=LOG,
         base=None,
+        release: bool = False,
+        recorded: Collection[str] = (),
     ) -> None:
         self.log = log
+        self.release = release
+        self.recorded = frozenset(recorded)
         self.base = base
         self.ecr = ecr
         self.registry = registry
@@ -341,7 +430,10 @@ class Publisher:
         self.scanner = scanner
         self.run = run or process.run
         self._logged_in = False
+        self._login_lock = threading.Lock()
+        self.gate: build_capacity.Gate | None = None
         self.pushed: list[str] = []
+        self.released: list[str] = []
         self.refused: list[str] = []
 
     def _passes_scan(self, local: str, keys: list[str]) -> bool:
@@ -368,35 +460,61 @@ class Publisher:
             self.refused.append(f"{image} fails {len(problems)} CIS benchmark check(s)")
         return not problems
 
-    def _local_digest(self, image: str) -> str:
-        return self.run(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", image],
-            timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
-
     def _repository(self, name: str) -> str:
         return f"{self.name_prefix}/{name}" if self.name_prefix else name
 
     def _login(self) -> None:
-        if not self._logged_in:
-            _docker_login(self.ecr, self.registry)
-            self._logged_in = True
+        with self._login_lock:
+            if not self._logged_in:
+                _docker_login(self.ecr, self.registry)
+                self._logged_in = True
 
     def _build(
         self, spec: ImageSpec, context: Path, tag: str, build_args: dict[str, str] | None = None
     ) -> str:
+        release = self.release and spec.name in SIGNED_IMAGES
+        if release:
+            tag = f"{RELEASE_TAG_PREFIX}{tag}"
         repository = self._repository(spec.name)
         image = f"{self.registry}/{repository}:{tag}"
         digest = _pushed_digest(self.ecr, repository, tag)
-        if digest:
+        if digest and not release:
             print(f"{self.log} {image} is already pushed")
             return f"{image}@{digest}"
+        if digest:
+            reference = f"{image}@{digest}"
+            if reference not in self.recorded:
+                raise PublishError(
+                    f"{image} already exists with digest {digest}, and this run did not push it. "
+                    "Release tags are immutable, so publish the release under a new v tag."
+                )
+            print(f"{self.log} {image} was pushed by an earlier attempt of this run")
+            self.released.append(reference)
+            return reference
+        dockerfile = build_capacity.dockerfile_digest(
+            (context / spec.dockerfile).read_text(encoding="utf-8")
+        )
+        mode = image_mode(context, spec.name)
+        if self.gate is None:
+            build_capacity.refuse_unless_fits(
+                spec.name, partial(self._probe_image, context), dockerfile, mode, self.arch
+            )
+        building = self.gate.building(spec.name, dockerfile, mode) if self.gate else nullcontext()
+        with building:
+            return self._build_and_push(spec, context, image, tag, build_args, release)
+
+    def _build_and_push(
+        self,
+        spec: ImageSpec,
+        context: Path,
+        image: str,
+        tag: str,
+        build_args: dict[str, str] | None,
+        release: bool,
+    ) -> str:
         self._login()
+        dockerfile = (context / spec.dockerfile).read_text(encoding="utf-8")
         if self.base is not None:
-            dockerfile = (context / spec.dockerfile).read_text(encoding="utf-8")
             build_args = {**self.base.build_args(context, dockerfile), **(build_args or {})}
         print(f"{self.log} building {image} for {PLATFORMS[self.arch]}")
         if self.scanner is None and self.base is None:
@@ -406,24 +524,35 @@ class Publisher:
                 check=True,
             )
         else:
-            self.run(
-                build_command(spec, context, image, self.arch, build_args, output="--load"),
-                timeout=BUILD_TIMEOUT_SECONDS,
-                check=True,
-            )
-            if not self._passes_scan(image, [f"{image}@{self._local_digest(image)}"]):
+            if built_locally(image):
+                # The tag names the content hash of these sources, so the local image is the one
+                # this build would produce, and a pre-push exception that cites its ID still holds.
+                print(f"{self.log} {image} is already built locally from these sources")
+            else:
+                self.run(
+                    build_command(spec, context, image, self.arch, build_args, output="--load"),
+                    timeout=BUILD_TIMEOUT_SECONDS,
+                    check=True,
+                )
+            if not self._passes_scan(image, [f"{image}@{local_image_id(image)}"]):
                 return f"{image}@refused"
             if not self._passes_cis(context, image, spec.name):
                 return f"{image}@refused"
-            self.run(["docker", "push", image], timeout=BUILD_TIMEOUT_SECONDS, check=True)
-        digest = _pushed_digest(self.ecr, repository, tag)
+            with Docker(timeout=BUILD_TIMEOUT_SECONDS) as docker:
+                docker.push(image, auth=ecr_auth(self.ecr, self.registry))
+        digest = _pushed_digest(self.ecr, self._repository(spec.name), tag)
         self.pushed.append(f"{image}@{digest}")
+        if release:
+            self.released.append(f"{image}@{digest}")
         return f"{image}@{digest}"
 
     def platform(self, context: Path) -> str:
+        """Push the platform image, or reuse one these sources built outside a release run."""
         repository = self._repository(PLATFORM.name)
         source_hash = platform_source_hash(context, self.arch)
-        tag, digest = published_platform_tag(self.ecr, repository, source_hash, self.arch)
+        tag, digest = ("", "")
+        if not self.release:
+            tag, digest = published_platform_tag(self.ecr, repository, source_hash, self.arch)
         if tag:
             image = f"{self.registry}/{repository}:{tag}"
             print(f"{self.log} {image} is already pushed, build ID {build_id_of(tag)}")
@@ -431,6 +560,12 @@ class Publisher:
         build_id = generate_build_id()
         build_args = {"AGENT_BUILD_ID": build_id}
         return self._build(PLATFORM, context, f"{build_id}-{source_hash}-{self.arch}", build_args)
+
+    def _probe_image(self, context: Path) -> str:
+        """Return the image a throwaway container reads the Docker host's memory from."""
+        if self.base is not None:
+            return self.base.reference(context)
+        return base_versions.load(context / "docker" / "al2023" / "versions.env")["AL2023_IMAGE"]
 
     def built(self, spec: ImageSpec, context: Path, version: str) -> str:
         return self._build(spec, context, f"{version}-{content_hash(spec, context)}-{self.arch}")
@@ -448,11 +583,8 @@ class Publisher:
             self._login()
             upstream = f"{mirror.source}@{mirror.digest}"
             if self.scanner is not None:
-                self.run(
-                    ["docker", "pull", "--platform", PLATFORMS[self.arch], upstream],
-                    timeout=BUILD_TIMEOUT_SECONDS,
-                    check=True,
-                )
+                with Docker(timeout=BUILD_TIMEOUT_SECONDS) as docker:
+                    docker.pull(upstream, PLATFORMS[self.arch])
                 if not self._passes_scan(upstream, [upstream, f"{image}@{mirror.digest}"]):
                     return f"{image}@refused"
             print(f"{self.log} copying {upstream} to {image}")
@@ -479,6 +611,17 @@ class Publisher:
         return f"{image}@{digest}"
 
 
+def image_version(spec: ImageSpec, context: Path) -> str:
+    """Return the version an image's tag carries, its upstream version or the platform release."""
+    if spec.name == COLLECTOR.name:
+        dockerfile = (context / COLLECTOR.dockerfile).read_text(encoding="utf-8")
+        return base_image_version(dockerfile, "opentelemetry-collector-contrib")
+    if spec.name == OPA.name:
+        dockerfile = (context / GO_COMPONENTS_FILES[0]).read_text(encoding="utf-8")
+        return pinned_version(dockerfile, "OPA_VERSION")
+    return release_version()
+
+
 def image_steps(
     publisher: Publisher, context: Path, pins: Mapping[str, str]
 ) -> dict[str, Callable[[], str]]:
@@ -488,13 +631,7 @@ def image_steps(
         PLATFORM.name: partial(publisher.platform, context),
         REPO_INTELLIGENCE.name: partial(publisher.built, REPO_INTELLIGENCE, context, release),
         COLLECTOR.name: partial(
-            publisher.built,
-            COLLECTOR,
-            context,
-            base_image_version(
-                (context / COLLECTOR.dockerfile).read_text(encoding="utf-8"),
-                "opentelemetry-collector-contrib",
-            ),
+            publisher.built, COLLECTOR, context, image_version(COLLECTOR, context)
         ),
         TLS_SIDECAR.name: partial(publisher.built, TLS_SIDECAR, context, release),
         EKS_DEPLOYER.name: partial(publisher.built, EKS_DEPLOYER, context, release),
@@ -507,18 +644,15 @@ def image_steps(
     for spec in RUNTIME_IMAGES.values():
         steps[spec.name] = partial(publisher.built, spec, context, release)
     steps[AGENT_SERVER.name] = partial(publisher.built, AGENT_SERVER, context, release)
-    steps[OPA.name] = partial(
-        publisher.built,
-        OPA,
-        context,
-        pinned_version((context / OPA.dockerfile).read_text(encoding="utf-8"), "OPA_VERSION"),
-    )
-    mirrors = {mirror.name: mirror for mirror in release_mirrors(pins)}
+    steps[OPA.name] = partial(publisher.built, OPA, context, image_version(OPA, context))
+    problems = image_mode_problems(pins, context)
+    if problems:
+        raise PublishError(" ".join(problems))
     for name, (spec, _) in IMAGE_COMPONENTS.items():
-        steps[name] = (
-            partial(publisher.mirror, mirrors[name])
-            if name in mirrors
-            else partial(publisher.built, spec, context, release)
+        steps[name] = partial(publisher.built, spec, context, release)
+    for name, key in MIRRORED_IMAGES.items():
+        steps[name] = partial(
+            publisher.mirror, pinned(name, pins[key], "docker/al2023/versions.env")
         )
     return steps
 
@@ -532,8 +666,8 @@ FINALIZE_STAGE = "finalize"
 PUBLISH_GROUPS = {
     "langfuse-web": ("langfuse-web",),
     "langfuse-worker": ("langfuse-worker",),
-    "scanners": ("trivy", "repo-intelligence"),
-    "platform": ("platform", "eks-deployer", "opa"),
+    "scanners": ("trivy", "osv-scanner", "repo-intelligence"),
+    "platform": ("platform", "eks-deployer", "opa", "agent-sandbox-controller"),
     "sandbox": ("openhands-agent-server", "agent-server-jvm", "agent-server-go"),
     "checks": ("checks-python", "checks-node", "checks-jvm", "checks-go"),
     "services": ("litellm", "semgrep", "clickhouse"),
@@ -545,147 +679,76 @@ PUBLISH_GROUPS = {
         "tls-sidecar",
     ),
 }
+# Every image the publish run pushes is signed, and a release run tags each one it builds
+# `release-{version}-{hash}-{arch}` and attaches its provenance. The base and the CIS scanner are
+# build tools a later run reuses by content hash, as are the Go components, so they are signed
+# without provenance.
+SIGNED_IMAGES = frozenset(
+    {name for names in PUBLISH_GROUPS.values() for name in names}
+    | SIGNED_CATALOG
+    | {"al2023-base", "al2023-openscap", "go-components"}
+)
 
 
 def publish(
-    publisher: Publisher, root: Path = REPO_ROOT, only: Collection[str] | None = None
+    publisher: Publisher,
+    root: Path = REPO_ROOT,
+    only: Collection[str] | None = None,
+    jobs: str = "1",
 ) -> list[str]:
-    """Push every image, or the images `only` names, whose tag is not yet in its repository."""
+    """Push every image, or the images `only` names, whose tag is not yet in its repository.
+
+    With `jobs` other than 1, the builds run in parallel as `scripts.build_capacity` admits them.
+    """
     pins = base_versions.load(root / "docker" / "al2023" / "versions.env")
     with build_context(root) as context:
         steps = image_steps(publisher, context, pins)
         unknown = sorted(set(only or ()) - set(steps))
         if unknown:
             raise PublishError(f"no image is named {', '.join(unknown)}")
-        return [step() for name, step in steps.items() if only is None or name in only]
+        selected = [(name, step) for name, step in steps.items() if only is None or name in only]
+        if jobs.strip() == "1" or len(selected) < 2:
+            return [step() for _, step in selected]
+        return _publish_parallel(publisher, context, pins, selected, jobs)
 
 
-class Signer:
-    """Sign catalog images with notation and the AWS Signer plugin inside the builder image."""
+def _publish_parallel(
+    publisher: Publisher,
+    context: Path,
+    pins: Mapping[str, str],
+    selected: list[tuple[str, Callable[[], str]]],
+    jobs: str,
+) -> list[str]:
+    """Run the steps through a capacity gate, stopping new builds after the first failure."""
+    from concurrent.futures import ThreadPoolExecutor
 
-    def __init__(self, session, ecr, registry: str, profile_arn: str, arch: str, run=None) -> None:
-        self.session = session
-        self.ecr = ecr
-        self.registry = registry
-        self.profile_arn = profile_arn
-        self.arch = arch
-        self.run = run or process.run
-
-    def _notation(self, builder: str, workdir: Path, *args: str) -> process.CompletedProcess:
-        credentials = self.session.get_credentials().get_frozen_credentials()
-        environment = {
-            "AWS_ACCESS_KEY_ID": credentials.access_key,
-            "AWS_SECRET_ACCESS_KEY": credentials.secret_key,
-            "AWS_SESSION_TOKEN": credentials.token or "",
-            "AWS_REGION": self.session.region_name,
-            "AWS_USE_FIPS_ENDPOINT": "false",
-            "DOCKER_CONFIG": "/auth",
-        }
-        env_file = workdir / "notation.env"
-        env_file.write_text("".join(f"{k}={v}\n" for k, v in environment.items()))
-        env_file.chmod(0o600)
-        return self.run(
-            [
-                "docker",
-                "run",
-                "--rm",
-                "--platform",
-                PLATFORMS[self.arch],
-                "--env-file",
-                str(env_file),
-                "--volume",
-                f"{workdir / 'auth'}:/auth:ro",
-                "--entrypoint",
-                "notation",
-                builder,
-                *args,
-            ],
-            timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
+    probe_image = pins["AL2023_IMAGE"]
+    if publisher.base is not None:
+        probe_image = publisher.base.reference(context)
+        publisher.base.go_components(context)
+    failed = threading.Event()
+    with build_capacity.probe(probe_image) as read:
+        gate = build_capacity.Gate(
+            read, build_capacity.job_limit(jobs, read()), arch=publisher.arch
         )
+        print(f"{publisher.log} building up to {gate.limit} images at once")
 
-    @contextmanager
-    def _workdir(self) -> Iterator[Path]:
-        """Yield a directory holding the registry credentials notation reads."""
-        from services.orchestration.gates.registry_auth import ecr_token
-        from services.orchestration.gates.registry_mirrors import auth_document
+        def run_step(name: str, step: Callable[[], str]) -> str:
+            if failed.is_set():
+                raise PublishError(f"{name} was not built, because an earlier build failed")
+            try:
+                return step()
+            except BaseException:
+                failed.set()
+                raise
 
-        account, region = self.registry.split(".", 1)[0], self.session.region_name
-        with tempfile.TemporaryDirectory(prefix="notation-") as directory:
-            workdir = Path(directory)
-            (workdir / "auth").mkdir(mode=0o700)
-            config = workdir / "auth" / "config.json"
-            config.write_text(auth_document({self.registry: ecr_token(account, region)}))
-            config.chmod(0o644)
-            yield workdir
-
-    def _carries_signature(self, builder: str, workdir: Path, reference: str) -> bool:
-        listed = self._notation(builder, workdir, "list", reference)
-        if listed.returncode != 0:
-            raise PublishError(f"notation could not list {reference}: {listed.stderr}")
-        return "application/vnd.cncf.notary.signature" in listed.stdout
-
-    def signed(self, reference: str, builder: str) -> bool:
-        """Return whether the reference carries a notation signature."""
-        with self._workdir() as workdir:
-            return self._carries_signature(builder, workdir, reference)
-
-    def sign(
-        self, references: list[str], builder: str, catalog: Collection[str] = SIGNED_CATALOG
-    ) -> list[str]:
-        """Sign each catalog reference that carries no signature yet, returning those it signed."""
-        signed = []
-        with self._workdir() as workdir:
-            for reference in references:
-                if image_name(reference) not in catalog:
-                    continue
-                if self._carries_signature(builder, workdir, reference):
-                    print(f"{LOG} {reference} is already signed")
-                    continue
-                print(f"{LOG} signing {reference}")
-                result = self._notation(
-                    builder,
-                    workdir,
-                    "sign",
-                    "--plugin",
-                    SIGNER_PLUGIN,
-                    "--id",
-                    self.profile_arn,
-                    reference,
-                )
-                if result.returncode != 0:
-                    raise PublishError(f"notation could not sign {reference}: {result.stderr}")
-                signed.append(reference)
-        return signed
-
-
-def signing_profile(explicit: str) -> str:
-    """Return the profile to sign with, from the flag, IMAGE_SIGNING_PROFILE_ARN, or the root."""
-    import os
-
-    from scripts.temporal_certs import COMPOSITION_ROOT
-
-    if explicit or os.environ.get("IMAGE_SIGNING_PROFILE_ARN"):
-        return explicit or os.environ["IMAGE_SIGNING_PROFILE_ARN"]
-    try:
-        result = process.run(
-            [
-                "terraform",
-                f"-chdir={COMPOSITION_ROOT}",
-                "output",
-                "-json",
-                "image_signing_profile_arn",
-            ],
-            timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        return ""
-    if result.returncode != 0:
-        return ""
-    return json.loads(result.stdout or "null") or ""
+        publisher.gate = gate
+        try:
+            with gate.sampling(), ThreadPoolExecutor(gate.limit) as pool:
+                futures = [pool.submit(run_step, name, step) for name, step in selected]
+                return [future.result() for future in futures]
+        finally:
+            publisher.gate = None
 
 
 def build_locally(
@@ -697,13 +760,24 @@ def build_locally(
     """Build each (spec, image, build args) into the local image store with the publish command.
 
     The build context, the hardened base, and the build command are the ones a publish uses, so a
-    cluster that runs these images runs what the registry would receive.
+    cluster that runs these images runs what the registry would receive. Every image passes the
+    capacity check before the first one builds.
     """
     from scripts.al2023_base import Base
 
     run = run or process.run
     base = Base(arch, run)
     with build_context(root) as context:
+        for spec, _, _ in images:
+            build_capacity.refuse_unless_fits(
+                spec.name,
+                partial(base.reference, context),
+                build_capacity.dockerfile_digest(
+                    (context / spec.dockerfile).read_text(encoding="utf-8")
+                ),
+                image_mode(context, spec.name),
+                arch,
+            )
         for spec, image, build_args in images:
             dockerfile = (context / spec.dockerfile).read_text(encoding="utf-8")
             arguments = {**base.build_args(context, dockerfile), **build_args}
@@ -741,8 +815,28 @@ def tfvars(references: list[str]) -> dict[str, object]:
     return values
 
 
+def built_locally(image: str) -> bool:
+    with Docker(timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS) as docker:
+        return docker.image(image) is not None
+
+
+def local_image_id(image: str) -> str:
+    """Return the ID of an image the local image store holds, the digest of its index."""
+    with Docker(timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS) as docker:
+        inspected = docker.image(image)
+    if inspected is None:
+        raise DockerError(f"the local image store holds no {image}", 404)
+    return str(inspected["Id"])
+
+
+LOCAL_REGISTRY_HOSTS = frozenset({"localhost", "127.0.0.1"})
+
+
 def registry_digest(image: str, run=None) -> str:
     """Return the digest a registry holds for `image`, the sha256 of its raw manifest."""
+    registry, _, reference = image.partition("/")
+    if registry.partition(":")[0] in LOCAL_REGISTRY_HOSTS:
+        return local_registry_digest(registry, reference)
     run = run or process.run
     raw = run(
         ["docker", "buildx", "imagetools", "inspect", "--raw", image],
@@ -751,6 +845,33 @@ def registry_digest(image: str, run=None) -> str:
         check=True,
     ).stdout
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
+def local_registry_digest(
+    registry: str, reference: str, get: Callable[..., Any] | None = None
+) -> str:
+    """Return the digest the local registry holds for `repository:tag`.
+
+    buildx reaches a localhost registry over plain HTTP, and the local registry serves TLS only,
+    so the digest is read over HTTPS verified against the local CA.
+    """
+    import ssl
+
+    import httpx
+    from services.integration.image_resolution import MANIFEST_TYPES
+
+    from scripts.local_tls import ca_file
+
+    repository, _, tag = reference.rpartition(":")
+    get = get or httpx.head
+    response = get(
+        f"https://{registry}/v2/{repository}/manifests/{tag}",
+        headers={"Accept": ", ".join(MANIFEST_TYPES)},
+        verify=ssl.create_default_context(cafile=str(ca_file())),
+        timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return str(response.headers["Docker-Content-Digest"])
 
 
 def push_locally(
@@ -810,6 +931,29 @@ def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
+def _run_attempt() -> int:
+    return int(os.environ.get("GITHUB_RUN_ATTEMPT") or "1")
+
+
+def release_record(released: list[str]) -> dict[str, object]:
+    """Describe the release references this attempt of the workflow run pushed or accepted."""
+    return {
+        "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+        "attempt": _run_attempt(),
+        "pushed": released,
+    }
+
+
+def earlier_releases(directory: Path, run_id: str, attempt: int) -> frozenset[str]:
+    """Return the release references earlier attempts of workflow run `run_id` recorded."""
+    found: set[str] = set()
+    for path in sorted(directory.rglob("*.json")):
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if str(record["run_id"]) == run_id and int(record["attempt"]) < attempt:
+            found.update(record["pushed"])
+    return frozenset(found)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name-prefix", default="agentic-platform", help="Repository prefix.")
@@ -867,10 +1011,38 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--group", choices=sorted(PUBLISH_GROUPS), help="The group to publish.")
     parser.add_argument(
+        "--jobs",
+        default=os.environ.get("PUBLISH_BUILD_JOBS", "auto"),
+        help="Most image builds at once, a number or auto, from PUBLISH_BUILD_JOBS by default.",
+    )
+    parser.add_argument(
         "--partial", type=Path, default=None, help="Where a group writes its references."
     )
     parser.add_argument(
         "--partials", type=Path, default=None, help="The directory finalize reads partials from."
+    )
+    parser.add_argument(
+        "--release",
+        action="store_true",
+        help=(
+            "Build and push every catalog image under a release- tag for provenance signing, and "
+            "fail on a release tag this workflow run did not push."
+        ),
+    )
+    parser.add_argument(
+        "--release-record",
+        type=Path,
+        default=None,
+        help="Where to write the release references this run pushed, the provenance input.",
+    )
+    parser.add_argument(
+        "--earlier-records",
+        type=Path,
+        default=None,
+        help=(
+            "The directory of release records earlier attempts of this workflow run wrote, read "
+            "when GITHUB_RUN_ATTEMPT is above 1."
+        ),
     )
     args = parser.parse_args(argv)
     if args.stage == GROUP_STAGE and (args.group is None or args.partial is None):
@@ -903,7 +1075,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.stage == BASE_STAGE:
         from scripts.al2023_base import Base
 
-        _docker_login(ecr, registry)
         with build_context(REPO_ROOT) as context:
             Base(args.arch, evidence=args.cis_evidence).share(
                 context, ecr, registry, args.name_prefix
@@ -911,10 +1082,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.stage == FINALIZE_STAGE:
         try:
-            references, pushed = merge_partials(args.partials)
+            references, pushed, released = merge_partials(args.partials)
         except PublishError as exc:
             print(f"{LOG} {exc}")
             return 1
+        if args.release_record is not None:
+            write_json(args.release_record, release_record(released))
         return _finish(args, session, ecr, registry, profile, references, pushed)
 
     from services.integration.image_exceptions import platform_exceptions
@@ -929,21 +1102,46 @@ def main(argv: list[str] | None = None) -> int:
         exceptions=platform_exceptions(settings, args.exceptions),
     )
     base = Base(args.arch, evidence=args.cis_evidence, record_base=args.stage == ALL)
-    publisher = Publisher(ecr, registry, args.name_prefix, args.arch, scanner, base=base)
+    recorded = frozenset()
+    if args.earlier_records is not None and _run_attempt() > 1:
+        recorded = earlier_releases(
+            args.earlier_records, os.environ.get("GITHUB_RUN_ID", ""), _run_attempt()
+        )
+    publisher = Publisher(
+        ecr,
+        registry,
+        args.name_prefix,
+        args.arch,
+        scanner,
+        base=base,
+        release=args.release,
+        recorded=recorded,
+    )
     only = PUBLISH_GROUPS[args.group] if args.stage == GROUP_STAGE else None
+    build_capacity.bound_build_cache(LOG)
     try:
         if args.stage == GROUP_STAGE:
-            publisher._login()
             with build_context(REPO_ROOT) as context:
-                base.seed(context, registry, args.name_prefix)
-        references = publish(publisher, only=only)
+                base.seed(context, ecr, registry, args.name_prefix)
+        references = publish(publisher, only=only, jobs=args.jobs)
     except PublishError as exc:
         print(f"{LOG} {exc}")
         return 1
+    except build_capacity.CapacityError as exc:
+        print(exc)
+        return 1
+    finally:
+        if args.release_record is not None:
+            write_json(args.release_record, release_record(publisher.released))
     if args.stage == GROUP_STAGE:
         write_json(
             args.partial,
-            {"references": references, "pushed": publisher.pushed, "refused": publisher.refused},
+            {
+                "references": references,
+                "pushed": publisher.pushed,
+                "released": publisher.released,
+                "refused": publisher.refused,
+            },
         )
         print(f"{LOG} wrote {args.partial}")
     if publisher.refused:
@@ -960,30 +1158,37 @@ def main(argv: list[str] | None = None) -> int:
     return _finish(args, session, ecr, registry, profile, references, publisher.pushed)
 
 
-def merge_partials(directory: Path) -> tuple[list[str], list[str]]:
-    """Merge the references every group wrote, refusing a refusal or a group that is missing."""
+def merge_partials(directory: Path) -> tuple[list[str], list[str], list[str]]:
+    """Merge the references, pushes, and release references every group wrote.
+
+    A refusal or a group that is missing stops the merge.
+    """
     references: list[str] = []
     pushed: list[str] = []
+    released: list[str] = []
     for path in sorted(directory.rglob("*.json")):
         partial_run = json.loads(path.read_text(encoding="utf-8"))
         if partial_run["refused"]:
             raise PublishError(f"{path.name} refused {', '.join(partial_run['refused'])}")
         references += partial_run["references"]
         pushed += partial_run["pushed"]
+        released += partial_run["released"]
     expected = {name for names in PUBLISH_GROUPS.values() for name in names}
     missing = sorted(expected - {image_name(reference) for reference in references})
     if missing:
         raise PublishError(f"no group published {', '.join(missing)}")
-    return references, pushed
+    return references, pushed, released
 
 
 def _finish(args, session, ecr, registry, profile, references, pushed) -> int:
     """Sign the catalog images, then write the references and the manifest."""
     try:
         if profile:
-            _docker_login(ecr, registry)
             builder = next(r for r in references if image_name(r) == BUILDAH.name)
-            Signer(session, ecr, registry, profile, args.arch).sign(references, builder)
+            from scripts.al2023_base import Base
+
+            bases = Base(args.arch).shared_references(REPO_ROOT, ecr, registry, args.name_prefix)
+            Signer(session, ecr, registry, profile, args.arch).sign([*references, *bases], builder)
         else:
             print(f"{LOG} --unsigned, so the catalog images are not signed")
     except PublishError as exc:

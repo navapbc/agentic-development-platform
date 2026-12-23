@@ -1,12 +1,20 @@
-"""Idempotent per-instance Jira linkback comment for an opened draft pull request."""
+"""Idempotent per-instance Jira linkback comment for an opened pull request."""
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 from typing import Any, Protocol
 
-from services.integration.jira.render import Block, heading, link, paragraph, render, text
+from services.integration.jira.render import (
+    CLOUD,
+    Block,
+    heading,
+    link,
+    paragraph,
+    render_markdown,
+    render_wiki,
+    text,
+)
 from services.integration.jira.writes import APPLIED, SKIPPED, WriteResult
 
 LINKBACK_KIND = "pr_link"
@@ -22,16 +30,16 @@ class LinkbackClient(Protocol):
 
 def build_linkback_document(*, pr_url: str, pr_title: str, repo: str, branch: str) -> list[Block]:
     return [
-        heading("Draft pull request opened"),
+        heading("Pull request opened"),
         paragraph(link(pr_title, pr_url), text(f" on {repo}@{branch} ({pr_url})")),
     ]
 
 
 def render_linkback(document: list[Block], *, source: str) -> str:
-    rendered = render(document, source)
-    if isinstance(rendered, str):
-        return rendered
-    return json.dumps(rendered, separators=(",", ":"), sort_keys=True)
+    """Render Markdown for Cloud, whose comment codec converts it to ADF, and wiki markup for DC."""
+    if source.strip().lower() == CLOUD:
+        return render_markdown(document)
+    return render_wiki(document)
 
 
 def _comment_mentions_url(body: str, url: str) -> bool:

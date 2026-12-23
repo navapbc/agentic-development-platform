@@ -1,5 +1,24 @@
 name: agentic-dev-platform
 
+# Every service serves TLS with a certificate the local CA issued, which inv local-up writes under
+# local-tls in the state directory, one directory per service with the CA and that service's
+# certificates alone. A mount fails while its directory is missing, so the stack does not start
+# without them. Clients verify each service against the CA in local-tls/ca.
+x-local-ca: &local-ca
+  type: bind
+  source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/ca
+  target: /etc/agentic-local-ca
+  read_only: true
+  bind:
+    create_host_path: false
+
+# The platform image's entrypoint trusts PLATFORM_CA_FILE beside the system roots. A command run
+# with another entrypoint, such as inv db-reset, still verifies Postgres and Temporal.
+x-local-trust: &local-trust
+  PLATFORM_CA_FILE: /etc/agentic-local-ca/ca.pem
+  PGSSLROOTCERT: /etc/agentic-local-ca/ca.pem
+  TEMPORAL_TLS_CA: /etc/agentic-local-ca/ca.pem
+
 x-python-service: &python-service
   build:
     context: .
@@ -7,17 +26,16 @@ x-python-service: &python-service
     args:
       - AGENT_BUILD_ID=${AGENT_BUILD_ID:-0.3.0}
       - AL2023_IMAGE
-  env_file: [.env]
+  env_file: [config/local/platform.env]
+  environment: *local-trust
+  volumes: [*local-ca]
   restart: unless-stopped
 
-# The repository intelligence services receive only these settings and the registry, tenant bundle,
-# and checkout mounts that inv repos-compose writes to compose.repositories.yaml. They never receive
-# .env or the whole config/local directory.
+# The repository intelligence services receive only these settings and the TENANTS list, tenant
+# bundle, and checkout mounts that inv repos-compose writes to compose.repositories.yaml. They never
+# receive config/local/platform.env or the whole config/local directory.
 x-repo-intelligence-env: &repo-intelligence-env
-  ENVIRONMENT: ${ENVIRONMENT:-local}
   LOG_LEVEL: ${LOG_LEVEL:-INFO}
-  TENANT: ${TENANT:-}
-  TENANTS: ${TENANTS:-}
   TENANT_CONFIG_REFRESH_SECONDS: ${TENANT_CONFIG_REFRESH_SECONDS:-60}
   REPOSITORY_ROOT: ${REPOSITORY_ROOT:-/repos}
 
@@ -25,15 +43,44 @@ services:
   postgres:
     image: public.ecr.aws/docker/library/postgres:16-alpine@sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685
     restart: unless-stopped
+    # The server reads its key only when the postgres user owns it, so the entrypoint copies it
+    # there before it drops to that user. pg_hba.conf refuses every TCP connection without TLS.
+    entrypoint:
+      - sh
+      - -c
+      - install -m 0600 -o postgres -g postgres /etc/local-tls/postgres-key.pem /var/run/postgresql/server-key.pem && exec docker-entrypoint.sh "$$@"
+      - --
+    # Temporal, Langfuse, LiteLLM, and each platform and tenant login hold their own pools.
+    command:
+      - postgres
+      - -c
+      - max_connections=300
+      - -c
+      - ssl=on
+      - -c
+      - ssl_min_protocol_version=TLSv1.2
+      - -c
+      - ssl_cert_file=/etc/local-tls/postgres.pem
+      - -c
+      - ssl_key_file=/var/run/postgresql/server-key.pem
+      - -c
+      - hba_file=/etc/postgresql/pg_hba.conf
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-platform}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-locally}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run uv run python -m scripts.local_secrets}
       POSTGRES_DB: ${POSTGRES_DB:-agent_platform}
       POSTGRES_MULTIPLE_DATABASES: agent_platform,temporal,temporal_visibility,langfuse,litellm
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./database/init/00-create-multiple-databases.sh:/docker-entrypoint-initdb.d/00-create-multiple-databases.sh:ro
-    ports: ["${POSTGRES_HOST_PORT:-5432}:5432"]
+      - ./database/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/postgres
+        target: /etc/local-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    ports: ["127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-platform} -d agent_platform"]
       interval: 10s
@@ -55,14 +102,51 @@ services:
       DB_PORT: 5432
       POSTGRES_SEEDS: postgres
       POSTGRES_USER: ${POSTGRES_USER:-platform}
-      POSTGRES_PWD: ${POSTGRES_PASSWORD:-change-me-locally}
+      POSTGRES_PWD: ${POSTGRES_PASSWORD:?run uv run python -m scripts.local_secrets}
       DBNAME: temporal
       VISIBILITY_DBNAME: temporal_visibility
       BIND_ON_IP: 0.0.0.0
       DYNAMIC_CONFIG_FILE_PATH: /etc/temporal/dynamicconfig.yaml
+      AGENTIC_AUTH_KUBECONFIG: /etc/temporal/token-review/kubeconfig
+      LOCAL_IDENTITY_ISSUER_KEY: ${LOCAL_IDENTITY_ISSUER_KEY:?run uv run python -m scripts.local_secrets}
+      SQL_TLS_ENABLED: "true"
+      SQL_CA: /etc/temporal/tls/ca.pem
+      SQL_HOST_VERIFICATION: "true"
+      SQL_HOST_NAME: postgres
+      # The platform template gives the frontend listener its own client authentication setting,
+      # as the deployed server's start script does.
+      TEMPORAL_SERVER_CONFIG_FILE_PATH: /etc/temporal/platform-config.yaml
+      TEMPORAL_TLS_REQUIRE_CLIENT_AUTH: "true"
+      TEMPORAL_TLS_FRONTEND_REQUIRE_CLIENT_AUTH: "false"
+      TEMPORAL_TLS_SERVER_CA_CERT: /etc/temporal/tls/ca.pem
+      TEMPORAL_TLS_SERVER_CERT: /etc/temporal/tls/internode.pem
+      TEMPORAL_TLS_SERVER_KEY: /etc/temporal/tls/internode-key.pem
+      TEMPORAL_TLS_FRONTEND_CERT: /etc/temporal/tls/frontend.pem
+      TEMPORAL_TLS_FRONTEND_KEY: /etc/temporal/tls/frontend-key.pem
+      TEMPORAL_TLS_INTERNODE_SERVER_NAME: temporal
+      TEMPORAL_TLS_FRONTEND_SERVER_NAME: temporal
+      HEALTHPROBE_CA_FILE: /etc/temporal/tls/ca.pem
     volumes:
       - ./config/platform/temporal-dynamicconfig.yaml:/etc/temporal/dynamicconfig.yaml:ro
-    ports: ["${TEMPORAL_HOST_PORT:-7233}:7233"]
+      # python -m scripts.temporal_kubeconfig writes the kubeconfig of a service account that may
+      # only create tokenreviews in the Docker Desktop cluster.
+      - ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/temporal-token-review:/etc/temporal/token-review:ro
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/temporal
+        target: /etc/temporal/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthprobe", "https://127.0.0.1:7243/api/v1/system-info"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 15
+    # Only 7233, the frontend that authorizes every call, is published. The internal frontend on
+    # 7236 admits a caller that presents the internode certificate and stays on the Compose
+    # network.
+    ports: ["127.0.0.1:${TEMPORAL_HOST_PORT:-7233}:7233"]
 
   temporal-admin-tools:
     image: agentic-dev-platform-temporal-admin-tools:local
@@ -79,13 +163,42 @@ services:
       SQL_HOST: postgres
       SQL_PORT: 5432
       SQL_USER: ${POSTGRES_USER:-platform}
-      SQL_PASSWORD: ${POSTGRES_PASSWORD:-change-me-locally}
+      SQL_PASSWORD: ${POSTGRES_PASSWORD:?run uv run python -m scripts.local_secrets}
+      SQL_TLS: "true"
+      SQL_TLS_CA_FILE: /etc/temporal/tls/ca.pem
+      SQL_TLS_SERVER_NAME: postgres
       DBNAME: temporal
       VISIBILITY_DBNAME: temporal_visibility
-      TEMPORAL_ADDRESS: temporal:7233
-      DEFAULT_NAMESPACE: default
+      TEMPORAL_ADDRESS: temporal:7236
+      TEMPORAL_TLS_CA_FILE: /etc/temporal/tls/ca.pem
+      TEMPORAL_TLS_CLIENT_CERT_FILE: /etc/temporal/tls/internode.pem
+      TEMPORAL_TLS_CLIENT_KEY_FILE: /etc/temporal/tls/internode-key.pem
+      TEMPORAL_TLS_SERVER_NAME: temporal
+      PLATFORM_NAMESPACE: platform
+      TENANTS: ${TENANTS:-}
     volumes:
       - ./docker/temporal-admin-tools.sh:/usr/local/libexec/temporal-admin-tools.sh:ro
+      - &temporal-client-ca
+        type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/temporal/ca.pem
+        target: /etc/temporal/tls/ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - &temporal-client-certificate
+        type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/temporal/internode.pem
+        target: /etc/temporal/tls/internode.pem
+        read_only: true
+        bind:
+          create_host_path: false
+      - &temporal-client-key
+        type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/temporal/internode-key.pem
+        target: /etc/temporal/tls/internode-key.pem
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       postgres:
         condition: service_healthy
@@ -99,11 +212,28 @@ services:
     entrypoint: ["./ui-server", "--env", "docker", "start"]
     depends_on: [temporal]
     environment:
-      TEMPORAL_ADDRESS: temporal:7233
-      TEMPORAL_CORS_ORIGINS: http://localhost:3001
-    ports: ["3001:8080"]
+      TEMPORAL_ADDRESS: temporal:7236
+      TEMPORAL_CORS_ORIGINS: https://localhost:3001
+      TEMPORAL_TLS_CA: /etc/temporal/tls/ca.pem
+      TEMPORAL_TLS_CERT: /etc/temporal/tls/internode.pem
+      TEMPORAL_TLS_KEY: /etc/temporal/tls/internode-key.pem
+      TEMPORAL_TLS_SERVER_NAME: temporal
+      TEMPORAL_TLS_ENABLE_HOST_VERIFICATION: "true"
+      TEMPORAL_UI_SERVER_TLS_CERT: /etc/temporal-ui/tls/temporal-ui.pem
+      TEMPORAL_UI_SERVER_TLS_KEY: /etc/temporal-ui/tls/temporal-ui-key.pem
+    volumes:
+      - *temporal-client-ca
+      - *temporal-client-certificate
+      - *temporal-client-key
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/temporal-ui
+        target: /etc/temporal-ui/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    ports: ["127.0.0.1:3001:8080"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8080/"]
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "--cacert", "/etc/temporal-ui/tls/ca.pem", "https://127.0.0.1:8080/"]
       interval: 30s
       timeout: 10s
       start_period: 60s
@@ -112,14 +242,51 @@ services:
 
   db-migrate:
     <<: *python-service
-    command: ["alembic", "upgrade", "head"]
+    # After the migrations it creates the platform login of DATABASE_URL and each tenant's login
+    # role from the PGPASSWORD of config/local/tenants/<tenant>.env.
+    command: ["sh", "-c", "alembic upgrade head && python -m scripts.local_db_roles"]
     restart: "no"
     profiles: ["tasks"]
+    healthcheck:
+      disable: true
+    volumes:
+      - *local-ca
+      - ./config/local:/app/config/local:ro
     environment:
-      ALEMBIC_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-platform}:${POSTGRES_PASSWORD:-change-me-locally}@postgres:5432/agent_platform
+      <<: *local-trust
+      ALEMBIC_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-platform}:${POSTGRES_PASSWORD:?run uv run python -m scripts.local_secrets}@postgres:5432/agent_platform
       DB_MIGRATE_IN_CONTAINER: "1"
     depends_on:
       postgres:
+        condition: service_healthy
+      minio-tenant-users:
+        condition: service_completed_successfully
+
+  # Creates each tenant's MinIO user from the object store login of config/local/tenants/<tenant>.env,
+  # with a policy that admits only the tenant's prefix of the evidence and sandbox transfer buckets.
+  minio-tenant-users:
+    image: cgr.dev/chainguard/minio:latest@sha256:cfdf1bed85da055bc031883d0959f373c4dbe9f3cb120855dcdc13943cd6284b
+    entrypoint: ["sh", "/scripts/local_object_store_users.sh"]
+    restart: "no"
+    profiles: ["tasks"]
+    volumes:
+      - *local-ca
+      - ./config/local/tenants:/config/tenants:ro
+      - ./scripts/local_object_store_users.sh:/scripts/local_object_store_users.sh:ro
+    tmpfs:
+      - /work:mode=1777
+    environment:
+      TENANTS_DIR: /config/tenants
+      WORK_DIR: /work
+      MC_CONFIG_DIR: /work/mc
+      MINIO_URL: https://minio:9000
+      SSL_CERT_FILE: /etc/agentic-local-ca/ca.pem
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-locally}
+      EVIDENCE_OBJECT_STORE_BUCKET: ${EVIDENCE_OBJECT_STORE_BUCKET:-}
+      SANDBOX_TRANSFER_BUCKET: ${SANDBOX_TRANSFER_BUCKET:-}
+    depends_on:
+      minio:
         condition: service_healthy
 
   workflow-worker:
@@ -132,15 +299,57 @@ services:
       start_period: 180s
       retries: 3
     volumes:
+      - *local-ca
       - ./config/local:/app/config/local:ro
       - ./config/platform:/app/config/platform:ro
     environment:
+      <<: *local-trust
       WORKER_ROLE: workflow
       HEALTH_HEARTBEAT_FILE: /tmp/worker.heartbeat
-      REPO_INTELLIGENCE_URL: http://repo-intelligence:8120
-      COORDINATION_URL: http://coordination-service:8130
+      REPO_INTELLIGENCE_URL: https://repo-intelligence:8120
       EXECUTION_WORKSPACE_ROOT: /home/appuser/agent-workspaces
       AWS_USE_FIPS_ENDPOINT: ${AWS_USE_FIPS_ENDPOINT:-false}
+      TENANT_BROKER_URL: https://${K8S_COMPOSE_ADDRESS:-host.docker.internal}:8170
+      TENANT_BROKER_CA_FILE: /etc/agentic-local-ca/ca.pem
+      SLACK_PLATFORM_ACTION_KEY: ""
+    depends_on:
+      temporal:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # The management plane. Its registry lives in a volume, the AWS-only tenant resources are local
+  # stand-ins, and it creates each tenant's database role as the Postgres superuser with the
+  # PGPASSWORD of config/local/tenants/<tenant>.env. It reaches the tenant broker and the Slack
+  # posting service's management listener through the local cluster's load balancers and verifies
+  # both with the local CA.
+  tenant-admin:
+    <<: *python-service
+    command: ["python", "-m", "services.tenant_admin.worker"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "services.healthcheck", "heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    volumes:
+      - ./config/local:/app/config/local:ro
+      - ./config/platform:/app/config/platform:ro
+      - tenant-admin-registry:/home/appuser
+      - *local-ca
+    environment:
+      <<: *local-trust
+      HEALTH_HEARTBEAT_FILE: /tmp/worker.heartbeat
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-platform}:${POSTGRES_PASSWORD:?run uv run python -m scripts.local_secrets}@postgres:5432/agent_platform
+      TENANT_ADMIN_REGISTRY_ROOT: /home/appuser/registry
+      TENANT_BROKER_URL: https://${K8S_COMPOSE_ADDRESS:-host.docker.internal}:8170
+      TENANT_BROKER_CA_FILE: /etc/agentic-local-ca/ca.pem
+      SLACK_POSTING_URL: https://${K8S_COMPOSE_ADDRESS:-host.docker.internal}:8161
+      SLACK_POSTING_CA_FILE: /etc/agentic-local-ca/ca.pem
+      # Only the tenant broker holds these, as in AWS.
+      LITELLM_MASTER_KEY: ""
+      MODEL_KEY_DERIVATION_SECRET: ""
+      REGISTRY_BOT_TOKEN: ""
     depends_on:
       temporal:
         condition: service_healthy
@@ -152,22 +361,10 @@ services:
     command: ["python", "-m", "scripts.schedules"]
     restart: "no"
     profiles: ["tasks"]
+    healthcheck:
+      disable: true
     depends_on:
       temporal:
-        condition: service_healthy
-
-  coordination-service:
-    <<: *python-service
-    command: ["python", "-m", "services.coordination.service"]
-    healthcheck:
-      test: ["CMD", "python", "-m", "services.healthcheck", "http", "8130"]
-      interval: 30s
-      timeout: 10s
-      start_period: 60s
-      retries: 3
-    ports: ["${COORDINATION_HOST_PORT:-8130}:8130"]
-    depends_on:
-      postgres:
         condition: service_healthy
 
   clickhouse:
@@ -184,8 +381,16 @@ services:
     volumes:
       - langfuse-clickhouse-data:/var/lib/clickhouse
       - langfuse-clickhouse-logs:/var/log/clickhouse-server
+      - ./observability/clickhouse/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/clickhouse
+        target: /etc/clickhouse-tls
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
-      test: wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1
+      # clickhouse-migrate connects to the native TLS port, which a fresh volume opens after HTTPS.
+      test: wget --no-verbose --tries=1 --spider --ca-certificate=/etc/clickhouse-tls/ca.pem https://127.0.0.1:8443/ping && bash -c '</dev/tcp/127.0.0.1/9440' || exit 1
       interval: 5s
       timeout: 5s
       retries: 10
@@ -196,6 +401,20 @@ services:
     image: public.ecr.aws/valkey/valkey:9.1.2-alpine@sha256:48332870af354a799964c0012ae1194a0bf2bf894eb508f945810596dc2d8d11
     command:
       - valkey-server
+      - --port
+      - "0"
+      - --tls-port
+      - "6379"
+      - --tls-cert-file
+      - /etc/valkey-tls/redis.pem
+      - --tls-key-file
+      - /etc/valkey-tls/redis-key.pem
+      - --tls-ca-cert-file
+      - /etc/valkey-tls/ca.pem
+      - --tls-auth-clients
+      - "no"
+      - --tls-protocols
+      - TLSv1.2 TLSv1.3
       - --rdb-version-check
       - relaxed
       - --maxmemory-policy
@@ -214,8 +433,14 @@ services:
       REDIS_AUTH: ${REDIS_AUTH:-change-me-locally}
     volumes:
       - langfuse-redis-data:/data
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/redis
+        target: /etc/valkey-tls
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
-      test: ["CMD-SHELL", "valkey-cli --no-auth-warning --user \"$$REDIS_USERNAME\" --pass \"$$REDIS_AUTH\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "valkey-cli --tls --cacert /etc/valkey-tls/ca.pem -h 127.0.0.1 --no-auth-warning --user \"$$REDIS_USERNAME\" --pass \"$$REDIS_AUTH\" ping | grep -q PONG"]
       interval: 3s
       timeout: 10s
       retries: 10
@@ -224,15 +449,36 @@ services:
   minio:
     image: cgr.dev/chainguard/minio:latest@sha256:cfdf1bed85da055bc031883d0959f373c4dbe9f3cb120855dcdc13943cd6284b
     entrypoint: sh
-    command: -c 'mkdir -p /data/langfuse /data/tempo /data/rebar-tickets && minio server --address ":9000" --console-address ":9001" /data'
+    command: -c 'mkdir -p /data/langfuse /data/tempo /data/rebar-tickets /data/sandbox-transfer && exec minio server --address ":9000" --console-address ":9001" --certs-dir /etc/minio-tls /data'
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-locally}
+      MC_HOST_local: https://localhost:9000
+      SSL_CERT_FILE: /etc/minio-tls/CAs/ca.pem
     ports:
-      - "9090:9000"
-      - "9091:9001"
+      - "127.0.0.1:9090:9000"
+      - "127.0.0.1:9091:9001"
     volumes:
       - langfuse-minio-data:/data
+      # MinIO reads its certificate and key by these names.
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/minio/minio.pem
+        target: /etc/minio-tls/public.crt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/minio/minio-key.pem
+        target: /etc/minio-tls/private.key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/minio/ca.pem
+        target: /etc/minio-tls/CAs/ca.pem
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: ["CMD", "mc", "ready", "local"]
       interval: 5s
@@ -263,39 +509,75 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+      clickhouse-migrate:
+        condition: service_completed_successfully
+    volumes: [*local-ca]
     environment: &langfuse-env
-      HOSTNAME: 0.0.0.0
-      DATABASE_URL: postgresql://${POSTGRES_USER:-platform}:${POSTGRES_PASSWORD:-change-me-locally}@postgres:5432/langfuse
+      # Each Langfuse server listens on loopback. The worker's port serves only its health check,
+      # and langfuse-web-tls serves the web's port over TLS.
+      HOSTNAME: 127.0.0.1
+      # Node adds NODE_EXTRA_CA_CERTS to its roots. Prisma and golang-migrate verify against
+      # SSL_CERT_FILE, and Prisma verifies the server name with sslaccept=strict.
+      NODE_EXTRA_CA_CERTS: /etc/agentic-local-ca/ca.pem
+      SSL_CERT_FILE: /etc/agentic-local-ca/ca.pem
+      DATABASE_URL: postgresql://${POSTGRES_USER:-platform}:${POSTGRES_PASSWORD:?run uv run python -m scripts.local_secrets}@postgres:5432/langfuse?sslmode=require&sslaccept=strict
       SALT: ${LANGFUSE_SALT:-change-me-locally}
       ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
       TELEMETRY_ENABLED: "false"
-      NEXTAUTH_URL: http://localhost:3000
+      NEXTAUTH_URL: https://localhost:${LANGFUSE_WEB_HOST_PORT:-3000}
       NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:-change-me-locally}
-      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
-      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9440
+      CLICKHOUSE_URL: https://clickhouse:8443
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change-me-locally}
       CLICKHOUSE_CLUSTER_ENABLED: "false"
+      # The Langfuse web entrypoint migrates ClickHouse without verifying its certificate, so
+      # clickhouse-migrate runs the same migrations with verification instead.
+      LANGFUSE_AUTO_CLICKHOUSE_MIGRATION_DISABLED: "true"
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_TLS_ENABLED: "true"
+      REDIS_TLS_CA_PATH: /etc/agentic-local-ca/ca.pem
       REDIS_USERNAME: ${REDIS_USERNAME:-langfuse}
       REDIS_AUTH: ${REDIS_AUTH:-change-me-locally}
       LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
       LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
-      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: https://minio:9000
       LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
       LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-change-me-locally}
       LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
       LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
       LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
       LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
-      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+      LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: https://minio:9000
       LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minio}
       LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-change-me-locally}
       LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
       LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
     restart: unless-stopped
 
+  # Runs the Langfuse ClickHouse migrations with certificate verification before the web and
+  # worker start, from the image langfuse-web builds or pulls.
+  clickhouse-migrate:
+    image: agentic-dev-platform-langfuse-web:local
+    pull_policy: never
+    entrypoint: ["sh", "-c"]
+    command:
+      - cd /app/packages/shared && exec migrate -source file://clickhouse/migrations/unclustered -database "clickhouse://clickhouse:9440?username=$${CLICKHOUSE_USER}&password=$${CLICKHOUSE_PASSWORD}&database=default&x-multi-statement=true&secure=true&x-migrations-table-engine=MergeTree" up
+    restart: "no"
+    healthcheck:
+      disable: true
+    volumes: [*local-ca]
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-change-me-locally}
+      SSL_CERT_FILE: /etc/agentic-local-ca/ca.pem
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+
+  # Next.js serves plain HTTP, so the web listens on loopback inside its network namespace and
+  # langfuse-web-tls, which shares it, serves TLS on the published port.
   langfuse-web:
     <<: *langfuse-service
     image: agentic-dev-platform-langfuse-web:local
@@ -304,15 +586,17 @@ services:
       dockerfile: docker/langfuse.Dockerfile
       args: [AL2023_IMAGE]
       target: langfuse-web
-    ports: ["${LANGFUSE_WEB_HOST_PORT:-3000}:3000"]
+    ports: ["127.0.0.1:${LANGFUSE_WEB_HOST_PORT:-3000}:3000"]
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/public/health"]
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3080/api/public/health"]
       interval: 30s
       timeout: 10s
       start_period: 120s
       retries: 3
     environment:
       <<: *langfuse-env
+      PORT: "3080"
+      NEXTAUTH_URL: https://localhost:${LANGFUSE_WEB_HOST_PORT:-3000}
       LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-local}
       LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-Local}
       LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-agentic-dev-platform}
@@ -323,6 +607,43 @@ services:
       LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-Local}
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-change-me-locally}
 
+  langfuse-web-tls:
+    image: agentic-dev-platform-tls-sidecar:local
+    build:
+      context: .
+      dockerfile: docker/tls-sidecar.Dockerfile
+      args: [AL2023_IMAGE]
+    network_mode: service:langfuse-web
+    command:
+      - proxy
+      - -listen
+      - :3000
+      - -upstream
+      - http://127.0.0.1:3080
+      - -cert-file
+      - /etc/local-tls/langfuse-web.pem
+      - -key-file
+      - /etc/local-tls/langfuse-web-key.pem
+    environment:
+      HEALTHPROBE_CA_FILE: /etc/local-tls/ca.pem
+    volumes:
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/langfuse-web
+        target: /etc/local-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthprobe", "https://127.0.0.1:3000/api/public/health"]
+      interval: 30s
+      timeout: 10s
+      start_period: 120s
+      retries: 3
+    depends_on:
+      langfuse-web:
+        condition: service_started
+    restart: unless-stopped
+
   otel-collector:
     build:
       context: .
@@ -332,30 +653,44 @@ services:
     volumes:
       - ./observability/otel/otel-collector-config.yaml:/etc/otel/config.yaml:ro
       - otel-logs:/var/lib/otelcol/logs
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/otel-collector
+        target: /etc/otel-tls
+        read_only: true
+        bind:
+          create_host_path: false
     ports:
-      - "${OTEL_GRPC_HOST_PORT:-4317}:4317"
-      - "${OTEL_HTTP_HOST_PORT:-4318}:4318"
-      - "${OTEL_METRICS_HOST_PORT:-8889}:8889"
+      - "127.0.0.1:${OTEL_GRPC_HOST_PORT:-4317}:4317"
+      - "127.0.0.1:${OTEL_HTTP_HOST_PORT:-4318}:4318"
+      - "127.0.0.1:${OTEL_METRICS_HOST_PORT:-8889}:8889"
     depends_on:
       - tempo
     restart: unless-stopped
 
   prometheus:
     image: docker.io/prom/prometheus:v3.14.0@sha256:5ce7540c3c00ef4ab0c9d2c995c6a5b9c421f44b4a115d97a2c7af3b1c21cbb0
-    command: ["--config.file=/etc/prometheus/prometheus.yaml"]
+    command: ["--config.file=/etc/prometheus/prometheus.yaml", "--web.config.file=/etc/prometheus/web.yaml"]
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:9090/-/healthy"]
+      test: ["CMD", "promtool", "check", "healthy", "--url=https://127.0.0.1:9090", "--http.config.file=/etc/prometheus/probe.yaml"]
       interval: 30s
       timeout: 10s
       start_period: 60s
       retries: 3
     volumes:
       - ./observability/prometheus/prometheus.yaml:/etc/prometheus/prometheus.yaml:ro
+      - ./observability/prometheus/web.yaml:/etc/prometheus/web.yaml:ro
+      - ./observability/prometheus/probe.yaml:/etc/prometheus/probe.yaml:ro
       - prometheus-data:/prometheus
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/prometheus
+        target: /etc/prometheus-tls
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       - otel-collector
     ports:
-      - "9092:9090"
+      - "127.0.0.1:9092:9090"
     restart: unless-stopped
 
   tempo:
@@ -366,20 +701,33 @@ services:
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minio}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-change-me-locally}
+      HEALTHPROBE_CA_FILE: /etc/tempo-tls/ca.pem
     volumes:
       - ./observability/tempo/tempo.yaml:/etc/tempo/tempo.yaml:ro
       - tempo-data:/var/tempo
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/tempo
+        target: /etc/tempo-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/healthprobe", "https://127.0.0.1:3200/ready"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
     depends_on:
       minio:
         condition: service_healthy
     ports:
-      - "3200:3200"
+      - "127.0.0.1:3200:3200"
     restart: unless-stopped
 
   grafana:
     image: docker.io/grafana/grafana:11.3.0@sha256:a0f881232a6fb71a0554a47d0fe2203b6888fe77f4cefb7ea62bed7eb54e13c3
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/api/health"]
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "--cacert", "/etc/grafana-tls/ca.pem", "https://127.0.0.1:3000/api/health"]
       interval: 30s
       timeout: 10s
       start_period: 60s
@@ -388,41 +736,61 @@ services:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
       GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_SERVER_PROTOCOL: https
+      GF_SERVER_CERT_FILE: /etc/grafana-tls/grafana.pem
+      GF_SERVER_CERT_KEY: /etc/grafana-tls/grafana-key.pem
+      GF_SERVER_ROOT_URL: https://localhost:3300/
     volumes:
       - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - grafana-data:/var/lib/grafana
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/grafana
+        target: /etc/grafana-tls
+        read_only: true
+        bind:
+          create_host_path: false
     depends_on:
       - tempo
     ports:
-      - "3300:3000"
+      - "127.0.0.1:3300:3000"
     restart: unless-stopped
 
   repo-intelligence:
     build:
       context: .
       dockerfile: docker/repo-intelligence.Dockerfile
-      args: [AL2023_IMAGE]
+      args: [AL2023_IMAGE, GO_COMPONENTS_IMAGE]
     environment:
       <<: *repo-intelligence-env
       REPO_INTELLIGENCE_CBM_BINARY: ${REPO_INTELLIGENCE_CBM_BINARY:-}
       REPO_INTELLIGENCE_TOKEN: ${REPO_INTELLIGENCE_TOKEN:-}
       REPO_INTELLIGENCE_TOKEN_KEY: ${REPO_INTELLIGENCE_TOKEN_KEY:-}
-    ports: ["8120:8120"]
+      SERVER_TLS: "true"
+      SERVER_TLS_CERTIFICATE_FILE: /etc/local-tls/repo-intelligence.pem
+      SERVER_TLS_KEY_FILE: /etc/local-tls/repo-intelligence-key.pem
+      SERVER_TLS_CA_FILE: /etc/local-tls/ca.pem
+    ports: ["127.0.0.1:8120:8120"]
     healthcheck:
-      test: ["CMD", "python", "-m", "services.healthcheck", "http", "8120"]
+      test: ["CMD", "python", "-m", "services.healthcheck", "http", "8120", "/health", "--tls"]
       interval: 30s
       timeout: 10s
       start_period: 120s
       retries: 3
     volumes:
       - repo-index-data:/app/repository_indexes
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/repo-intelligence
+        target: /etc/local-tls
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped
 
   repo-index-worker:
     build:
       context: .
       dockerfile: docker/repo-intelligence.Dockerfile
-      args: [AL2023_IMAGE]
+      args: [AL2023_IMAGE, GO_COMPONENTS_IMAGE]
     command: ["python", "-m", "services.repository_intelligence.indexing.worker"]
     healthcheck:
       test: ["CMD", "python", "-m", "services.healthcheck", "heartbeat", "/tmp/worker.heartbeat", "--max-age", "120"]
@@ -439,24 +807,42 @@ services:
       - repo-index-data:/app/repository_indexes
     restart: unless-stopped
 
-  # Local stand-in for ECR that gate pods pull the engine image from in image mode. It serves
-  # plain HTTP, so the pods pull with GATE_REGISTRY_TLS_VERIFY=false.
+  # Local stand-in for ECR that gate pods pull the engine image from in image mode. The pods verify
+  # its certificate against the local CA, which their litellm-ca ConfigMap holds.
   registry:
     image: public.ecr.aws/docker/library/registry:3.1.1@sha256:1be55279f18a2fe1a74edf2664cac61c1bea305b7b4642dab412e7affdcb3e33
     profiles: ["registry"]
-    ports: ["5001:5000"]
+    ports: ["127.0.0.1:5001:5000"]
+    environment:
+      REGISTRY_HTTP_TLS_CERTIFICATE: /etc/registry-tls/registry.pem
+      REGISTRY_HTTP_TLS_KEY: /etc/registry-tls/registry-key.pem
+      # The health check's wget verifies the registry against the CA.
+      SSL_CERT_FILE: /etc/registry-tls/ca.pem
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:5000/v2/"]
+      test: ["CMD", "wget", "-q", "--spider", "https://127.0.0.1:5000/v2/"]
       interval: 30s
       timeout: 10s
       start_period: 60s
       retries: 3
     volumes:
       - registry-data:/var/lib/registry
+      - type: bind
+        source: ${XDG_STATE_HOME:-~/.local/state}/agentic-dev-platform/local-tls/registry
+        target: /etc/registry-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+
+  mailpit:
+    image: docker.io/axllent/mailpit:v1.34.0@sha256:23a2ef85bc50853ab3093645d1d64679afd8887e89da5e48a88940c172591a4e
+    profiles: ["verify"]
+    ports: ["127.0.0.1:1025:1025", "127.0.0.1:8025:8025"]
     restart: unless-stopped
 
 volumes:
   postgres-data:
+  tenant-admin-registry:
   repo-index-data:
   langfuse-clickhouse-data:
   langfuse-clickhouse-logs:

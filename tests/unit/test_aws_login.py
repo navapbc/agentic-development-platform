@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 from scripts import aws_login
 from services.aws_credentials import expiry_report, watch_credentials
-from tests.support import hermetic_settings
+from tests.support import hermetic_settings, local_tenants
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=UTC)
 HELPER = Path(__file__).resolve().parents[2] / "deploy/kubernetes/local/aws/credential-process.py"
@@ -148,6 +148,35 @@ def test_the_secret_carries_the_record_in_the_configured_namespace() -> None:
     assert set(manifest["data"]) == {"credentials.json"}
 
 
+@pytest.mark.parametrize("stored", [{"Version": 1, "AccessKeyId": "AKIA"}, None])
+def test_the_stored_record_is_read_back_from_the_platform_namespace_secret(
+    monkeypatch: pytest.MonkeyPatch, stored
+) -> None:
+    from scripts import k8s_cluster
+
+    settings = hermetic_settings(k8s_namespace="ns")
+    secrets = {}
+    if stored:
+        secrets[(aws_login.CREDENTIALS_OBJECT, "ns")] = aws_login.secret_manifest(settings, stored)
+    reader = SimpleNamespace(get=lambda kind, name, namespace: secrets.get((name, namespace)))
+    monkeypatch.setattr(k8s_cluster, "cluster", lambda settings: reader)
+
+    assert aws_login.stored_record(settings) == stored
+
+
+def test_the_secret_reaches_only_the_platform_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_tenants(monkeypatch, tmp_path, "adp", "beta")
+    settings = hermetic_settings(k8s_namespace="ns")
+
+    assert aws_login.credential_namespaces(settings) == ["ns"]
+    assert aws_login.retired_credential_namespaces(settings) == [
+        "tenant-adp-review",
+        "tenant-beta-review",
+    ]
+
+
 @pytest.mark.parametrize(
     ("expiration", "renew", "words"),
     [
@@ -208,3 +237,28 @@ def test_the_pod_helper_gives_credentials_without_an_expiry_one(tmp_path: Path) 
     printed = _run_helper(tmp_path, {"Version": 1, "AccessKeyId": "A"})
 
     assert printed["Expiration"].endswith("Z")
+
+
+def test_a_login_writes_the_platform_secret_and_removes_retired_copies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local_tenants(monkeypatch, tmp_path, "adp")
+    settings = hermetic_settings(k8s_namespace="ns", k8s_context="ctx")
+    calls: list[tuple[list[str], str | None]] = []
+    monkeypatch.setattr(aws_login, "get_settings", lambda: settings)
+    monkeypatch.setattr(aws_login, "obtain", lambda settings, environ: {"Version": 1})
+    monkeypatch.setattr(
+        aws_login.process, "run", lambda argv, **kwargs: calls.append((argv, kwargs.get("input")))
+    )
+
+    assert aws_login.main([]) == 0
+
+    applied = json.loads(calls[0][1] or "{}")["items"]
+    assert [item["metadata"]["namespace"] for item in applied] == ["ns"]
+    assert calls[1][0][-5:] == [
+        "secret",
+        aws_login.CREDENTIALS_OBJECT,
+        "-n",
+        "tenant-adp-review",
+        "--ignore-not-found",
+    ]

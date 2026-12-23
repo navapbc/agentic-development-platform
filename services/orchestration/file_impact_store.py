@@ -14,7 +14,7 @@ from typing import Any
 
 
 class FileImpactStore:
-    """Read and write a run's predicted touch set keyed by ticket id."""
+    """Read and write a run's predicted touch set keyed by tenant and ticket id."""
 
     def __init__(self) -> None:
         self._engine: Any = None
@@ -28,14 +28,20 @@ class FileImpactStore:
 
     async def write(self, task_id: str, paths: Sequence[str], execution_id: str) -> None:
         from database.models.schema import run_file_impact
+        from scripts.config import get_settings
         from sqlalchemy.dialects.postgresql import insert
 
         values = list(dict.fromkeys(str(path) for path in paths if path))
         stmt = (
             insert(run_file_impact)
-            .values(task_id=task_id, execution_id=execution_id, paths=values)
+            .values(
+                tenant=get_settings().tenant,
+                task_id=task_id,
+                execution_id=execution_id,
+                paths=values,
+            )
             .on_conflict_do_update(
-                index_elements=[run_file_impact.c.task_id],
+                index_elements=[run_file_impact.c.tenant, run_file_impact.c.task_id],
                 set_={"execution_id": execution_id, "paths": values},
             )
         )
@@ -44,9 +50,13 @@ class FileImpactStore:
 
     async def read(self, task_id: str) -> tuple[str, ...]:
         from database.models.schema import run_file_impact
+        from scripts.config import get_settings
         from sqlalchemy import select
 
-        stmt = select(run_file_impact.c.paths).where(run_file_impact.c.task_id == task_id)
+        stmt = select(run_file_impact.c.paths).where(
+            run_file_impact.c.tenant == get_settings().tenant,
+            run_file_impact.c.task_id == task_id,
+        )
         async with self._get_engine().connect() as conn:
             row = (await conn.execute(stmt)).first()
         if row is None or not row.paths:

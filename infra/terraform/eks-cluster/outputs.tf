@@ -18,6 +18,11 @@ output "cluster_certificate_authority_data" {
   value       = local.enabled ? aws_eks_cluster.this[0].certificate_authority[0].data : ""
 }
 
+output "oidc_issuer_url" {
+  description = "Issuer of the pods' projected service account tokens, whose discovery document and signing keys are public, for a verifier outside the cluster such as the telemetry collector. Empty when disabled."
+  value       = local.enabled ? aws_eks_cluster.this[0].identity[0].oidc[0].issuer : ""
+}
+
 output "cluster_security_group_id" {
   description = "Security group EKS creates for the control plane and the nodes. A data store admits the pods through it."
   value       = local.enabled ? aws_eks_cluster.this[0].vpc_config[0].cluster_security_group_id : ""
@@ -36,6 +41,11 @@ output "vpc_id" {
 output "node_role_arn" {
   description = "Role of the managed nodes."
   value       = local.enabled ? aws_iam_role.node[0].arn : ""
+}
+
+output "node_group_arns" {
+  description = "ARN of each managed node group, keyed by platform and sandbox. Empty when disabled."
+  value       = { for key, group in aws_eks_node_group.this : key => group.arn }
 }
 
 output "pod_identity_role_arns" {

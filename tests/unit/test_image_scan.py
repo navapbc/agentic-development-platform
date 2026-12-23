@@ -8,8 +8,10 @@ from datetime import date
 from pathlib import Path
 
 from scripts import image_scan
+from scripts.docker_api import Completed
 from scripts.image_scan import Finding, ImageScanner
 from services.integration.image_policy import FindingException
+from tests.unit._docker_client_fake import FakeDocker
 
 DIGEST = "sha256:" + "a" * 64
 IMAGE = f"123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/semgrep:1@{DIGEST}"
@@ -34,23 +36,16 @@ class _Session:
         return self._client
 
 
-def _runner(commands: list[list[str]]):
-    def run(command, **_):
-        commands.append(command)
-        if command[:2] == ["docker", "run"]:
-            work = Path(command[command.index("--volume") + 1].split(":", 1)[0])
-            (work / "sbom.json").write_text(json.dumps({"components": [1]}))
-        return subprocess.CompletedProcess(command, 0, "", "")
-
-    return run
+def _write_sbom(**call):
+    work = next(Path(mount.source) for mount in call["mounts"] if mount.target == "/work")
+    (work / "sbom.json").write_text(json.dumps({"components": [1]}))
+    return Completed(0, "", "")
 
 
 def _scanner(vulnerabilities, exceptions=(), commands=None) -> ImageScanner:
+    docker = FakeDocker(commands if commands is not None else [], on_run=_write_sbom)
     scanner = ImageScanner(
-        _Session(_Client(vulnerabilities)),
-        "arm64",
-        exceptions=exceptions,
-        run=_runner(commands if commands is not None else []),
+        _Session(_Client(vulnerabilities)), "arm64", exceptions=exceptions, docker=docker
     )
     scanner._scanner = "scanner:1"
     return scanner
@@ -68,6 +63,30 @@ def test_a_high_or_critical_finding_blocks_and_a_medium_one_does_not() -> None:
     assert not result.passed
     assert result.blocking == (Finding("CVE-1", "critical"), Finding("CVE-2", "high"))
     assert "2 blocking finding(s)" in result.describe()
+
+
+def test_a_finding_no_source_has_scored_blocks_until_an_exception_accepts_it() -> None:
+    unscored = [
+        {"id": "CVE-1", "severity": "untriaged"},
+        {"id": "CVE-2"},
+        {"id": "CVE-4", "severity": "none"},
+        {"id": "RUSTSEC-5", "severity": "unknown"},
+        {"id": "IN-DOCKER-004", "severity": "info"},
+        {"id": "CVE-3", "severity": "informational"},
+    ]
+    exception = FindingException(IMAGE.replace(":1@", "@"), "CVE-1", "reason", date(2099, 1, 1))
+
+    blocked = _scanner(unscored).scan(IMAGE, [IMAGE])
+    accepted = _scanner(unscored[:1], [exception]).scan(IMAGE, [IMAGE])
+
+    assert blocked.blocking == (
+        Finding("CVE-1", "untriaged"),
+        Finding("CVE-2", ""),
+        Finding("CVE-4", "none"),
+        Finding("RUSTSEC-5", "unknown"),
+    )
+    assert accepted.passed
+    assert accepted.accepted == (Finding("CVE-1", "untriaged"),)
 
 
 def test_an_exception_for_the_digest_accepts_its_finding() -> None:
@@ -105,10 +124,12 @@ def test_a_refused_image_is_not_pushed_and_is_reported(monkeypatch) -> None:
     monkeypatch.setattr(publisher, "_docker_login", lambda ecr, registry: None)
     scanner = _scanner([{"id": "CVE-9", "severity": "high"}])
 
+    daemon = FakeDocker(commands, inspect=lambda image: {"Id": DIGEST})
+    daemon.present = lambda image: not image.startswith("r.example/") or daemon.built(image)
+    daemon.install(monkeypatch, publisher)
+
     def run(command, **kwargs):
         commands.append(command)
-        if command[:3] == ["docker", "image", "inspect"]:
-            return subprocess.CompletedProcess(command, 0, DIGEST + "\n", "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     pub = publisher.Publisher(_Ecr(), "r.example", "agentic-platform", "arm64", scanner, run)

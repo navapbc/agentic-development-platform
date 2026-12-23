@@ -6,7 +6,7 @@ import pytest
 import services.orchestration.gates.config as gates_config
 import services.orchestration.gates.registry as gates_registry
 from services.orchestration.gates.contract import (
-    PASS,
+    PASSED,
     REVIEW,
     GateContext,
     GateResult,
@@ -27,7 +27,7 @@ async def test_evaluate_gate_writes_one_evidence_record(monkeypatch):
         return GateResult(
             name="code-review",
             kind=REVIEW,
-            verdict=PASS,
+            verdict=PASSED,
             attestation_hash="sha256:code-review",
         )
 
@@ -48,17 +48,18 @@ async def test_evaluate_gate_writes_one_evidence_record(monkeypatch):
 
     result = await evaluate_gate(EvaluateGateRequest(gate="code-review", context=_context()))
 
-    assert result.verdict == PASS
+    assert result.verdict == PASSED
     assert len(persisted) == 1
     assert persisted[0].source_component == "gate:code-review"
     assert persisted[0].execution_id == "exec-1"
     assert persisted[0].content_hash == "sha256:code-review"
     assert persisted[0].metadata["gate"] == "code-review"
-    assert persisted[0].metadata["verdict"] == PASS
+    assert persisted[0].metadata["verdict"] == PASSED
 
 
 async def test_record_manifest_pins_the_gate_set(monkeypatch):
     import services.coordination.manifest as coordination_manifest
+    import services.integration.image_resolution as image_resolution
     import services.orchestration.gates.config as gates_config_mod
     import services.orchestration.temporal_activities.manifest as manifest_mod
     from services.orchestration.gates.config import parse_gates_config
@@ -73,11 +74,15 @@ async def test_record_manifest_pins_the_gate_set(monkeypatch):
     async def _fake_bundle():
         return "0.3.0"
 
+    async def _no_digests():
+        return {}
+
     async def _fake_models():
         return {"planning-model": "bedrock/claude-plan", "coding-model": "bedrock/claude-code"}
 
     monkeypatch.setattr(manifest_mod, "_resolve_bundle_version", _fake_bundle)
     monkeypatch.setattr(manifest_mod, "_resolve_models", _fake_models)
+    monkeypatch.setattr(image_resolution, "run_image_digests", _no_digests)
 
     recorded = []
 
@@ -182,3 +187,34 @@ async def test_evaluate_gate_retries_an_unavailable_scanner_instead_of_failing_c
         await evaluate_gate(EvaluateGateRequest(gate="semgrep", context=_context()))
 
     assert persisted == [], "an unavailable scanner has no verdict to record"
+
+
+async def test_evaluate_gate_raises_an_unavailable_model_path_instead_of_failing_closed(
+    monkeypatch,
+):
+    from services.orchestration.model_path import model_unavailable_error, model_unavailable_hop
+    from temporalio.exceptions import ApplicationError
+
+    async def unavailable(context: GateContext) -> GateResult:
+        raise model_unavailable_error("bedrock_path", "litellm returned 500")
+
+    registry = GateRegistry()
+    registry.register("code-review", lambda: gate_from_callable("code-review", REVIEW, unavailable))
+
+    monkeypatch.setattr(gates_config, "load_gates_config", lambda *a, **k: object())
+    monkeypatch.setattr(gates_registry, "registry_for_config", lambda config: registry)
+
+    persisted = []
+
+    class _FakeSink:
+        async def persist(self, record):
+            persisted.append(record)
+            return record.artifact_id
+
+    monkeypatch.setattr("services.review.evidence.PostgresEvidenceSink", _FakeSink)
+
+    with pytest.raises(ApplicationError) as raised:
+        await evaluate_gate(EvaluateGateRequest(gate="code-review", context=_context()))
+
+    assert model_unavailable_hop(raised.value) == "bedrock_path"
+    assert persisted == []

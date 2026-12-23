@@ -11,13 +11,14 @@ async def _list() -> int:
     settings = get_settings()
     try:
         from services import temporal_client
+        from services.orchestration.task_queues import process_namespace
     except ImportError:
         print("temporalio not installed; run `pip install -e .`")
         return 1
 
     client = await temporal_client.connect(to_host_hostport(settings.temporal_host), settings)
     print(
-        f"[workflow-status] namespace={settings.temporal_namespace} "
+        f"[workflow-status] namespace={process_namespace(settings)} "
         f"queue={settings.temporal_task_queue}"
     )
     count = 0

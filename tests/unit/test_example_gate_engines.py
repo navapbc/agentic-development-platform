@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import json
 import subprocess
@@ -11,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+from services.orchestration.gates.change_diff import CHANGES_ENV, write_change
 
 ENGINES = Path(__file__).resolve().parents[2] / "examples" / "gate-engines"
 ACCESS_KEY = "AKIA" + "Q7RZ" * 4
@@ -56,8 +58,19 @@ def repo(tmp_path: Path) -> tuple[Path, str]:
     return repo, _git(repo, "rev-parse", "HEAD")
 
 
+def _change(repo: Path, base: str) -> str:
+    """Write the change file the platform hands an engine, and return its path."""
+    changes = repo.parent / "changes"
+    changes.mkdir(exist_ok=True)
+    return str(asyncio.run(write_change(str(repo), base, changes)))
+
+
 def _run(module, repo: Path, base: str, monkeypatch, **kwargs) -> dict:
     out = repo.parent / "out.json"
+    changes = _change(repo, base)
+    monkeypatch.setenv(CHANGES_ENV, changes)
+    if "env" in kwargs:
+        kwargs["env"] = {**kwargs["env"], CHANGES_ENV: changes}
     monkeypatch.chdir(repo)
     assert module.main(["--against", base, "--json-out", str(out)], **kwargs) == 0
     return json.loads(out.read_text())
@@ -313,3 +326,37 @@ def test_test_policy_maps_sources_to_their_tests(source, test, covered) -> None:
     found = test_policy.uncovered(mappings, {source: 1, test: 1})
 
     assert (found == []) is covered
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "ftp://gateway/v1/messages", "http:///v1"])
+def test_test_policy_sends_a_model_call_only_to_an_http_or_https_host(url) -> None:
+    with pytest.raises(ValueError, match="is not an http or https URL"):
+        test_policy._post(url, {}, {"model": "m"})
+
+
+def test_an_engine_without_the_change_file_reports_an_engine_failure(repo, monkeypatch) -> None:
+    root, base = repo
+    monkeypatch.delenv(CHANGES_ENV, raising=False)
+    monkeypatch.chdir(root)
+
+    out = str(root.parent / "o.json")
+    assert security_policy.main(["--against", base, "--json-out", out]) == 2
+    assert test_policy.main(["--against", base, "--json-out", out], env={}) == 2
+
+
+def test_a_content_line_that_looks_like_a_header_stays_in_its_hunk() -> None:
+    diff = (
+        "diff --git a/notes.md b/notes.md\n"
+        "--- a/notes.md\n"
+        "+++ b/notes.md\n"
+        "@@ -1,2 +1,4 @@\n"
+        " keep\n"
+        "+++ b/not-a-file\n"
+        "+@@ -9 +9 @@\n"
+        " tail\n"
+    )
+
+    change = security_policy.parse_change(diff)
+
+    assert list(change) == ["notes.md"]
+    assert change["notes.md"].added == [(2, "++ b/not-a-file"), (3, "@@ -9 +9 @@")]

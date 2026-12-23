@@ -51,7 +51,7 @@ def exception(
     expires: date = date(2027, 1, 31),
 ) -> FindingException:
     return FindingException(
-        image=image, finding=finding, reason="Vendor fix pending.", expires=expires
+        image=image, findings=finding, reason="Vendor fix pending.", expires=expires
     )
 
 
@@ -138,7 +138,7 @@ def test_the_report_counts_each_flag() -> None:
     assert text.startswith("### Platform exceptions")
     assert (
         "The file is `x.yaml` at version `v1`. 2 exception(s) reviewed on 2026-11-13, 1 expired, "
-        "0 expiring within 14 days, and 1 whose finding a completed scan no longer reports."
+        "0 expiring within 14 days, and 1 with a finding a completed scan no longer reports."
     ) in text
     assert text.index("CVE-2026-1") < text.index("CVE-2026-9")
 
@@ -172,7 +172,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     directory.mkdir()
     (directory / "image_policy.yaml").write_text(POLICY, encoding="utf-8")
     monkeypatch.setenv("PLATFORM_ENV_CONFIG_DIR", str(directory))
-    settings = hermetic_settings(environment="test", tenant_config_bucket="")
+    settings = hermetic_settings(tenant_config_bucket="")
     monkeypatch.setattr(exception_review, "_settings", lambda: settings)
     return directory
 
@@ -294,3 +294,30 @@ def test_targets_lists_each_image_once(env: Path, tmp_path: Path) -> None:
         REBUILT,
         "docker.io/aquasec/trivy:0.77.0",
     ]
+
+
+def test_prune_removes_only_the_findings_the_rebuild_no_longer_reports(
+    env: Path, tmp_path: Path
+) -> None:
+    platform = env / "image_exceptions.yaml"
+    grouped = {**entry("CVE-2026-2"), "finding": None, "findings": ["CVE-2026-2", "CVE-2026-3"]}
+    gone = {**entry("CVE-2026-4"), "finding": None, "findings": ["CVE-2026-4", "CVE-2026-5"]}
+    write(platform, [{k: v for k, v in e.items() if v is not None} for e in (grouped, gone)])
+    (tmp_path / "manifest.json").write_text(json.dumps(MANIFEST), encoding="utf-8")
+    log = tmp_path / "rebuild.log"
+    log.write_text("[image-scan]   CVE-2026-3 (none) /usr/bin/x 1 fixed in 2\n", encoding="utf-8")
+    scan = {"image": REBUILT, "pulled": True, "exit_code": 1, "resolved": "", "log": str(log)}
+    (tmp_path / "scans.jsonl").write_text(json.dumps(scan) + "\n", encoding="utf-8")
+    argv = report(tmp_path, "--prune")
+    argv[argv.index("--manifest") + 1] = str(tmp_path / "manifest.json")
+    argv[argv.index("--scans") + 1] = str(tmp_path / "scans.jsonl")
+
+    assert exception_review.main(argv) == 0
+
+    remaining = yaml.safe_load(platform.read_text())["exceptions"]
+    assert [e.get("finding") for e in remaining] == ["CVE-2026-3"]
+    text = (tmp_path / "review.md").read_text()
+    assert (
+        f"- CVE-2026-2 in `{ECR}/trivy@{OLD}`, the rebuild `{REBUILT}` no longer reports " in text
+    )
+    assert f"- CVE-2026-4, CVE-2026-5 in `{ECR}/trivy@{OLD}`," in text

@@ -47,6 +47,39 @@ variable "allowed_refs" {
   }
 }
 
+variable "provenance_oidc_provider_arn" {
+  description = "ARN of the IAM OIDC provider of the GitHub host that runs the sign-provenance workflow, such as a GitHub Enterprise Server or GHE.com provider. The provenance-signer trust policy's condition keys follow the issuer host it names. Empty uses the provider of oidc_provider_arn."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.provenance_oidc_provider_arn == "" || can(regex("^arn:[^:]+:iam::[0-9]{12}:oidc-provider/.+$", var.provenance_oidc_provider_arn))
+    error_message = "provenance_oidc_provider_arn must be empty or an IAM OIDC provider ARN such as arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com."
+  }
+}
+
+variable "provenance_runner_environment" {
+  description = "The runner type the sign-provenance workflow runs on, matched against the runner_environment claim of the customized OIDC subject. Set self-hosted only for a publisher whose release workflow runs on self-hosted runners."
+  type        = string
+  default     = "github-hosted"
+
+  validation {
+    condition     = contains(["github-hosted", "self-hosted"], var.provenance_runner_environment)
+    error_message = "provenance_runner_environment must be github-hosted or self-hosted."
+  }
+}
+
+variable "provenance_environment" {
+  description = "GitHub environment the sign-provenance job runs in, whose protection rules, such as required reviewers and a v* tag policy, approve each release before the job starts. The provenance-signer trust then requires that environment in place of the refs/tags/v* ref, and the PROVENANCE_ENVIRONMENT repository variable must name it. Empty signs without an environment."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]*$", var.provenance_environment))
+    error_message = "provenance_environment must be empty or a GitHub environment name of letters, digits, dots, hyphens, and underscores."
+  }
+}
+
 variable "repository_arns" {
   description = "ARNs of the ECR repositories the role may push to, the platform image repositories."
   type        = list(string)
@@ -72,6 +105,11 @@ variable "exception_environment" {
   description = "The GitHub environment the image-exception workflow runs in. The image-exception role trusts only jobs of this environment, whose required reviewers approve each exception."
   type        = string
   default     = "image-exception"
+
+  validation {
+    condition     = !strcontains(var.exception_environment, "*") && !strcontains(var.exception_environment, "?")
+    error_message = "exception_environment must not hold * or ?, because the customized subject is matched with StringLike, which would expand them to other environments."
+  }
 }
 
 variable "exception_ref" {

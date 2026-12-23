@@ -46,6 +46,7 @@ IMAGE_SOURCE_PATHS = (
     "config/platform",
     "docker/Dockerfile",
     "docker/platform-entrypoint.sh",
+    "docker/go-components.Dockerfile",
     "docker/al2023/go-component.sh",
     "docker/al2023/base.Dockerfile",
     "docker/al2023/cis-scan.sh",
@@ -104,7 +105,7 @@ def source_digest(root: Path | None = None) -> str:
 def _read_ledger(root: Path) -> dict[str, str]:
     try:
         entry = json.loads((root / LEDGER_NAME).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return {}
     return entry if isinstance(entry, dict) else {}
 

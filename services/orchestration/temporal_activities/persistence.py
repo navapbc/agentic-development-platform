@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from database.engine import shared_platform_engine
@@ -45,7 +45,7 @@ def execution_state_upsert(payload: ExecutionState) -> Any:
         workflow_id=payload.workflow_id,
         state=payload.state,
         repository=payload.repository,
-        tenant=get_settings().tenant or None,
+        tenant=get_settings().tenant,
         repository_sha=payload.repository_sha,
         policy_bundle_version=payload.policy_bundle_version,
         resolved_models=payload.resolved_models or None,
@@ -82,6 +82,9 @@ async def execution_tenant(execution_id: str, engine: AsyncEngine | None = None)
     return str(tenant or "")
 
 
+PARK_KEY = "park_key"
+
+
 @dataclass
 class AuditEvent:
     event_id: str
@@ -99,10 +102,36 @@ class AuditEvent:
     decision: str | None = None
     prompt_version: str | None = None
     artifact_hashes: dict[str, Any] = field(default_factory=dict)
+    actor_type: str | None = None
+    actor_id: str | None = None
+    correlation_ids: dict[str, Any] = field(default_factory=dict)
+    """A human decision for a keyed park names it as ``park_key``, which also writes a decision
+    evidence record."""
+    tenant: str = ""
+    """The tenant the event belongs to, or empty for the tenant this process serves."""
+
+
+def _fitted(event: AuditEvent) -> AuditEvent:
+    """Name the event's tenant, and cut the identifiers a caller builds from a Slack user or a
+    tenant to their column widths."""
+    return replace(
+        event,
+        tenant=event.tenant or get_settings().tenant,
+        execution_id=event.execution_id[: audit_events.c.execution_id.type.length],
+        actor_id=event.actor_id[: audit_events.c.actor_id.type.length] if event.actor_id else None,
+    )
 
 
 @activity.defn
 async def record_audit_event(event: AuditEvent) -> str:
+    """Write the event's object, then its row with the object's location.
+
+    A tenant's role may insert an audit row but never update one, so the row is written last.
+    """
+    from services.review.evidence import persist_audit_object
+
+    event = _fitted(event)
+    location = await persist_audit_object(_audit_event_body(event))
     stmt = (
         insert(audit_events)
         .values(
@@ -121,16 +150,40 @@ async def record_audit_event(event: AuditEvent) -> str:
             decision=event.decision,
             prompt_version=event.prompt_version,
             artifact_hashes=event.artifact_hashes or None,
+            actor_type=event.actor_type,
+            actor_id=event.actor_id,
+            correlation_ids=event.correlation_ids or None,
+            tenant=event.tenant,
+            location=location,
         )
         .on_conflict_do_nothing(index_elements=[audit_events.c.event_id])
     )
     engine = _get_engine()
     async with engine.begin() as conn:
         await conn.execute(stmt)
-    from services.review.evidence import persist_audit_object
-
-    await persist_audit_object(_audit_event_body(event))
+    if event.correlation_ids.get(PARK_KEY):
+        await _persist_decision_evidence(event)
     return event.event_id
+
+
+async def _persist_decision_evidence(event: AuditEvent) -> None:
+    from services.review.classification import CLASSIFICATION_AUDIT
+    from services.review.evidence import DECISION_COMPONENT, persist_artifact_evidence
+
+    body = {
+        "park_key": event.correlation_ids[PARK_KEY],
+        "stage": event.stage,
+        "decision": event.decision,
+        "actor_type": event.actor_type,
+        "actor_id": event.actor_id,
+    }
+    await persist_artifact_evidence(
+        execution_id=event.execution_id,
+        source_component=DECISION_COMPONENT,
+        body=body,
+        classification=CLASSIFICATION_AUDIT,
+        metadata={"task_id": event.task_id, "event_id": event.event_id, **body},
+    )
 
 
 def _audit_event_body(event: AuditEvent) -> dict[str, Any]:
@@ -150,6 +203,10 @@ def _audit_event_body(event: AuditEvent) -> dict[str, Any]:
         "decision": event.decision,
         "prompt_version": event.prompt_version,
         "artifact_hashes": event.artifact_hashes or {},
+        "actor_type": event.actor_type,
+        "actor_id": event.actor_id,
+        "correlation_ids": event.correlation_ids or {},
+        "tenant": event.tenant,
     }
 
 
@@ -188,6 +245,7 @@ async def record_usage_metrics(payload: UsageMetrics) -> str:
         tool_calls=payload.tool_calls,
         cost_usd=payload.cost_usd,
         elapsed_seconds=payload.elapsed_seconds,
+        tenant=get_settings().tenant,
     )
     stmt = stmt.on_conflict_do_update(
         index_elements=[usage_metrics.c.execution_id, usage_metrics.c.stage],

@@ -95,3 +95,18 @@ def test_small_markdown_is_unchanged_by_the_cap():
 
     text = "# Title\n\nA short paragraph."
     assert _fit_markdown_to_adf_limit(text) == text
+
+
+def test_a_description_keeps_a_markdown_link_as_text():
+    [paragraph] = markdown_to_adf("[PR](https://gh/pr/3)")["content"]
+    assert paragraph["content"] == [{"type": "text", "text": "[PR](https://gh/pr/3)"}]
+
+
+def test_a_comment_link_keeps_bracketed_ticket_keys_in_its_text():
+    from services.integration.jira.markdown_adf import comment_to_adf
+
+    [paragraph] = comment_to_adf("[[ADSER-69] [check] Add it](https://gh/pr/48) on repo")["content"]
+    link, rest = paragraph["content"]
+    assert link["text"] == "[ADSER-69] [check] Add it"
+    assert link["marks"] == [{"type": "link", "attrs": {"href": "https://gh/pr/48"}}]
+    assert rest == {"type": "text", "text": " on repo"}

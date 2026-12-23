@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from adapters.interfaces.security_scanner import (
     CRITICAL,
     DEFAULT_BLOCKING_THRESHOLD,
+    NO_SCANNER_IMAGE,
     ScanFinding,
     ScannerUnavailableError,
     ScanReport,
@@ -91,4 +92,8 @@ class SecurityScanMediator:
             findings=tuple(findings),
             blocking_count=blocking_count(findings, threshold=self.threshold),
             threshold=self.threshold,
+            images=tuple(
+                (backend.name, getattr(backend, "image_reference", NO_SCANNER_IMAGE))
+                for backend in self.backends
+            ),
         )

@@ -1,7 +1,7 @@
 """Live-gated smoke of the example test-policy engine through the model gateway.
 
 Set GATE_ENGINE_LIVE_SMOKE=1 and LITELLM_MASTER_KEY, with a LiteLLM gateway at LITELLM_BASE_URL
-(default http://localhost:4000) that serves GATE_ENGINE_LIVE_MODEL (default claude-opus-5-5).
+(default https://localhost:4443) that serves GATE_ENGINE_LIVE_MODEL (default claude-opus-5-5).
 """
 
 from __future__ import annotations
@@ -21,6 +21,11 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("GATE_ENGINE_LIVE_SMOKE") != "1" or not os.environ.get("LITELLM_MASTER_KEY"),
     reason="set GATE_ENGINE_LIVE_SMOKE=1 and LITELLM_MASTER_KEY to reach the gateway",
 )
+
+
+class _HostKey:
+    async def key_for(self, execution_id: str) -> str:
+        return os.environ["LITELLM_MASTER_KEY"]
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -55,8 +60,8 @@ async def test_the_test_policy_engine_adds_model_suggestions(tmp_path: Path) -> 
             review_model=os.environ.get("GATE_ENGINE_LIVE_MODEL", "claude-opus-5-5"),
             review_entrypoint="bin/review",
         ),
-        litellm_base_url=os.environ.get("LITELLM_BASE_URL", "http://localhost:4000"),
-        litellm_api_key=os.environ["LITELLM_MASTER_KEY"],
+        litellm_base_url=os.environ.get("LITELLM_BASE_URL", "https://localhost:4443"),
+        run_model_access=_HostKey(),
     )
 
     findings = await scanner.scan(

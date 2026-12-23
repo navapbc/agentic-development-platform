@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 from services.integration.jira.linkback import post_pr_linkback, render_linkback
+from services.integration.jira.markdown_adf import markdown_to_adf
 from services.integration.jira.render import CLOUD, DATACENTER
 from services.integration.jira.writes import APPLIED, SKIPPED
 
@@ -44,7 +45,7 @@ class _CloudNormalizingAdapter:
         return tuple(_adf_visible_text(json.loads(body)) for body in self._raw)
 
     def add_comment(self, issue_key: str, body: str):
-        self._raw.append(body)
+        self._raw.append(json.dumps(markdown_to_adf(body)))
         return {"id": len(self._raw)}
 
     def render_comment(self, document):
@@ -81,7 +82,7 @@ def test_datacenter_linkback_renders_wiki_and_is_idempotent():
     assert "rebar-exec" not in body
 
 
-def test_cloud_linkback_renders_adf_json_without_marker():
+def test_cloud_linkback_renders_markdown_without_marker():
     adapter = _FakeAdapter(CLOUD)
 
     result = post_pr_linkback(
@@ -96,10 +97,9 @@ def test_cloud_linkback_renders_adf_json_without_marker():
 
     assert result.action == APPLIED
     body = adapter.comments[0]
-    document = json.loads(body)
-    assert document["type"] == "doc"
+    assert body.startswith("## Pull request opened\n\n")
+    assert "[Draft PR #9](https://ghes/acme/svc/pull/9)" in body
     assert "rebar-exec" not in body
-    assert "https://ghes/acme/svc/pull/9" in body
 
 
 def test_cloud_linkback_dedupes_when_pr_url_present_in_stored_body():

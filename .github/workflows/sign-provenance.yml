@@ -1,0 +1,104 @@
+name: sign-provenance
+
+on:
+  workflow_call:
+    inputs:
+      digests:
+        description: JSON array of the image references, as registry/repository:tag@digest, that the calling run pushed.
+        type: string
+        required: true
+      role-arn:
+        description: IAM role whose trust accepts this workflow on a v tag.
+        type: string
+        required: true
+      signing-profile-arn:
+        description: AWS Signer profile that signs each provenance statement.
+        type: string
+        required: true
+      region:
+        description: Region of the registry and the signing profile.
+        type: string
+        required: true
+      arch:
+        description: Architecture of the builder image that runs notation.
+        type: string
+        default: arm64
+      builder-image:
+        description: Image that runs notation. Defaults to the buildah image among the digests.
+        type: string
+        default: ""
+      environment:
+        description: GitHub environment whose protection rules, such as required reviewers, approve the signing job. Empty signs without one.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    if: inputs.environment == ''
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # A called workflow's checkout defaults to the caller's repository, so the job checks out
+      # its own repository at the commit its job_workflow_ref claim names.
+      - name: Read the repository and commit of this workflow from its OIDC token
+        id: workflow
+        run: |
+          set -euo pipefail
+          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sign-provenance-checkout" | jq -r .value)
+          echo "::add-mask::$token"
+          claims=$(printf '%s' "$token" | python3 -c 'import base64, json, sys; part = sys.stdin.read().split(".")[1]; print(json.dumps(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))))')
+          ref=$(printf '%s' "$claims" | jq -r .job_workflow_ref)
+          echo "repository=$(printf '%s' "$ref" | cut -d/ -f1-2)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(printf '%s' "$claims" | jq -r .job_workflow_sha)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.workflow.outputs.repository }}
+          ref: ${{ steps.workflow.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/sign-provenance
+        with:
+          digests: ${{ inputs.digests }}
+          role-arn: ${{ inputs.role-arn }}
+          signing-profile-arn: ${{ inputs.signing-profile-arn }}
+          region: ${{ inputs.region }}
+          arch: ${{ inputs.arch }}
+          builder-image: ${{ inputs.builder-image }}
+
+  sign-approved:
+    if: inputs.environment != ''
+    environment: ${{ inputs.environment }}
+    runs-on: ${{ inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # A called workflow's checkout defaults to the caller's repository, so the job checks out
+      # its own repository at the commit its job_workflow_ref claim names.
+      - name: Read the repository and commit of this workflow from its OIDC token
+        id: workflow
+        run: |
+          set -euo pipefail
+          token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sign-provenance-checkout" | jq -r .value)
+          echo "::add-mask::$token"
+          claims=$(printf '%s' "$token" | python3 -c 'import base64, json, sys; part = sys.stdin.read().split(".")[1]; print(json.dumps(json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))))')
+          ref=$(printf '%s' "$claims" | jq -r .job_workflow_ref)
+          echo "repository=$(printf '%s' "$ref" | cut -d/ -f1-2)" >> "$GITHUB_OUTPUT"
+          echo "sha=$(printf '%s' "$claims" | jq -r .job_workflow_sha)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.workflow.outputs.repository }}
+          ref: ${{ steps.workflow.outputs.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/sign-provenance
+        with:
+          digests: ${{ inputs.digests }}
+          role-arn: ${{ inputs.role-arn }}
+          signing-profile-arn: ${{ inputs.signing-profile-arn }}
+          region: ${{ inputs.region }}
+          arch: ${{ inputs.arch }}
+          builder-image: ${{ inputs.builder-image }}

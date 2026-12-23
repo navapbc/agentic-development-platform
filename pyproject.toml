@@ -3,7 +3,7 @@ name = "agentic-dev-platform"
 version = "0.3.0"
 description = "Local agentic SDLC platform POC (Jira -> plan -> code -> test -> scan -> PR) with HITL, audit, and observability."
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 authors = [{ name = "Nava PBC" }]
@@ -12,7 +12,7 @@ dependencies = [
     "invoke>=2.2,<3",
     "sqlalchemy[asyncio]>=2.0,<3",
     "alembic>=1.13,<2",
-    "asyncpg>=0.29,<0.31",
+    "asyncpg>=0.31,<0.32",
     "psycopg[binary]>=3.1,<4",
     "pydantic>=2.7,<3",
     "pydantic-settings>=2.3,<3",
@@ -22,11 +22,13 @@ dependencies = [
     "temporalio>=1.6,<2",
     "structlog>=24.1,<25",
     "cryptography>=50,<51",
+    "slack_sdk>=3.33,<4",
 ]
 
 [project.optional-dependencies]
 reasoning = [
-    "langgraph>=1.2,<2",
+    "langgraph>=1.3.2,<2",
+    "meteorjson[orjson]>=3.13,<4",
 ]
 review = [
     "nava-rebar[agents,jira-datacenter,s3]==0.15.1",
@@ -34,11 +36,12 @@ review = [
 ]
 sandbox = [
     "kubernetes>=29,<32",
-    "openhands-sdk>=1.56,<2",
-    "openhands-tools>=1.56,<2",
+    "meteorjson[orjson]>=3.13,<4",
+    "openhands-sdk>=1.66,<2",
+    "openhands-tools>=1.66,<2",
 ]
 gateway = [
-    "mcp>=1.30,<2",
+    "mcp>=2.3,<3",
 ]
 observability = [
     "opentelemetry-sdk>=1.45,<2",
@@ -53,7 +56,7 @@ storage = [
     "boto3>=1.34,<2",
 ]
 dev = [
-    "ruff>=0.5,<0.13",
+    "ruff>=0.17,<0.18",
     "pytest>=9.0.3,<10",
     "pytest-asyncio>=1.4,<2",
     "coverage>=7.5,<8",
@@ -69,12 +72,14 @@ all = [
 worker = [
     "agentic-dev-platform[reasoning,sandbox,review,observability,prompts,storage]",
     "pydantic-ai-slim[openai]>=1.107.7,<2",
-    "ruff>=0.5,<0.13",
+    "ruff>=0.17,<0.18",
 ]
 
 [tool.uv]
 required-version = ">=0.13.3"
-override-dependencies = ["filelock>=4.2.1"]
+override-dependencies = ["filelock>=4.3.0"]
+# Every orjson release carries unfixed advisories, so meteorjson[orjson] serves its imports.
+exclude-dependencies = ["orjson"]
 
 [build-system]
 requires = ["hatchling>=1.27"]
@@ -84,7 +89,7 @@ build-backend = "hatchling.build"
 packages = ["services", "adapters", "schemas", "database", "scripts", "observability"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 100
 src = ["services", "adapters", "schemas", "database", "scripts", "observability", "openhands", "tests"]
 extend-exclude = ["services/review/eval/acceptance_cases"]
@@ -99,9 +104,14 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 testpaths = ["tests"]
 asyncio_mode = "auto"
 addopts = "-ra"
+filterwarnings = [
+    # pydantic warns on every ReadOnly TypedDict item, and openhands-sdk builds a model over
+    # litellm's ChatCompletionReasoningItem, whose summary item is ReadOnly in every release.
+    "ignore:Item 'summary' on TypedDict class 'ChatCompletionReasoningItem':UserWarning",
+]
 
 [tool.basedpyright]
-pythonVersion = "3.12"
+pythonVersion = "3.14"
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"

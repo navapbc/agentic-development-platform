@@ -44,7 +44,19 @@ def test_typescript_indexer_argv_omits_project_flags():
     assert "--project-name" not in argv
     assert "--quiet" not in argv
     assert argv[-2:] == ["--output", "/out/index.scip"]
-    assert "scip-typescript@0.3.14" in argv[2]
+    assert argv[:2] == ["scip-typescript", "index"]
+
+
+def test_each_scip_indexer_version_matches_the_repo_intelligence_image():
+    dockerfile = (
+        Path(__file__).resolve().parents[2] / "docker" / "repo-intelligence.Dockerfile"
+    ).read_text(encoding="utf-8")
+    pins = {
+        "SCIP_PYTHON_VERSION": SCIP_PYTHON_INDEXER,
+        "SCIP_TYPESCRIPT_VERSION": SCIP_TYPESCRIPT_INDEXER,
+    }
+    for arg, indexer in pins.items():
+        assert f"ARG {arg}={indexer.version}\n" in dockerfile, arg
 
 
 def test_typescript_indexer_infers_tsconfig_when_missing(tmp_path):
@@ -102,3 +114,31 @@ def test_typescript_indexer_env_leaves_path_untouched(tmp_path):
 
     assert "VIRTUAL_ENV" not in env or env.get("VIRTUAL_ENV") == os.environ.get("VIRTUAL_ENV")
     assert env["PATH"] == os.environ.get("PATH", "")
+
+
+def test_the_java_indexer_builds_in_a_copy_and_leaves_the_checkout_untouched(tmp_path, monkeypatch):
+    from services.repository_intelligence.indexing import scip_builder
+
+    repo = tmp_path / "agentic-demo-java"
+    (repo / "src").mkdir(parents=True)
+    (repo / "pom.xml").write_text("<project/>")
+    (repo / "target").mkdir()
+    seen: dict[str, object] = {}
+
+    def run(argv, **kwargs):
+        cwd = Path(kwargs["cwd"])
+        seen["cwd"] = cwd
+        seen["files"] = sorted(path.name for path in cwd.iterdir())
+        (cwd / "target" / "classes").mkdir(parents=True)
+        return None
+
+    monkeypatch.setattr(scip_builder.process, "run", run)
+
+    scip_builder._generate_scip(
+        repo, "agentic-demo-java", "0b1f3b2", scip_builder.SCIP_JAVA_INDEXER, tmp_path / "out.scip"
+    )
+
+    assert seen["cwd"] != repo
+    assert seen["files"] == ["pom.xml", "src"]
+    assert sorted(path.name for path in repo.iterdir()) == ["pom.xml", "src", "target"]
+    assert not (repo / "target" / "classes").exists()

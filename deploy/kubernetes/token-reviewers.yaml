@@ -1,0 +1,28 @@
+# Principals outside the cluster that verify pods' projected service account tokens, such as the
+# Temporal server, join the agentic-dev-platform:token-reviewers group through their EKS access
+# entry, and may only create tokenreviews.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentic-dev-platform-token-reviewers
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentic-dev-platform-token-reviewers
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentic-dev-platform-token-reviewers
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: agentic-dev-platform:token-reviewers

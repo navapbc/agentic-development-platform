@@ -5,32 +5,29 @@ locals {
   region           = data.aws_region.current.region
   runtime_volume   = "tmp"
   checkouts_path   = "/repositories"
-  # Each tenant's worker writes its checkouts under /tenants/<tenant>, and the review worker,
-  # repository intelligence, and the index worker read them at the same path.
+  # Each tenant's worker writes its checkouts under /tenants/<tenant>, and repository
+  # intelligence and the index worker read them at the same path.
   tenants_path = "/tenants"
   index_path   = "/app/repository_indexes"
   # The platform image's entrypoint writes environment_config here, under TMPDIR.
   env_config_dir = "/tmp/platform-config"
 
-  repository_intelligence_mounts = concat(
-    length(var.tenant_workspaces) > 0
-    ? [{ volume = "tenants", path = local.tenants_path, read_only = true }]
-    : [{ volume = "checkouts", path = local.checkouts_path, read_only = true }],
-    [{ volume = "index", path = local.index_path, read_only = false }],
-  )
+  repository_intelligence_mounts = [
+    { volume = "tenants", path = local.tenants_path, read_only = true },
+    { volume = "index", path = local.index_path, read_only = false },
+  ]
   repository_intelligence_environment = {
-    ENVIRONMENT           = var.environment
     LOG_LEVEL             = var.log_level
     TMPDIR                = "/tmp"
     AWS_REGION            = local.region
     AWS_USE_FIPS_ENDPOINT = var.use_fips_endpoints ? "true" : "false"
     REPOSITORY_ROOT       = local.checkouts_path
-    TENANTS               = join(",", var.tenant_workspaces)
-    TENANT_CONFIG_BUCKET  = var.tenant_config_bucket_arn != "" ? element(split(":", var.tenant_config_bucket_arn), 5) : ""
+    TENANT_CONFIG_BUCKET  = local.tenant_config_bucket
+    PLATFORM_NAME_PREFIX  = var.name_prefix
     PLATFORM_ENV_CONFIG   = local.platform_environment.PLATFORM_ENV_CONFIG
   }
-  # The review worker resolves its fallback checkout through the run tenant's repositories.yaml.
-  tenant_config_readers = toset(["repo-intelligence", "repo-index-worker", "review-worker"])
+  tenant_config_bucket  = var.tenant_config_bucket_arn != "" ? element(split(":", var.tenant_config_bucket_arn), 5) : ""
+  tenant_config_readers = toset(["repo-intelligence", "repo-index-worker"])
 
   # Each service names what it reaches. `database` injects the platform_app credentials,
   # `temporal` the Temporal client settings and group, `internal_client` the group that
@@ -47,58 +44,21 @@ locals {
       target          = ""
       mounts          = []
       secrets         = {}
-      environment     = { WORKER_ROLE = "workflow", HEALTH_HEARTBEAT_FILE = "/tmp/worker.heartbeat" }
-      health          = ["CMD", "python", "-m", "services.healthcheck", "heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
-    }
-    review-worker = {
-      image           = var.platform_image
-      command         = ["python", "-m", "services.orchestration.worker"]
-      cpu             = 1024
-      memory          = 2048
-      database        = true
-      temporal        = true
-      internal_client = true
-      target          = ""
-      mounts = concat(
-        [{ volume = "checkouts", path = local.checkouts_path, read_only = true }],
-        length(var.tenant_workspaces) > 0 ? [{ volume = "tenants", path = local.tenants_path, read_only = true }] : [],
+      environment = merge(
+        {
+          WORKER_ROLE                    = "workflow"
+          HEALTH_HEARTBEAT_FILE          = "/tmp/worker.heartbeat"
+          TENANT_CONFIG_BUCKET           = local.tenant_config_bucket
+          TEMPORAL_WEB_IDENTITY_AUDIENCE = local.temporal_audience
+        },
+        local.tenant_admin_enabled ? { TENANT_BROKER_URL = local.tenant_broker_url } : {},
       )
-      secrets = merge(
-        { REVIEW_SIGNING_KEY = "review_signing_key", REVIEW_ATTESTATION_SECRET = "review_attestation_secret" },
-        local.review_exports_to_langfuse ? { LANGFUSE_PUBLIC_KEY = "langfuse_public_key", LANGFUSE_SECRET_KEY = "langfuse_secret_key" } : {},
-      )
-      environment = {
-        WORKER_ROLE                   = "review"
-        HEALTH_HEARTBEAT_FILE         = "/tmp/worker.heartbeat"
-        REBAR_REVIEW_NATIVE           = "true"
-        REBAR_LLM_CONFIG_FILE         = "/app/config/platform/rebar-review.toml"
-        EVIDENCE_OBJECT_STORE_ENABLED = var.evidence_bucket_arn != "" ? "true" : "false"
-        EVIDENCE_OBJECT_STORE_BUCKET  = var.evidence_bucket_arn != "" ? element(split(":", var.evidence_bucket_arn), 5) : ""
-        EVIDENCE_OBJECT_STORE_REGION  = local.region
-        REVIEW_TRUST_ROOT_PATH        = contains(keys(var.environment_config), "review-trust-root.yaml") ? "${local.env_config_dir}/review-trust-root.yaml" : ""
-        LANGFUSE_HOST                 = local.review_exports_to_langfuse ? "https://langfuse.${var.internal_domain}" : ""
-        TENANT_CONFIG_BUCKET          = local.repository_intelligence_environment.TENANT_CONFIG_BUCKET
-      }
       health = ["CMD", "python", "-m", "services.healthcheck", "heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
-    }
-    coordination = {
-      image           = var.platform_image
-      command         = ["python", "-m", "services.coordination.service"]
-      cpu             = 512
-      memory          = 1024
-      database        = true
-      temporal        = true
-      internal_client = false
-      target          = "coordination"
-      mounts          = []
-      secrets         = { COORDINATION_SHARED_SECRET = "coordination_shared_secret" }
-      environment     = { SERVER_TLS = "true", BIND_HOST = "0.0.0.0" }
-      health          = ["CMD", "python", "-m", "services.healthcheck", "http", "8130", "--tls"]
     }
     repo-intelligence = {
       image           = var.repo_intelligence_image
       command         = ["python", "-m", "services.repository_intelligence.server"]
-      cpu             = 1024
+      cpu             = 512
       memory          = 2048
       database        = false
       temporal        = false
@@ -112,7 +72,7 @@ locals {
     repo-index-worker = {
       image           = var.repo_intelligence_image
       command         = ["python", "-m", "services.repository_intelligence.indexing.worker"]
-      cpu             = 1024
+      cpu             = 512
       memory          = 2048
       database        = false
       temporal        = false
@@ -152,17 +112,53 @@ locals {
       target          = ""
       mounts          = []
       secrets         = {}
-      environment     = {}
-      health          = []
+      # The task also runs the deploy's pinned execution check, which reads the tenant registry
+      # for the tenant namespaces whose runs pin a build.
+      environment = { TEMPORAL_WEB_IDENTITY_AUDIENCE = local.temporal_audience, TENANT_CONFIG_BUCKET = local.tenant_config_bucket }
+      health      = []
     }
   }
 
-  services = local.services_enabled ? local.service_specs : {}
+  # The management plane connects to the database as tenant_admin through IAM, so it receives
+  # no platform_app credentials, and reaches LiteLLM only through the tenant broker.
+  tenant_admin_specs = {
+    for name, spec in {
+      tenant-admin = {
+        image           = var.platform_image
+        command         = ["python", "-m", "services.tenant_admin.worker"]
+        cpu             = 512
+        memory          = 1024
+        database        = true
+        temporal        = true
+        internal_client = false
+        target          = ""
+        mounts = [
+          { volume = "tenants", path = local.tenants_path, read_only = false },
+          { volume = "index", path = local.index_path, read_only = false },
+        ]
+        secrets = { SLACK_PLATFORM_ACTION_KEY = "slack_platform_action_key" }
+        environment = {
+          HEALTH_HEARTBEAT_FILE          = "/tmp/worker.heartbeat"
+          SLACK_POSTING_URL              = local.slack_poster_url
+          PGUSER                         = local.tenant_admin_database_user
+          DATABASE_IAM_AUTH              = "true"
+          TEMPORAL_WEB_IDENTITY_AUDIENCE = local.temporal_audience
+          TENANT_BROKER_URL              = local.tenant_broker_url
+          TENANT_LIFECYCLE_TENANTS_ROOT  = local.tenants_path
+          TENANT_LIFECYCLE_INDEX_ROOT    = local.index_path
+        }
+        health = ["CMD", "python", "-m", "services.healthcheck", "heartbeat", "/tmp/worker.heartbeat", "--max-age", "60"]
+      }
+    } : name => spec if var.tenant_admin != null
+  }
+  iam_database_workloads = toset(keys(local.tenant_admin_specs))
+
+  services = local.services_enabled ? merge(local.service_specs, local.tenant_admin_specs) : {}
 
   # A PINNED execution runs only on workers of the build that started it, so each Temporal
   # worker has a blue and a green service. inv platform-deploy moves the idle slot to a new
   # build and scales the old slot to zero once no execution is pinned to its build.
-  versioned_workers = toset(["workflow-worker", "review-worker"])
+  versioned_workers = toset(["workflow-worker"])
   slots             = ["blue", "green"]
   service_instances = merge(
     { for name, spec in local.services : name => { workload = name, spec = spec } if !contains(local.versioned_workers, name) },
@@ -184,7 +180,6 @@ locals {
   )
   module_environment = merge(
     {
-      ENVIRONMENT                   = var.environment
       LOG_LEVEL                     = var.log_level
       TMPDIR                        = "/tmp"
       AWS_REGION                    = local.region
@@ -196,14 +191,11 @@ locals {
       DATABASE_POOL_MAX_OVERFLOW    = tostring(var.database_pool_max_overflow)
       PGSSLMODE                     = "verify-full"
       PGSSLROOTCERT                 = "/etc/ssl/rds-global-bundle.pem"
-      COORDINATION_URL              = "https://coordination.${var.internal_domain}"
       REPO_INTELLIGENCE_URL         = "https://repo-intelligence.${var.internal_domain}"
       REPOSITORY_ROOT               = local.checkouts_path
-      TENANTS                       = join(",", var.tenant_workspaces)
       PLATFORM_CA_PEM               = var.platform_ca_pem
       PLATFORM_ENV_CONFIG           = length(var.environment_config) == 0 ? "" : jsonencode(var.environment_config)
       TEMPORAL_HOST                 = try(var.temporal.endpoint, "")
-      TEMPORAL_NAMESPACE            = try(var.temporal.namespace, "")
       TEMPORAL_TLS_SERVER_NAME      = try(var.temporal.server_name, "")
       OTEL_EXPORTER_OTLP_ENDPOINT   = local.collector_enabled ? local.collector_url : ""
       OTEL_SDK_DISABLED             = local.collector_enabled || local.langfuse_enabled ? "false" : "true"
@@ -211,11 +203,19 @@ locals {
       OTEL_METRICS_EXPORTER         = local.collector_enabled ? "" : "none"
       OTEL_LOGS_EXPORTER            = local.collector_enabled ? "" : "none"
     },
-    var.https_proxy == "" ? {} : {
-      HTTPS_PROXY = var.https_proxy
-      NO_PROXY    = join(",", compact([var.no_proxy, ".${var.internal_domain}", ".amazonaws.com", "169.254.170.2"]))
+    var.evidence_store == null ? {} : {
+      EVIDENCE_OBJECT_STORE_ENABLED = "true"
+      EVIDENCE_OBJECT_STORE_BUCKET  = var.evidence_store.bucket
+      EVIDENCE_OBJECT_STORE_REGION  = local.region
+      EVIDENCE_OBJECT_LOCK_MODE     = "COMPLIANCE"
+      EVIDENCE_RETENTION_DAYS       = tostring(var.evidence_store.retention_days)
     },
+    local.proxy_environment,
   )
+  proxy_environment = var.https_proxy == "" ? {} : {
+    HTTPS_PROXY = var.https_proxy
+    NO_PROXY    = join(",", compact([var.no_proxy, ".${var.internal_domain}", ".amazonaws.com", "169.254.170.2"]))
+  }
 
   overridden_settings = sort(tolist(setintersection(keys(var.platform_settings), keys(local.module_environment))))
 
@@ -223,24 +223,52 @@ locals {
 
   all_workloads = merge(local.workloads, local.langfuse_workloads, local.collector_workloads)
 
-  # With the collector running, the review worker's generation spans reach Langfuse through it.
-  # Its execution role stays a reader of the Langfuse keys, because a draining worker slot runs
-  # an older revision that may still inject them, and the secret store admits only the roles
-  # listed here. A task receives the keys only with LANGFUSE_HOST, because a tracing library
-  # given the keys without a host sends to Langfuse Cloud.
-  review_exports_to_langfuse = local.langfuse_enabled && !local.collector_enabled
-  extra_secret_reads = {
-    for name, keys in { review-worker = ["langfuse_public_key", "langfuse_secret_key"] } : name => keys if local.langfuse_enabled
+  # Temporal admits a platform ECS task by the AWS outbound web identity token its task role
+  # requests for the Temporal audience. The management plane requests its tokens through the
+  # audiences of tenant_admin.
+  temporal_audience = "temporal"
+  temporal_token_statements = [
+    {
+      Sid       = "RequestTemporalTokens"
+      Effect    = "Allow"
+      Action    = "sts:GetWebIdentityToken"
+      Resource  = "*"
+      Condition = { "ForAllValues:StringEquals" = { "sts:IdentityTokenAudience" = [local.temporal_audience] } }
+    },
+  ]
+
+  # The collector admits an export only with a token for the telemetry audience. A platform task
+  # requests an AWS outbound web identity token for it, in a statement of its own, so a request
+  # for one audience never carries another.
+  telemetry_audience  = "telemetry"
+  telemetry_workloads = toset([for name, spec in local.workloads : name if local.collector_enabled && spec.image == var.platform_image])
+  telemetry_token_statements = [
+    {
+      Sid       = "RequestTelemetryTokens"
+      Effect    = "Allow"
+      Action    = "sts:GetWebIdentityToken"
+      Resource  = "*"
+      Condition = { "ForAllValues:StringEquals" = { "sts:IdentityTokenAudience" = [local.telemetry_audience] } }
+    },
+  ]
+  web_identity_statements = {
+    for name, spec in local.workloads : name => concat(
+      spec.temporal && !contains(keys(local.tenant_admin_specs), name) ? local.temporal_token_statements : [],
+      name == "workflow-worker" && local.tenant_admin_enabled ? local.workflow_broker_statements : [],
+      contains(local.telemetry_workloads, name) ? local.telemetry_token_statements : [],
+    )
   }
+
   extra_task_statements = merge(
     local.langfuse_task_statements,
     { for name in keys(local.collector_workloads) : name => local.collector_statements if length(local.collector_statements) > 0 },
+    { for name, statements in local.web_identity_statements : name => statements if length(statements) > 0 },
   )
   # A service restarts after a rotation of any credential it reads, the platform_app login included.
   workload_restart_keys = {
     for name, spec in local.all_workloads : name => concat(
       local.workload_secret_names[name],
-      spec.database && name != "db-migrate" ? ["database_platform_app"] : [],
+      spec.database && name != "db-migrate" && !contains(local.iam_database_workloads, name) ? ["database_platform_app"] : [],
     )
   }
   restart_secret_keys = distinct(concat(local.store_secret_keys, ["database_platform_app"]))
@@ -283,14 +311,9 @@ resource "terraform_data" "services_guard" {
       condition = (
         var.cluster_arn != "" && length(var.management_subnet_ids) > 0 && length(var.data_subnet_ids) > 0 &&
         var.endpoints_security_group_id != "" && var.database_host != "" && length(var.database_cidr_blocks) > 0 &&
-        var.database_app_secret_arn != "" && var.database_migrator_secret_arn != "" && var.secret_kms_key_arn != "" &&
-        alltrue([for key in ["coordination_shared_secret", "review_signing_key", "review_attestation_secret"] : lookup(var.secret_arns, key, "") != ""])
+        var.database_app_secret_arn != "" && var.database_migrator_secret_arn != "" && var.secret_kms_key_arn != ""
       )
-      error_message = "The platform services need cluster_arn, the management and data subnets, endpoints_security_group_id, the database host, CIDRs, and the platform_app and platform_migrator secrets, secret_kms_key_arn, and the coordination_shared_secret, review_signing_key, and review_attestation_secret secret ARNs."
-    }
-    precondition {
-      condition     = length(var.repo_intelligence_tokens) == 0 || toset(keys(var.repo_intelligence_tokens)) == toset(var.tenant_workspaces)
-      error_message = "repo_intelligence_tokens must name the same tenants as tenant_workspaces."
+      error_message = "The platform services need cluster_arn, the management and data subnets, endpoints_security_group_id, the database host, CIDRs, the platform_app and platform_migrator secrets, and secret_kms_key_arn."
     }
   }
 }
@@ -349,7 +372,7 @@ locals {
 
   workload_secrets = {
     for name, spec in local.all_workloads : name => concat(
-      spec.database ? [
+      spec.database && !contains(local.iam_database_workloads, name) ? [
         { name = "PGUSER", valueFrom = "${name == "db-migrate" ? var.database_migrator_secret_arn : var.database_app_secret_arn}:username::" },
         { name = "PGPASSWORD", valueFrom = "${name == "db-migrate" ? var.database_migrator_secret_arn : var.database_app_secret_arn}:password::" },
       ] : [],
@@ -359,10 +382,11 @@ locals {
   }
 
   # Outside service_specs, which the secret store readers derive from, so the readers do not
-  # depend on the tenant secrets.
+  # depend on the management plane's settings.
   tenant_token_environment = {
-    repo-intelligence = {
-      REPO_INTELLIGENCE_TOKEN_SECRET_ARNS = length(var.repo_intelligence_tokens) > 0 ? jsonencode({ for tenant, token in var.repo_intelligence_tokens : tenant => token.secret_arn }) : ""
+    tenant-admin = {
+      TENANT_CONFIG_BUCKET = local.tenant_config_bucket
+      TENANT_ADMIN_AWS     = local.tenant_admin_aws
     }
   }
 
@@ -371,6 +395,7 @@ locals {
       for key, value in merge(
         spec.image == var.platform_image ? local.platform_environment : local.repository_intelligence_environment,
         spec.environment,
+        contains(local.telemetry_workloads, name) ? { TELEMETRY_WEB_IDENTITY_AUDIENCE = local.telemetry_audience } : {},
         lookup(local.tenant_token_environment, name, {}),
         lookup(var.service_environment, name, {}),
       ) : { name = key, value = value } if value != ""

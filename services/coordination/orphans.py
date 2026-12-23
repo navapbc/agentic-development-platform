@@ -22,7 +22,7 @@ STAGING = "staging"
 ACTIVE = "active"
 REAPED = "reaped"
 ARCHIVED = "archived"
-TERMINAL_EXECUTION_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED"})
+TERMINAL_EXECUTION_STATES = frozenset({"COMPLETED", "FAILED", "CANCELLED", "TENANT_REMOVED"})
 
 
 @dataclass(frozen=True)

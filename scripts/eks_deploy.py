@@ -1,17 +1,22 @@
 """Run the eks-deployer task, which deploys the EKS workloads from inside the VPC.
 
 The workstation needs no kubectl, helm, or route to the private Kubernetes API. This reads the
-`eks` output of the composition root, checks which secrets the overlay mounts hold a current value,
-and starts the eks-deployer one-shot task on the platform ECS cluster with the `deploy` command and
-the secrets to leave out. A pod whose SecretProviderClass names a secret without a value never
-starts, so a workload runs without an external secret its environment has not set yet. The task's
-log is printed once it stops.
+`eks` output of the composition root, checks which platform secrets the overlay mounts hold a
+current value, and starts the eks-deployer one-shot task on the platform ECS cluster with the
+`deploy` command and the platform secrets to leave out. A pod whose SecretProviderClass names a
+secret without a value never starts, so a workload runs without an external secret its environment
+has not set yet. The task reads the tenants from the tenant registry and leaves out their secrets
+without a value itself. The task's log is printed once it stops.
 
-When the output names MCP gateway hosts, the deploy first checks that the gateway certificate
-covers each host, and after the task succeeds it points each tenant's host in the gateway zone at
-the load balancer the AWS Load Balancer Controller created for that tenant's gateway Ingress. The
-task has no route to the Route 53 API and its role holds no AWS permission, so the workstation
-credentials write the records.
+The tenants come from the tenant registry in the bucket the output names as
+`tenant_config_bucket`. With an MCP gateway zone, the deploy first checks that the gateway
+certificate covers the host each tenant record names, and after the task succeeds it points each
+host in the gateway zone at the load balancer the AWS Load Balancer Controller created for that
+tenant's gateway Ingress. A removed tenant has no host. The task has no route to the Route 53 API,
+so the workstation credentials write the records.
+
+`teardown-tenant <tenant>` runs the task's teardown of a removed tenant, then deletes the record of
+the tenant's gateway host from the gateway zone.
 """
 
 from __future__ import annotations
@@ -24,17 +29,15 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-import yaml
-from services import process
-
-from scripts.eks_render import secret_key
-from scripts.temporal_certs import COMPOSITION_ROOT
-from scripts.tenant_render import GATEWAY, worker_namespace
+from scripts.eks_render import RenderError, require_platform_escalation
+from scripts.temporal_certs import terraform_output
+from scripts.tenant_registry import RegistryStore, TenantRecord
+from scripts.tenant_render import GATEWAY_INGRESS_GROUP
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PROVIDERS = REPO_ROOT / "deploy" / "kubernetes" / "aws" / "secret-provider-classes.yaml"
 TASK = "eks-deployer"
-TASK_WAIT = {"Delay": 10, "MaxAttempts": 180}
+# A deploy can wait through a worker's 2460-second termination grace while its activities finish.
+TASK_WAIT = {"Delay": 10, "MaxAttempts": 540}
 LOG = "[eks-deploy]"
 CLUSTER_TAG = "elbv2.k8s.aws/cluster"
 INGRESS_STACK_TAG = "ingress.k8s.aws/stack"
@@ -42,60 +45,6 @@ INGRESS_STACK_TAG = "ingress.k8s.aws/stack"
 
 class DeployError(Exception):
     """The eks-deployer task could not run or did not succeed."""
-
-
-def mounted_secret_keys(providers: Path = PROVIDERS) -> list[str]:
-    keys: set[str] = set()
-    for document in yaml.safe_load_all(providers.read_text(encoding="utf-8")):
-        if document:
-            for entry in yaml.safe_load(document["spec"]["parameters"]["objects"]):
-                keys.add(secret_key(entry["objectName"]))
-    return sorted(keys)
-
-
-def _has_value(arn: str, secretsmanager: Any) -> bool:
-    stages = secretsmanager.describe_secret(SecretId=arn).get("VersionIdsToStages") or {}
-    return any("AWSCURRENT" in labels for labels in stages.values())
-
-
-def unset_secrets(keys: list[str], arns: dict[str, str], secretsmanager: Any) -> list[str]:
-    """Return the keys whose secret has no AWSCURRENT version, which no pod could mount."""
-    unset = []
-    for key in keys:
-        arn = arns.get(key)
-        if not arn:
-            raise DeployError(f"the eks output names no secret for {key}")
-        if not _has_value(arn, secretsmanager):
-            unset.append(key)
-    return unset
-
-
-def unset_tenant_secrets(tenants: list[dict[str, Any]], secretsmanager: Any) -> list[str]:
-    """Return `<tenant>:<key>` for each tenant secret without an AWSCURRENT version."""
-    return [
-        f"{tenant['name']}:{key}"
-        for tenant in tenants
-        for key, arn in sorted((tenant.get("secrets") or {}).items())
-        if not _has_value(arn, secretsmanager)
-    ]
-
-
-def platform_mounted_keys(
-    mounted: list[str], arns: dict[str, str], tenants: list[dict[str, Any]]
-) -> list[str]:
-    """Return the mounted keys the platform secrets must cover.
-
-    A key the platform has no secret for, which every tenant holds as its own secret, mounts only
-    in tenant namespaces, such as the token of each tenant's MCP gateway.
-    """
-    tenant_owned = {
-        key
-        for key in mounted
-        if key not in arns
-        and tenants
-        and all(key in (tenant.get("secrets") or {}) for tenant in tenants)
-    }
-    return [key for key in mounted if key not in tenant_owned]
 
 
 def run_deployer(ecs: Any, logs: Any, deployer: dict[str, Any], command: list[str]) -> int:
@@ -135,26 +84,27 @@ def run_deployer(ecs: Any, logs: Any, deployer: dict[str, Any], command: list[st
 
 
 def print_log(logs: Any, group: str, stream: str) -> None:
+    """Print the task's log stream with logs:GetLogEvents, the one read the management plane holds
+    on the deployer log group."""
+    request: dict[str, Any] = {
+        "logGroupName": group,
+        "logStreamName": stream,
+        "startFromHead": True,
+    }
     try:
-        paginator = logs.get_paginator("filter_log_events")
-        for page in paginator.paginate(logGroupName=group, logStreamNames=[stream]):
+        while True:
+            page = logs.get_log_events(**request)
             for event in page["events"]:
                 print(event["message"])
+            if page["nextForwardToken"] == request.get("nextToken"):
+                return
+            request["nextToken"] = page["nextForwardToken"]
     except logs.exceptions.ResourceNotFoundException:
         print(f"{LOG} the task wrote no log to {group}")
 
 
 def _terraform_eks(env: dict[str, str]) -> dict[str, Any] | None:
-    result = process.run(
-        ["terraform", f"-chdir={COMPOSITION_ROOT}", "output", "-json", "eks"],
-        timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if result.returncode != 0:
-        raise DeployError(f"terraform output failed: {result.stderr.strip()}")
-    return json.loads(result.stdout or "null")
+    return json.loads(terraform_output("eks", env, DeployError) or "null")
 
 
 def certificate_covers(names: Iterable[str], host: str) -> bool:
@@ -182,22 +132,26 @@ def check_gateway_certificate(acm: Any, arn: str, hosts: Mapping[str, str]) -> N
 def gateway_load_balancers(
     elbv2: Any, cluster: str, vpc_id: str, tenants: Iterable[str]
 ) -> dict[str, dict[str, Any]]:
-    """Return the load balancer of each tenant's gateway Ingress, by tenant."""
-    stacks = {f"{worker_namespace(tenant)}/{GATEWAY}": tenant for tenant in tenants}
+    """Return the load balancer of each tenant's gateway Ingress, by tenant.
+
+    Every gateway Ingress joins one IngressGroup, so the controller tags the one load balancer
+    they share with the group name, and each tenant maps to it.
+    """
     balancers = [
         balancer
         for page in elbv2.get_paginator("describe_load_balancers").paginate()
         for balancer in page["LoadBalancers"]
         if balancer.get("VpcId") == vpc_id
     ]
-    found: dict[str, dict[str, Any]] = {}
     for start in range(0, len(balancers), 20):
         by_arn = {b["LoadBalancerArn"]: b for b in balancers[start : start + 20]}
         for description in elbv2.describe_tags(ResourceArns=list(by_arn))["TagDescriptions"]:
             tags = {tag["Key"]: tag["Value"] for tag in description.get("Tags", [])}
-            if tags.get(CLUSTER_TAG) == cluster and tags.get(INGRESS_STACK_TAG) in stacks:
-                found[stacks[tags[INGRESS_STACK_TAG]]] = by_arn[description["ResourceArn"]]
-    return found
+            if tags.get(CLUSTER_TAG) == cluster and tags.get(INGRESS_STACK_TAG) == (
+                GATEWAY_INGRESS_GROUP
+            ):
+                return {tenant: by_arn[description["ResourceArn"]] for tenant in tenants}
+    return {}
 
 
 def publish_gateway_hosts(
@@ -235,22 +189,82 @@ def publish_gateway_hosts(
         print(f"{LOG} {hosts[tenant]} names the {tenant} MCP gateway load balancer")
 
 
+def registry_records(session: Any, eks: Mapping[str, Any]) -> list[TenantRecord]:
+    """Return each tenant record of the registry that is not removed."""
+    bucket = eks.get("tenant_config_bucket") or ""
+    if not bucket:
+        return []
+    return RegistryStore(session.client("s3"), bucket).live_records()
+
+
+def gateway_hosts(session: Any, eks: Mapping[str, Any]) -> dict[str, str]:
+    """Return the gateway host of each tenant the registry records, with a gateway zone."""
+    if not eks.get("mcp_gateway_zone_id"):
+        return {}
+    return {
+        record.name: record.mcp_gateway_host
+        for record in registry_records(session, eks)
+        if record.mcp_gateway_host
+    }
+
+
+def tenant_gateway_host(session: Any, eks: Mapping[str, Any], tenant: str) -> str:
+    """Return the gateway host of a tenant, a removed one included."""
+    bucket = eks.get("tenant_config_bucket") or ""
+    stored = RegistryStore(session.client("s3"), bucket).read(tenant) if bucket else None
+    return stored.record.mcp_gateway_host if stored is not None else ""
+
+
+def remove_gateway_host(route53: Any, zone_id: str, tenant: str, host: str) -> None:
+    """Delete the alias record of the tenant's gateway host, when the zone holds one."""
+    listed = route53.list_resource_record_sets(
+        HostedZoneId=zone_id, StartRecordName=host, StartRecordType="A", MaxItems="1"
+    )["ResourceRecordSets"]
+    records = [
+        record
+        for record in listed
+        if record["Type"] == "A" and record["Name"].rstrip(".").lower() == host.lower()
+    ]
+    if not records:
+        print(f"{LOG} the gateway zone holds no record of {host}")
+        return
+    route53.change_resource_record_sets(
+        HostedZoneId=zone_id,
+        ChangeBatch={
+            "Comment": f"MCP gateway of removed tenant {tenant}",
+            "Changes": [{"Action": "DELETE", "ResourceRecordSet": records[0]}],
+        },
+    )
+    print(f"{LOG} {host} no longer names the {tenant} MCP gateway")
+
+
+def teardown(session: Any, eks: dict[str, Any], tenant: str) -> int:
+    zone_id = eks.get("mcp_gateway_zone_id") or ""
+    host = tenant_gateway_host(session, eks, tenant) if zone_id else ""
+    exit_code = run_deployer(
+        session.client("ecs"), session.client("logs"), eks["deployer"], ["teardown-tenant", tenant]
+    )
+    if host:
+        remove_gateway_host(session.client("route53"), zone_id, tenant, host)
+    return exit_code
+
+
 def deploy(session: Any, eks: dict[str, Any] | None, command: list[str]) -> int:
     if not eks or not eks.get("deployer"):
         print(f"{LOG} the composition root has no EKS cluster or eks-deployer image, skipping")
         return 0
-    hosts = (eks.get("mcp_gateway_hosts") or {}) if command[0] == "deploy" else {}
+    if command[0] == "teardown-tenant":
+        if len(command) != 2:
+            raise DeployError("teardown-tenant names one tenant")
+        return teardown(session, eks, command[1])
+    hosts = gateway_hosts(session, eks) if command[0] == "deploy" else {}
     if hosts:
         check_gateway_certificate(session.client("acm"), eks["mcp_gateway_certificate_arn"], hosts)
     if command[0] == "deploy":
-        secretsmanager = session.client("secretsmanager")
-        tenants = eks.get("tenants") or []
-        keys = platform_mounted_keys(mounted_secret_keys(), eks["secret_arns"], tenants)
-        unset = unset_secrets(keys, eks["secret_arns"], secretsmanager)
-        unset += unset_tenant_secrets(tenants, secretsmanager)
-        for key in unset:
-            print(f"{LOG} {key} has no value, so the pods that mount it start without it")
-        command = command + [part for key in unset for part in ("--omit-secret", key)]
+        try:
+            require_platform_escalation(eks.get("environment_config") or {})
+        except RenderError as exc:
+            raise DeployError(str(exc)) from None
     exit_code = run_deployer(
         session.client("ecs"), session.client("logs"), eks["deployer"], command
     )
@@ -261,6 +275,12 @@ def deploy(session: Any, eks: dict[str, Any] | None, command: list[str]) -> int:
         publish_gateway_hosts(
             session.client("route53"), eks["mcp_gateway_zone_id"], hosts, balancers
         )
+    if command[0] == "deploy":
+        from scripts import deployed_images
+
+        task_definition = eks["deployer"]["tasks"][TASK]["task_definition"]
+        images = deployed_images.task_definition_images(session.client("ecs"), [task_definition])
+        deployed_images.protect(session.client("ecr"), images, LOG)
     return exit_code
 
 
@@ -272,11 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         default=["deploy"],
         help=(
-            "deploy, check-policies, or restart DEPLOYMENT... "
-            "(namespace/name, tenant-workers, or mcp-gateway)"
+            "deploy, check-policies, teardown-tenant TENANT, or restart DEPLOYMENT... "
+            "(namespace/name, tenant-workers, tenant-review-workers, mcp-gateway, or a tenant "
+            "secret name)"
         ),
     )
-    args = parser.parse_args(argv)
+    args, flags = parser.parse_known_args(argv)
 
     from scripts.aws_clients import configure_aws_fips
     from scripts.config import get_settings
@@ -287,7 +308,8 @@ def main(argv: list[str] | None = None) -> int:
 
     session = boto3.Session(region_name=args.region or settings.aws_region)
     try:
-        return deploy(session, _terraform_eks(dict(os.environ)), args.command or ["deploy"])
+        command = [*(args.command or ["deploy"]), *flags]
+        return deploy(session, _terraform_eks(dict(os.environ)), command)
     except DeployError as exc:
         print(f"{LOG} {exc}", file=sys.stderr)
         return 1

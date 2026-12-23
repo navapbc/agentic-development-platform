@@ -11,6 +11,7 @@ from typing import Any, Protocol
 
 from database.engine import shared_platform_engine
 from database.models.schema import side_effects
+from scripts.config import get_settings
 from sqlalchemy import Interval, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -23,6 +24,7 @@ CLAIM_LEASE_SECONDS = 300
 _INTAKE_START = "intake_start"
 _UNIT_SEPARATOR = "\x1f"
 _TENANT_MARK = "@"
+_PRIMARY_KEY = [side_effects.c.tenant, side_effects.c.side_effect_key]
 
 Effect = Callable[[], Any] | Callable[[], Awaitable[Any]]
 
@@ -33,6 +35,9 @@ class SideEffectRef:
     execution_id: str
     operation: str
     target: str
+    tenant: str = ""
+    """The tenant whose ledger records the effect, or empty for the tenant this process serves.
+    The key leaves it out, so each tenant's ledger holds its own record under the same key."""
 
 
 @dataclass(frozen=True)
@@ -48,6 +53,10 @@ class SideEffectOutcome:
 
 def _seconds(seconds: int) -> Any:
     return literal(timedelta(seconds=seconds), Interval())
+
+
+def ref_tenant(ref: SideEffectRef) -> str:
+    return ref.tenant or get_settings().tenant
 
 
 def side_effect_key(ref: SideEffectRef) -> str:
@@ -137,6 +146,7 @@ class PostgresSideEffectLedger:
 
     async def reserve(self, ref: SideEffectRef) -> SideEffectOutcome:
         key = side_effect_key(ref)
+        tenant = ref_tenant(ref)
         engine = self._get_engine()
         async with engine.begin() as conn:
             existing = (
@@ -145,7 +155,7 @@ class PostgresSideEffectLedger:
                         side_effects.c.side_effect_key,
                         side_effects.c.status,
                         side_effects.c.result,
-                    ).where(side_effects.c.side_effect_key == key)
+                    ).where(side_effects.c.tenant == tenant, side_effects.c.side_effect_key == key)
                 )
             ).first()
             if existing is None and _intake_start_repo(ref):
@@ -157,6 +167,7 @@ class PostgresSideEffectLedger:
                             side_effects.c.result,
                             side_effects.c.target,
                         )
+                        .where(side_effects.c.tenant == tenant)
                         .where(side_effects.c.task_id == ref.task_id)
                         .where(side_effects.c.execution_id == ref.execution_id)
                         .where(side_effects.c.operation == ref.operation)
@@ -180,8 +191,9 @@ class PostgresSideEffectLedger:
                     operation=ref.operation,
                     target=ref.target,
                     status=_PENDING,
+                    tenant=tenant,
                 )
-                .on_conflict_do_nothing(index_elements=[side_effects.c.side_effect_key])
+                .on_conflict_do_nothing(index_elements=_PRIMARY_KEY)
             )
         return SideEffectOutcome(key, replayed=False, result=None, reentrant=existing is not None)
 
@@ -191,6 +203,7 @@ class PostgresSideEffectLedger:
         async with engine.begin() as conn:
             await conn.execute(
                 update(side_effects)
+                .where(side_effects.c.tenant == ref_tenant(ref))
                 .where(side_effects.c.side_effect_key == key)
                 .values(status=_COMPLETED, result=result)
             )
@@ -204,6 +217,7 @@ class PostgresSideEffectLedger:
         crashed between the reservation and the record.
         """
         key = side_effect_key(ref)
+        tenant = ref_tenant(ref)
         engine = self._get_engine()
         async with engine.begin() as conn:
             completed = await self._completed(conn, ref, key)
@@ -219,8 +233,9 @@ class PostgresSideEffectLedger:
                         operation=ref.operation,
                         target=ref.target,
                         status=_PENDING,
+                        tenant=tenant,
                     )
-                    .on_conflict_do_nothing(index_elements=[side_effects.c.side_effect_key])
+                    .on_conflict_do_nothing(index_elements=_PRIMARY_KEY)
                     .returning(side_effects.c.side_effect_key)
                 )
             ).first()
@@ -229,6 +244,7 @@ class PostgresSideEffectLedger:
             row = (
                 await conn.execute(
                     select(side_effects.c.status, side_effects.c.result, side_effects.c.updated_at)
+                    .where(side_effects.c.tenant == tenant)
                     .where(side_effects.c.side_effect_key == key)
                     .with_for_update()
                 )
@@ -238,6 +254,7 @@ class PostgresSideEffectLedger:
             stale = (
                 await conn.execute(
                     update(side_effects)
+                    .where(side_effects.c.tenant == tenant)
                     .where(side_effects.c.side_effect_key == key)
                     .where(side_effects.c.status == _PENDING)
                     .where(side_effects.c.updated_at < func.now() - _seconds(CLAIM_LEASE_SECONDS))
@@ -250,9 +267,11 @@ class PostgresSideEffectLedger:
         return SideEffectOutcome(key, replayed=False, result=None, reentrant=True)
 
     async def _completed(self, conn: Any, ref: SideEffectRef, key: str) -> tuple[str, Any] | None:
+        tenant = ref_tenant(ref)
         row = (
             await conn.execute(
                 select(side_effects.c.result)
+                .where(side_effects.c.tenant == tenant)
                 .where(side_effects.c.side_effect_key == key)
                 .where(side_effects.c.status == _COMPLETED)
             )
@@ -264,6 +283,7 @@ class PostgresSideEffectLedger:
         scoped_rows = (
             await conn.execute(
                 select(side_effects.c.side_effect_key, side_effects.c.result, side_effects.c.target)
+                .where(side_effects.c.tenant == tenant)
                 .where(side_effects.c.task_id == ref.task_id)
                 .where(side_effects.c.execution_id == ref.execution_id)
                 .where(side_effects.c.operation == ref.operation)
@@ -276,11 +296,18 @@ class PostgresSideEffectLedger:
                 return scoped.side_effect_key, scoped.result
         return None
 
+    async def lookup(self, ref: SideEffectRef) -> Any | None:
+        """Return the result recorded under ``ref``, or None when no effect completed under it."""
+        async with self._get_engine().connect() as conn:
+            completed = await self._completed(conn, ref, side_effect_key(ref))
+        return completed[1] if completed else None
+
     async def release(self, ref: SideEffectRef) -> None:
         """Leave a pending reservation for the next caller to take over at once."""
         async with self._get_engine().begin() as conn:
             await conn.execute(
                 update(side_effects)
+                .where(side_effects.c.tenant == ref_tenant(ref))
                 .where(side_effects.c.side_effect_key == side_effect_key(ref))
                 .where(side_effects.c.status == _PENDING)
                 .values(updated_at=func.now() - _seconds(CLAIM_LEASE_SECONDS + 1))
@@ -299,41 +326,53 @@ class PostgresSideEffectLedger:
 
 
 class InMemorySideEffectLedger:
+    """A ledger that holds each tenant's records apart under the same key, as the table's primary
+    key of tenant and key does."""
+
     def __init__(self) -> None:
-        self._records: dict[str, tuple[SideEffectRef, Any]] = {}
-        self._pending: dict[str, SideEffectRef] = {}
-        self._running: set[str] = set()
+        self._records: dict[tuple[str, str], tuple[SideEffectRef, Any]] = {}
+        self._pending: dict[tuple[str, str], SideEffectRef] = {}
+        self._running: set[tuple[str, str]] = set()
+
+    def _recorded(self, ref: SideEffectRef) -> dict[str, SideEffectRef]:
+        tenant = ref_tenant(ref)
+        return {key: record[0] for (owner, key), record in self._records.items() if owner == tenant}
+
+    def _reserved(self, ref: SideEffectRef) -> dict[str, SideEffectRef]:
+        tenant = ref_tenant(ref)
+        return {key: pending for (owner, key), pending in self._pending.items() if owner == tenant}
 
     async def reserve(self, ref: SideEffectRef) -> SideEffectOutcome:
-        key = side_effect_key(ref)
-        existing_key = _matching_ref_key(
-            {record_key: record[0] for record_key, record in self._records.items()}, ref
-        )
+        tenant, key = ref_tenant(ref), side_effect_key(ref)
+        existing_key = _matching_ref_key(self._recorded(ref), ref)
         if existing_key is not None:
             return SideEffectOutcome(
-                existing_key, replayed=True, result=self._records[existing_key][1]
+                existing_key, replayed=True, result=self._records[tenant, existing_key][1]
             )
-        pending_key = _matching_ref_key(self._pending, ref)
-        reentrant = pending_key is not None
-        self._pending[key] = ref
+        reentrant = _matching_ref_key(self._reserved(ref), ref) is not None
+        self._pending[tenant, key] = ref
         return SideEffectOutcome(key, replayed=False, result=None, reentrant=reentrant)
 
+    async def lookup(self, ref: SideEffectRef) -> Any | None:
+        key = _matching_ref_key(self._recorded(ref), ref)
+        return self._records[ref_tenant(ref), key][1] if key is not None else None
+
     async def record(self, ref: SideEffectRef, result: Any) -> SideEffectOutcome:
-        key = side_effect_key(ref)
-        self._records[key] = (ref, result)
-        self._pending.pop(key, None)
+        tenant, key = ref_tenant(ref), side_effect_key(ref)
+        self._records[tenant, key] = (ref, result)
+        self._pending.pop((tenant, key), None)
         return SideEffectOutcome(key, replayed=False, result=result)
 
     async def run_once(self, ref: SideEffectRef, effect: Effect) -> SideEffectOutcome:
-        key = side_effect_key(ref)
-        if key in self._running:
-            return SideEffectOutcome(key, replayed=False, result=None, in_flight=True)
+        scope = (ref_tenant(ref), side_effect_key(ref))
+        if scope in self._running:
+            return SideEffectOutcome(scope[1], replayed=False, result=None, in_flight=True)
         reserved = await self.reserve(ref)
         if reserved.replayed:
             return reserved
-        self._running.add(key)
+        self._running.add(scope)
         try:
             result = await _resolve(effect)
         finally:
-            self._running.discard(key)
+            self._running.discard(scope)
         return await self.record(ref, result)

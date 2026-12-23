@@ -6,7 +6,8 @@ the SBOM against the vulnerability data the ECR scan uses, so an image that fail
 the scan gate a tenant pod's pull passes through. Nothing is pushed.
 
 `inv image-scan --image REF` scans any image the local Docker holds or can pull, and
-`inv publish-platform-images` scans every image before it pushes it.
+`inv publish-platform-images` scans every image before it pushes it. `--directory PATH` scans the
+files under a directory instead, such as the release binaries the daily upstream check fetches.
 """
 
 from __future__ import annotations
@@ -24,11 +25,17 @@ from typing import Any
 
 from services import process
 
+from scripts.docker_api import Docker, DockerError, Mount
+
 LOG = "[image-scan]"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCANNER_NAME = "agentic-dev-platform-image-scan"
 SEVERITIES = ("low", "medium", "high", "critical")
+# The Inspector Scan API rates a Dockerfile best-practice check `info`. An unscored vulnerability
+# arrives as `none`, `unknown`, or `untriaged`, and blocks.
+INFORMATIONAL = frozenset({"info", "informational"})
 _SCAN_TIMEOUT_SECONDS = 1800
+DIRECTORY_MOUNT = "/scan"
 
 Runner = Callable[..., process.CompletedProcess[Any]]
 
@@ -76,12 +83,9 @@ def scanner_image(arch: str, run: Runner = process.run) -> str:
 
     spec = ImageSpec(SCANNER_NAME, "docker/image-scan.Dockerfile", ())
     image = f"{SCANNER_NAME}:{content_hash(spec, REPO_ROOT)}-{arch}"
-    present = run(
-        ["docker", "image", "inspect", image],
-        timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
-        capture_output=True,
-    )
-    if present.returncode != 0:
+    with Docker(timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS) as docker:
+        present = docker.image(image) is not None
+    if not present:
         build_locally([(spec, image, {})], arch, REPO_ROOT, run)
     return image
 
@@ -97,55 +101,59 @@ class ImageScanner:
         block: str = "high",
         exceptions: Sequence[Any] = (),
         run: Runner = process.run,
+        docker: Docker | None = None,
     ) -> None:
         self.session = session
         self.arch = arch
-        self.blocking = frozenset(SEVERITIES[SEVERITIES.index(block.lower()) :])
+        self.passing = frozenset(SEVERITIES[: SEVERITIES.index(block.lower())]) | INFORMATIONAL
         self.exceptions = tuple(exceptions)
         self.run = run
+        self.docker = docker
         self._scanner = ""
+
+    def _generate(self, work: Path, volumes: Sequence[str], *arguments: str) -> dict[str, Any]:
+        """Run the SBOM generator over the mounted volumes and return the SBOM it writes."""
+        if not self._scanner:
+            self._scanner = scanner_image(self.arch, self.run)
+        mounts = [Mount(str(work), "/work")]
+        for volume in volumes:
+            source, target, *mode = volume.split(":")
+            mounts.append(Mount(source, target, read_only=mode == ["ro"]))
+        result = self._docker().run(
+            self._scanner,
+            [*arguments, "--outfile", "/work/sbom.json", "--disable-progress-bar", "--quiet"],
+            mounts=mounts,
+            user=f"{os.getuid()}:{os.getgid()}",
+            pull=False,
+        )
+        if result.exit_code != 0:
+            raise DockerError(
+                f"the SBOM generator exited {result.exit_code}: {result.stderr.strip()}"
+            )
+        return json.loads((work / "sbom.json").read_text(encoding="utf-8"))
+
+    def _docker(self) -> Docker:
+        if self.docker is None:
+            self.docker = Docker(timeout=_SCAN_TIMEOUT_SECONDS)
+        return self.docker
 
     def sbom(self, image: str) -> dict[str, Any]:
         """Return the CycloneDX SBOM of an image the local Docker holds."""
-        if not self._scanner:
-            self._scanner = scanner_image(self.arch, self.run)
         with tempfile.TemporaryDirectory(prefix="image-scan-") as directory:
             work = Path(directory)
-            self.run(
-                [
-                    "docker",
-                    "save",
-                    "--platform",
-                    f"linux/{self.arch}",
-                    "--output",
-                    str(work / "image.tar"),
-                    image,
-                ],
-                timeout=_SCAN_TIMEOUT_SECONDS,
-                check=True,
+            self._docker().save(image, work / "image.tar", f"linux/{self.arch}")
+            return self._generate(work, (), "container", "--image", "/work/image.tar")
+
+    def directory_sbom(self, path: Path) -> dict[str, Any]:
+        """Return the CycloneDX SBOM of the files under a host directory, such as binaries."""
+        with tempfile.TemporaryDirectory(prefix="image-scan-") as directory:
+            return self._generate(
+                Path(directory),
+                (f"{path.resolve()}:{DIRECTORY_MOUNT}:ro",),
+                "directory",
+                "--path",
+                DIRECTORY_MOUNT,
             )
-            self.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--user",
-                    f"{os.getuid()}:{os.getgid()}",
-                    "--volume",
-                    f"{work}:/work",
-                    self._scanner,
-                    "container",
-                    "--image",
-                    "/work/image.tar",
-                    "--outfile",
-                    "/work/sbom.json",
-                    "--disable-progress-bar",
-                    "--quiet",
-                ],
-                timeout=_SCAN_TIMEOUT_SECONDS,
-                check=True,
-            )
-            return json.loads((work / "sbom.json").read_text(encoding="utf-8"))
 
     def findings(self, sbom: dict[str, Any]) -> list[Finding]:
         client = self.session.client("inspector-scan")
@@ -161,19 +169,26 @@ class ImageScanner:
 
     def scan(self, image: str, keys: Iterable[str] = ()) -> ScanResult:
         """Scan a local image, where `keys` name the digest references an exception may cite."""
+        return self._result(image, self.sbom(image), keys)
+
+    def scan_directory(self, path: Path) -> ScanResult:
+        """Scan the files under a directory, which no image exception can cite."""
+        return self._result(str(path), self.directory_sbom(path), ())
+
+    def _result(self, subject: str, sbom: dict[str, Any], keys: Iterable[str]) -> ScanResult:
         from services.integration.image_policy import accepted, parse_reference
 
         references = [parse_reference(key) for key in keys]
         today = datetime.now(UTC).date()
         blocking, excepted = [], []
-        for finding in _merged(self.findings(self.sbom(image))):
-            if finding.severity not in self.blocking:
+        for finding in _merged(self.findings(sbom)):
+            if finding.severity in self.passing:
                 continue
             if any(accepted(self.exceptions, ref, finding.id, today) for ref in references):
                 excepted.append(finding)
             else:
                 blocking.append(finding)
-        return ScanResult(image, tuple(blocking), tuple(excepted))
+        return ScanResult(subject, tuple(blocking), tuple(excepted))
 
 
 def _merged(findings: Iterable[Finding]) -> list[Finding]:
@@ -207,7 +222,10 @@ def load_exceptions(path: str, scope: str = "platform") -> tuple[Any, ...]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", action="append", required=True, help="Image to scan.")
+    parser.add_argument("--image", action="append", default=[], help="Image to scan.")
+    parser.add_argument(
+        "--directory", action="append", default=[], help="Directory of files, such as binaries."
+    )
     parser.add_argument("--arch", default="arm64", help="Platform of the image to scan.")
     parser.add_argument(
         "--block-severity", default="high", choices=SEVERITIES, help="Lowest blocking severity."
@@ -215,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--exceptions", default="", help="An image_exceptions.yaml to honour.")
     parser.add_argument("--region", default="", help="Inspector region. Defaults to AWS_REGION.")
     args = parser.parse_args(argv)
+    if not args.image and not args.directory:
+        parser.error("name an --image or a --directory to scan")
 
     import boto3
 
@@ -228,8 +248,9 @@ def main(argv: list[str] | None = None) -> int:
         exceptions=load_exceptions(args.exceptions),
     )
     failed = 0
-    for image in args.image:
-        result = scanner.scan(image, [image])
+    results = [scanner.scan(image, [image]) for image in args.image]
+    results += [scanner.scan_directory(Path(path)) for path in args.directory]
+    for result in results:
         print(f"{LOG} {result.describe()}")
         for line in result.detail():
             print(f"{LOG}   {line}")

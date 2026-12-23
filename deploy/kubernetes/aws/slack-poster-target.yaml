@@ -1,0 +1,18 @@
+# Registers the Slack posting service's pods in the target group of its management listener's
+# internal load balancer, which the container-services module creates and its
+# slack_poster_target_group_arn output names. The module manages the security group rules, so the
+# controller manages none.
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: slack-poster
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: slack-poster
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  serviceRef:
+    name: slack-poster
+    port: 8161
+  targetGroupARN: arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/agentic-platform-slack-poster/0000000000000000
+  targetType: ip

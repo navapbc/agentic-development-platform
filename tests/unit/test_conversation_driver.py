@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from openhands.runtime.caps import RuntimeCaps
 from openhands.runtime.conversation import RemoteConversationDriver, _coding_agent_directive
@@ -66,7 +67,8 @@ def remote_conversation(monkeypatch, tmp_path):
 
         def run(self):
             if "error" in observed:
-                raise RuntimeError(observed["error"])
+                error = observed["error"]
+                raise error if isinstance(error, BaseException) else RuntimeError(error)
             for event in events:
                 self.state.events.append(event)
             self.state.events = EventLog(LocalFileStore(str(tmp_path)))
@@ -164,6 +166,54 @@ def test_remote_driver_preserves_error_summary_and_closes_conversation(remote_co
     assert result.status == "failed"
     assert result.terminal_reason == "error"
     assert observed["closed"]
+
+
+_BEDROCK_UNREACHABLE = (
+    "Conversation run failed for id=c-1: LLMServiceUnavailableError: litellm.APIConnectionError: "
+    'Error code: 500 - {"error": {"message": "litellm.APIConnectionError: BedrockException - '
+    "Cannot connect to host bedrock-runtime.us-east-1.amazonaws.com:443 ssl:default "
+    '[Connect call failed]"}}'
+)
+
+
+def _connect_error(url: str) -> RuntimeError:
+    error = RuntimeError("Conversation run failed")
+    error.__cause__ = httpx.ConnectError("Connection refused", request=httpx.Request("POST", url))
+    return error
+
+
+@pytest.mark.parametrize(
+    ("error", "hop"),
+    [
+        (RuntimeError(_BEDROCK_UNREACHABLE), "bedrock_path"),
+        (_connect_error("http://litellm.invalid/v1/chat/completions"), "litellm"),
+    ],
+)
+def test_remote_driver_raises_model_unavailable_on_a_model_path_failure(
+    remote_conversation, error, hop
+):
+    from services.orchestration.model_path import MODEL_UNAVAILABLE, model_unavailable_hop
+    from temporalio.exceptions import ApplicationError
+
+    _, observed, run = remote_conversation
+    observed["error"] = error
+
+    with pytest.raises(ApplicationError) as raised:
+        run()
+
+    assert raised.value.type == MODEL_UNAVAILABLE
+    assert raised.value.non_retryable
+    assert model_unavailable_hop(raised.value) == hop
+    assert observed["closed"]
+
+
+def test_remote_driver_fails_a_connection_error_to_the_sandbox(remote_conversation):
+    _, observed, run = remote_conversation
+    observed["error"] = _connect_error("http://sandbox.invalid/api/conversations")
+
+    result = run()
+
+    assert (result.status, result.terminal_reason) == ("failed", "error")
 
 
 @pytest.mark.parametrize("callback_count", [0, 1])

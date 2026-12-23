@@ -112,3 +112,91 @@ func TestTheProxyRefusesTLSOlderThan12(t *testing.T) {
 		t.Fatalf("minimum TLS version %x", server.TLSConfig.MinVersion)
 	}
 }
+
+func TestACertificateFromTheEnvironmentNeedsItsKey(t *testing.T) {
+	issued, err := issue(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SERVED_CERTIFICATE", string(issued.certificatePEM))
+	t.Setenv("EMPTY_KEY", "")
+	for _, flags := range [][]string{
+		{"-cert-env", "SERVED_CERTIFICATE"},
+		{"-cert-env", "SERVED_CERTIFICATE", "-key-env", "EMPTY_KEY"},
+	} {
+		args := append([]string{"proxy", "-upstream", "http://127.0.0.1:8000"}, flags...)
+		if err := run(args); err == nil {
+			t.Fatalf("%v was accepted", flags)
+		}
+	}
+}
+
+func TestTheProxyServesTheCertificateTheEnvironmentHolds(t *testing.T) {
+	pinned, err := issue(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SERVED_CERTIFICATE", string(pinned.certificatePEM))
+	t.Setenv("SERVED_KEY", string(pinned.keyPEM))
+	served, err := fromEnv("SERVED_CERTIFICATE", "SERVED_KEY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	target, _ := url.Parse(upstream.URL)
+	server, err := newServer("127.0.0.1:0", target, served)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go server.ServeTLS(listener, "", "")
+	defer server.Close()
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pinned.certificatePEM)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost", MinVersion: tls.VersionTLS12}}}
+	response, err := client.Get("https://" + listener.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		t.Fatalf("status %d", response.StatusCode)
+	}
+}
+
+func TestACertificateFileNeedsItsKeyAndExcludesTheEnvironment(t *testing.T) {
+	issued, err := issue(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := write(dir, issued, true, -1, -1); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SERVED_CERTIFICATE", string(issued.certificatePEM))
+	t.Setenv("SERVED_KEY", string(issued.keyPEM))
+	certificate, key := filepath.Join(dir, certificateFile), filepath.Join(dir, keyFile)
+	for _, flags := range [][]string{
+		{"-cert-file", certificate},
+		{"-cert-file", certificate, "-key-file", filepath.Join(dir, "missing.pem")},
+		{"-cert-file", certificate, "-key-file", key, "-cert-env", "SERVED_CERTIFICATE", "-key-env", "SERVED_KEY"},
+	} {
+		args := append([]string{"proxy", "-upstream", "http://127.0.0.1:8000"}, flags...)
+		if err := run(args); err == nil {
+			t.Fatalf("%v was accepted", flags)
+		}
+	}
+	served, err := fromFiles(certificate, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(served.certificatePEM) != string(issued.certificatePEM) || string(served.keyPEM) != string(issued.keyPEM) {
+		t.Fatal("the files' certificate and key were not served")
+	}
+}

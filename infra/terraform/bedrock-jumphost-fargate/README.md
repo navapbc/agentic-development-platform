@@ -1,6 +1,6 @@
 # bedrock-jumphost-fargate
 
-Optional, toggleable Terraform module that provisions an ephemeral ECS Fargate jumphost for reaching the private `bedrock-runtime` interface endpoint from a laptop during local testing. It is scoped to port-forwarding to the Bedrock endpoint and, when the `temporal-control-plane` module admits its task group, to the Temporal UI load balancer. Nothing is created unless `create_jumphost = true`.
+Optional, toggleable Terraform module that provisions an ephemeral ECS Fargate jumphost for reaching the private `bedrock-runtime` interface endpoint from a laptop during local testing. It is scoped to port-forwarding to the Bedrock endpoint and, when the `temporal-control-plane` module admits its task group, to the Temporal UI tasks. Nothing is created unless `create_jumphost = true`.
 
 There is no standing host and no SSH. A per-session task runs a minimal image that sleeps for a TTL, and access is ECS Exec over an SSM data channel. The connect script starts a task, waits for it, and opens a port-forward to the Bedrock endpoint.
 
@@ -44,7 +44,7 @@ To pin a scanned image for production, set `image_uri` to a `repo@sha256` digest
 
 ## Hardened posture
 
-- Image provenance. `docker/jumphost-base/Dockerfile` defaults `AL2023_IMAGE` to `public.ecr.aws/amazonlinux/amazonlinux:2023-minimal@sha256:158a9044f9dc0777f098b76c8b54346f6ed4560b9a6a416dec7a5ba3bc483af4` and `AL2023_RELEASE` to `2023.12.20261112`. The publish replaces `AL2023_IMAGE` with the hardened base that `docker/al2023/base.Dockerfile` builds from the same digest, which `docker/al2023/versions.env` pins for every platform image.
+- Image provenance. `docker/jumphost-base/Dockerfile` declares `AL2023_IMAGE` with no default, so it builds only on the hardened base the publish passes. `docker/al2023/base.Dockerfile` builds that base from the `public.ecr.aws/amazonlinux/amazonlinux:2023-minimal` digest and the Amazon Linux release that `docker/al2023/versions.env` pins for every platform image, and its `dnf` resolves packages from that release.
 - CIS hardening. The hardened base applies the CIS Amazon Linux 2023 Level 2 Server remediation, and the jumphost Dockerfile runs `cis-harden` again as its last root step. The publish scans the base and the image with OpenSCAP and writes the ARF results, the HTML report, the per-rule results, and the blocking rules under `--cis-evidence`, `cis-evidence/al2023-base/` and `cis-evidence/jumphost-base/` by default, the directory the `publish-images` workflow uploads for the platform images. `docker/al2023/cis-accepted.txt` lists the accepted rules with their reasons.
 - Runtime user. The image ends with `USER 65534:65534`, so the entrypoint runs with UID and GID 65534 and no root privileges.
 - Registry. The `ecr` module creates the repository with `scan_on_push = true`, `image_tag_mutability = "IMMUTABLE"`, and KMS encryption under a customer-managed key, a key the module owns or the `kms_key_arn` it receives. These settings are fixed and not inputs.
@@ -73,10 +73,10 @@ Each statement is an inline policy on its role. A statement with a `*` resource 
 
 ## Security summary
 
-- Task security group has no ingress. Egress is 443 to the shared endpoint security group, to S3 through the gateway endpoint prefix list when `attach_s3_egress` is true, to `additional_egress_cidrs`, and to the destinations other modules admit the group to, such as the Temporal UI load balancer.
+- Task security group has no ingress. Egress is 443 to the shared endpoint security group, to S3 through the gateway endpoint prefix list when `attach_s3_egress` is true, to `additional_egress_cidrs`, and to the destinations other modules admit the group to, such as port 8080 of the Temporal UI tasks.
 - Task role holds only the ECS Exec channel actions, `kms:Decrypt` on the exec key, and the session log write. The execution role holds ECR pull scoped to `ecr_repository_arn`, the container log write, and secret reads scoped to injected ARNs. See [Role statements](#role-statements).
 - The ECS Exec data channel is KMS-encrypted and every session is logged to CloudWatch and to a hardened S3 bucket with versioning, encryption, a public-access block, a TLS-only policy, and read access restricted to an allowlist.
-- The CloudWatch log group is encrypted with the same customer-managed key, whose policy admits the CloudWatch Logs service for this log group only. The cluster has Container Insights enabled.
+- The CloudWatch log group is encrypted with the same customer-managed key, whose policy admits the CloudWatch Logs service for this log group only. `container_insights` sets the cluster's Container Insights level, `enabled` by default.
 - The exec-log bucket sends S3 server access logs to the required `access_log_bucket`.
 - Private reachability for the task depends on the `vpc-endpoints` module providing `ssmmessages`, `ecr.api`, `ecr.dkr`, `logs`, `kms`, and the S3 gateway. The `logs` and `kms` endpoints are required because the task ships container logs to CloudWatch and the ECS Exec channel is KMS-encrypted.
 - The `secrets` input injects Secrets Manager values by ARN when a future jumphost needs a credential. A Bedrock port-forward needs none, so the default is empty.

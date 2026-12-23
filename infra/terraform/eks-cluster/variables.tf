@@ -39,8 +39,17 @@ variable "admin_principal_arns" {
   default     = {}
 }
 
+variable "token_reviewers" {
+  description = "Principals outside the cluster that verify pods' projected service account tokens through the TokenReview API, such as the Temporal server task role, keyed by a static label. Each joins only the token reviewers group, and its security group reaches the private API endpoint on 443."
+  type = map(object({
+    principal_arn     = string
+    security_group_id = string
+  }))
+  default = {}
+}
+
 variable "platform_node_group" {
-  description = "Instance types and scaling of the platform node group, which runs the platform workloads and the cluster add-ons. The instance types must be Graviton, because the images are arm64."
+  description = "Instance types and scaling of the platform node group, which runs the platform workloads and the cluster add-ons. The instance types must be Graviton, because the images are arm64, and outside the burstable t family, because the platform pods take their security groups from branch network interfaces, which need ENI trunking."
   type = object({
     instance_types = optional(list(string), ["m7g.large"])
     min_size       = optional(number, 1)
@@ -53,6 +62,11 @@ variable "platform_node_group" {
   validation {
     condition     = alltrue([for type in var.platform_node_group.instance_types : can(regex("^[a-z]+[0-9]+g[a-z]*\\.", type))])
     error_message = "platform_node_group.instance_types must be Graviton (arm64) instance types, such as m7g.large."
+  }
+
+  validation {
+    condition     = alltrue([for type in var.platform_node_group.instance_types : !startswith(type, "t")])
+    error_message = "platform_node_group.instance_types must support ENI trunking, which the burstable t family does not, because the platform pods take their security groups from branch network interfaces. Use a type such as m6g.large."
   }
 }
 
@@ -109,12 +123,13 @@ variable "platform_namespace" {
 }
 
 variable "workloads" {
-  description = "Platform workloads that receive a Pod Identity role, keyed by a static name, each with its service account, its namespace, platform_namespace unless set, the IAM policies attached to its role, such as the bedrock:InvokeModel policy of bedrock-iam for litellm, and tags added to its role beside tags, such as a principal tag a bucket policy matches."
+  description = "Platform workloads that receive a Pod Identity role, keyed by a static name, each with its service account, its namespace, platform_namespace unless set, the IAM policies attached to its role, such as the bedrock:InvokeModel policy of bedrock-iam for litellm, tags added to its role beside tags, such as a principal tag a bucket policy matches, and the permissions boundary of its role, such as the tenant boundary for a tenant's workers."
   type = map(object({
-    service_account = string
-    namespace       = optional(string)
-    policy_arns     = optional(list(string), [])
-    tags            = optional(map(string), {})
+    service_account      = string
+    namespace            = optional(string)
+    policy_arns          = optional(list(string), [])
+    tags                 = optional(map(string), {})
+    permissions_boundary = optional(string)
   }))
   default = {
     activity_worker = { service_account = "activity-worker" }
@@ -123,7 +138,7 @@ variable "workloads" {
 
   validation {
     condition     = length(setintersection(keys(var.workloads), ["load_balancer_controller", "vpc_cni", "efs_csi_controller", "efs_csi_node"])) == 0
-    error_message = "workloads must not use the names of the kube-system roles: load_balancer_controller, vpc_cni, efs_csi_controller, or efs_csi_node."
+    error_message = "workloads must not use the names of the add-on roles: load_balancer_controller, vpc_cni, efs_csi_controller, or efs_csi_node."
   }
 }
 

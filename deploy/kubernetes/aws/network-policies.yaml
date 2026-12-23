@@ -1,6 +1,86 @@
 # NetworkPolicies for strict mode, where a pod that no policy selects is denied all traffic.
 # Host-networked pods are exempt. 10.0.0.0/16 stands for the VPC CIDR, and 172.20.0.0/16 for the
-# cluster's service CIDR. 169.254.170.23 is the EKS Pod Identity agent on each node.
+# cluster's service CIDR. 169.254.170.23 is the EKS Pod Identity agent on each node. The render sets
+# the platform-baseline SMTP port, 587 here, to SMTP_PORT of the platform environment.
+# 169.254.169.253 is the VPC DNS resolver CoreDNS forwards to.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coredns-baseline
+  namespace: coredns
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {}
+        - ipBlock:
+            cidr: 10.0.0.0/16
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/16
+        - ipBlock:
+            cidr: 169.254.169.253/32
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: 172.20.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: efs-csi-baseline
+  namespace: aws-efs-csi-driver
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+      ports:
+        - protocol: TCP
+          port: 80
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: coredns
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: 172.20.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -21,7 +101,84 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
+              kubernetes.io/metadata.name: coredns
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: 172.20.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: load-balancer-controller-baseline
+  namespace: aws-load-balancer-controller
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/16
+      ports:
+        - protocol: TCP
+          port: 9443
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 169.254.170.23/32
+      ports:
+        - protocol: TCP
+          port: 80
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: coredns
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: 172.20.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-sandbox-controller-baseline
+  namespace: agent-sandbox-system
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: coredns
           podSelector:
             matchLabels:
               k8s-app: kube-dns
@@ -53,7 +210,7 @@ spec:
     - to:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
+              kubernetes.io/metadata.name: coredns
           podSelector:
             matchLabels:
               k8s-app: kube-dns
@@ -78,6 +235,12 @@ spec:
           port: 443
     - to:
         - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 587
+    - to:
+        - ipBlock:
             cidr: 10.0.0.0/16
       ports:
         - protocol: TCP
@@ -90,7 +253,28 @@ spec:
               app.kubernetes.io/name: litellm
       ports:
         - protocol: TCP
-          port: 4000
+          port: 4443
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: slack-poster
+      ports:
+        - protocol: TCP
+          port: 8160
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: tenant-broker
+      ports:
+        - protocol: TCP
+          port: 8170
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: coordination
+      ports:
+        - protocol: TCP
+          port: 8130
     - to:
         - namespaceSelector:
             matchLabels:
@@ -100,7 +284,7 @@ spec:
               app: openhands-sandbox
       ports:
         - protocol: TCP
-          port: 8000
+          port: 8443
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -122,7 +306,113 @@ spec:
               kubernetes.io/metadata.name: agent-sandbox
       ports:
         - protocol: TCP
-          port: 4000
+          port: 4443
+---
+# The network admits the tenant pods that call the broker, and the broker's internal load
+# balancer, whose security group admits only the tenant-admin management plane and the workflow
+# worker. The render points the load balancer's range at the load balancer's subnets, and leaves it
+# out when the environment has no load balancer. Each caller proves its identity to the broker.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenant-broker-ingress
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: tenant-broker
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: agentic-dev-platform/tenant
+                operator: Exists
+              - key: agentic-dev-platform/namespace-role
+                operator: In
+                values: [worker]
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [activity-worker, mcp-gateway]
+        - namespaceSelector:
+            matchExpressions:
+              - key: agentic-dev-platform/tenant
+                operator: Exists
+              - key: agentic-dev-platform/namespace-role
+                operator: In
+                values: [review]
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: review-worker
+      ports:
+        - protocol: TCP
+          port: 8170
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/16
+      ports:
+        - protocol: TCP
+          port: 8170
+---
+# The network admits the Slack posting service's management listener only from the listener's
+# internal load balancer, whose security group admits only the tenant-admin management plane. The
+# render points the range at the load balancer's subnets, and leaves the policy out when the
+# environment has no load balancer. The listener verifies the management plane's identity.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: slack-poster-management-ingress
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: slack-poster
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 10.0.0.0/16
+      ports:
+        - protocol: TCP
+          port: 8161
+---
+# The network admits only the tenant pods that call the coordination service, each of which proves
+# its tenant to the service.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coordination-ingress
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: coordination
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchExpressions:
+              - key: agentic-dev-platform/tenant
+                operator: Exists
+              - key: agentic-dev-platform/namespace-role
+                operator: In
+                values: [worker]
+          podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/name
+                operator: In
+                values: [activity-worker, mcp-gateway]
+      ports:
+        - protocol: TCP
+          port: 8130
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -158,27 +448,3 @@ metadata:
 spec:
   podSelector: {}
   policyTypes: [Ingress]
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: openhands-sandbox-ingress
-  namespace: agent-sandbox
-  labels:
-    app.kubernetes.io/part-of: agentic-dev-platform
-spec:
-  podSelector:
-    matchLabels:
-      app: openhands-sandbox
-  policyTypes: [Ingress]
-  ingress:
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: agentic-dev-platform
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: activity-worker
-      ports:
-        - protocol: TCP
-          port: 8000

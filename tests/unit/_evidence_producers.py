@@ -78,14 +78,26 @@ class FakeModelClient:
         return FakeModelResponse()
 
 
+class _ModelHttpx:
+    AsyncClient = staticmethod(lambda **_: FakeModelClient())
+
+    def __getattr__(self, name: str):
+        import httpx
+
+        return getattr(httpx, name)
+
+
 def patch_model_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(bedrock.httpx, "AsyncClient", lambda **_: FakeModelClient())
+    from tests.support import broker_model_keys
+
+    broker_model_keys(monkeypatch)
+    monkeypatch.setattr(bedrock, "httpx", _ModelHttpx())
 
 
 def patch_checks(monkeypatch: pytest.MonkeyPatch, *, exit_code: int = 0) -> None:
     import services.orchestration.checks.config as checks_config_mod
     import services.orchestration.checks.runner as runner_mod
-    import services.orchestration.gates.pod_runner as pod_mod
+    import services.orchestration.gates.claim_ops as claim_ops
     from services.orchestration.checks.config import ChecksConfig
 
     class _Runner:
@@ -99,11 +111,11 @@ def patch_checks(monkeypatch: pytest.MonkeyPatch, *, exit_code: int = 0) -> None
         checks_config_mod,
         "checks_for_repo",
         lambda repo, settings: ChecksConfig(
-            repo=repo, image="python:3.12-slim", command="pytest -q"
+            repo=repo, image="python:3.14-slim", command="pytest -q"
         ),
     )
     monkeypatch.setattr(runner_mod, "ChecksRunner", _Runner)
-    monkeypatch.setattr(pod_mod, "KubectlPodOps", lambda *a, **k: object())
+    monkeypatch.setattr(claim_ops, "pod_ops", lambda settings: object())
 
 
 def plan_request() -> PlanEvidenceRequest:

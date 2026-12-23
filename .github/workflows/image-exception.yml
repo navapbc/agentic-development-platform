@@ -1,9 +1,9 @@
-# Accepts one scan finding in one platform image by writing platform/image_exceptions.yaml in the
-# config bucket. The job runs in the image-exception GitHub environment, whose required reviewers
-# are configured in the repository settings under Environments. Enable "Prevent self-review" there
-# so the requester cannot approve the run, and limit its deployment branches to main, because the
-# AWS role trusts the job only on refs/heads/main. The job records the requester and the approving
-# reviewer in the entry.
+# Accepts the scan findings of one cause in one platform image by writing
+# platform/image_exceptions.yaml in the config bucket. The job runs in the image-exception GitHub
+# environment, whose required reviewers are configured in the repository settings under
+# Environments. Enable "Prevent self-review" there so the requester cannot approve the run, and
+# limit its deployment branches to main, because the AWS role trusts the job only on
+# refs/heads/main. The job records the requester and the approving reviewer in the entry.
 name: image-exception
 
 on:
@@ -13,12 +13,12 @@ on:
         description: The image as repository@sha256:digest.
         required: true
         type: string
-      finding:
-        description: The finding ID, such as a CVE.
+      findings:
+        description: The finding IDs of one cause, such as CVEs, separated by spaces.
         required: true
         type: string
       reason:
-        description: Why the platform accepts the finding.
+        description: Why the platform accepts the findings.
         required: true
         type: string
       expiry:
@@ -45,7 +45,7 @@ jobs:
       ARCH: arm64
       TENANT_CONFIG_BUCKET: ${{ vars.AWS_CONFIG_BUCKET }}
       IMAGE: ${{ inputs.image }}
-      FINDING: ${{ inputs.finding }}
+      FINDINGS: ${{ inputs.findings }}
       REASON: ${{ inputs.reason }}
       EXPIRY: ${{ inputs.expiry }}
     steps:
@@ -54,11 +54,11 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
-          python-version: "3.12"
+          python-version-file: .python-version
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
         with:
           version: "0.13.3"
-      - run: uv sync --locked --all-extras --python 3.12
+      - run: uv sync --locked --all-extras
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.AWS_IMAGE_EXCEPTION_ROLE_ARN }}
@@ -72,9 +72,14 @@ jobs:
           mkdir -p image-exception
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/approvals" > image-exception/approvals.json
       - name: Validate the scope and the expiry of the entry
-        run: uv run --no-sync python -m scripts.image_exceptions add --dry-run --image "$IMAGE" --finding "$FINDING" --reason "$REASON" --expires "$EXPIRY" --requester "$GITHUB_ACTOR" --approvals image-exception/approvals.json
+        run: |
+          set -euo pipefail
+          read -ra ids <<< "$FINDINGS"
+          findings=()
+          for id in "${ids[@]}"; do findings+=(--finding "$id"); done
+          uv run --no-sync python -m scripts.image_exceptions add --dry-run --image "$IMAGE" "${findings[@]}" --reason "$REASON" --expires "$EXPIRY" --requester "$GITHUB_ACTOR" --approvals image-exception/approvals.json
       - uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
-      - name: Scan the image for the finding
+      - name: Scan the image for the findings
         run: |
           set -uo pipefail
           docker pull --platform "linux/$ARCH" "$IMAGE" > image-exception/scan.log 2>&1 || { cat image-exception/scan.log; exit 1; }
@@ -84,7 +89,10 @@ jobs:
       - name: Write the entry
         run: |
           set -euo pipefail
-          uv run --no-sync python -m scripts.image_exceptions add --image "$IMAGE" --finding "$FINDING" --reason "$REASON" --expires "$EXPIRY" --requester "$GITHUB_ACTOR" --approvals image-exception/approvals.json --scan-log image-exception/scan.log | tee image-exception/result.txt
+          read -ra ids <<< "$FINDINGS"
+          findings=()
+          for id in "${ids[@]}"; do findings+=(--finding "$id"); done
+          uv run --no-sync python -m scripts.image_exceptions add --image "$IMAGE" "${findings[@]}" --reason "$REASON" --expires "$EXPIRY" --requester "$GITHUB_ACTOR" --approvals image-exception/approvals.json --scan-log image-exception/scan.log | tee image-exception/result.txt
           {
             echo "## Image exception"
             echo

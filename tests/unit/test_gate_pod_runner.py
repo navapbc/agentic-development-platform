@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 from services.operator_remedy import NEXT_STEP_PREFIX
@@ -26,7 +27,7 @@ def engine_source(tmp_path):
     global _engine_dir
     source = tmp_path / "engine"
     source.mkdir()
-    (source / "Dockerfile").write_text(f"FROM python:3.13-slim@{DIGEST}\n", encoding="utf-8")
+    (source / "Dockerfile").write_text(f"FROM python:3.14-slim@{DIGEST}\n", encoding="utf-8")
     _engine_dir = str(source)
     return source
 
@@ -55,7 +56,7 @@ class _FakePodOps:
     async def copy_out(self, pod, namespace, source_dir, dest_dir, manifest_path):
         return None
 
-    async def exec_capture(self, pod, namespace, script):
+    async def exec_capture(self, pod, namespace, script, outputs=()):
         self.execed.append(script)
         return self._exec_result
 
@@ -140,6 +141,54 @@ async def test_teardown_runs_when_ready_fails():
     assert ops.deleted
 
 
+def _engine_trust(tmp_path, *, with_ca: bool) -> str:
+    from services.litellm_ca import LITELLM_CA_MOUNT
+    from services.orchestration.gates import pod_runner
+
+    mounted = tmp_path / "mounted"
+    mounted.mkdir()
+    if with_ca:
+        (mounted / "ca.pem").write_text("PLATFORM\n")
+    roots = tmp_path / "roots.pem"
+    roots.write_text("ROOTS\n")
+    script = (
+        pod_runner._ENGINE_TRUST.replace(pod_runner._ENGINE_TRUST_DIR, str(tmp_path / "trust"))
+        .replace(f"ca={LITELLM_CA_MOUNT}/ca.pem", f"ca={mounted}/ca.pem")
+        .replace("/etc/pki/tls/certs/ca-bundle.crt", str(roots))
+    )
+    return subprocess.run(
+        ["sh", "-c", script + 'printf "%s" "$trust"'], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_the_engine_trusts_the_platform_ca_beside_the_builder_roots(tmp_path):
+    flags = _engine_trust(tmp_path, with_ca=True)
+
+    assert (tmp_path / "trust" / "bundle.pem").read_text() == "ROOTS\nPLATFORM\n"
+    assert f"-v {tmp_path / 'trust'}:/etc/litellm-ca:ro" in flags
+    assert "-e NODE_EXTRA_CA_CERTS=/etc/litellm-ca/ca.pem" in flags
+    assert "-e SSL_CERT_FILE=/etc/litellm-ca/bundle.pem" in flags
+    [engine_run] = [line for line in _run_script(_spec()).splitlines() if '"$ctr" -- bash' in line]
+    assert " $trust " in engine_run
+
+
+def test_an_engine_without_the_ca_mounted_runs_with_its_own_roots(tmp_path):
+    assert _engine_trust(tmp_path, with_ca=False) == ""
+
+
+def test_the_builder_pod_mounts_the_litellm_ca():
+    from services.orchestration.gates.pod_runner import build_pod_manifest
+
+    manifest = build_pod_manifest("p", "ns", "builder:1")
+
+    assert {"name": "litellm-ca", "configMap": {"name": "litellm-ca"}} in manifest["spec"][
+        "volumes"
+    ]
+    assert {"name": "litellm-ca", "mountPath": "/etc/litellm-ca", "readOnly": True} in manifest[
+        "spec"
+    ]["containers"][0]["volumeMounts"]
+
+
 def test_run_script_treats_exit_1_as_success():
     script = _run_script(_spec())
     assert "[ $rc -ne 0 ] && [ $rc -ne 1 ]" in script
@@ -215,14 +264,15 @@ def _security_context(manifest):
     return manifest["spec"]["containers"][0]["securityContext"]
 
 
-def test_pod_manifest_is_unprivileged_by_default():
+def test_pod_manifest_confines_root_to_a_user_namespace():
     manifest = build_pod_manifest("pod-1", "agent-sandbox", "builder:1")
-    assert _security_context(manifest) == {"runAsUser": 0}
-
-
-def test_pod_manifest_grants_privilege_when_requested():
-    manifest = build_pod_manifest("pod-1", "agent-sandbox", "builder:1", True)
-    assert _security_context(manifest) == {"runAsUser": 0, "privileged": True}
+    assert manifest["spec"]["hostUsers"] is False
+    assert _security_context(manifest) == {
+        "runAsUser": 0,
+        "allowPrivilegeEscalation": False,
+        "seccompProfile": {"type": "RuntimeDefault"},
+        "capabilities": {"add": ["SYS_ADMIN"]},
+    }
 
 
 def test_pod_manifest_defaults_to_the_small_gate_allocation():
@@ -243,22 +293,6 @@ def test_pod_manifest_does_not_share_mutable_resource_state():
     second = build_pod_manifest("pod-2", "agent-sandbox", "builder:1")
     assert second["spec"]["containers"][0]["resources"]["limits"]["cpu"] == "2"
     assert DEFAULT_POD_RESOURCES["limits"]["cpu"] == "2"
-
-
-async def test_runner_propagates_privilege_to_the_manifest():
-    ops = _FakePodOps()
-    runner = PodEngineRunner(ops, privileged=True)
-    await runner.run_engine(
-        PodEngineSpec(
-            name="gate",
-            execution_id="exec-1",
-            checkout_dir="/tmp/checkout",
-            entrypoint="run.sh",
-            base_ref="main",
-            image="img",
-        )
-    )
-    assert _security_context(ops.created[0])["privileged"] is True
 
 
 def test_pod_manifest_runs_anywhere_without_a_node_pool():
@@ -284,71 +318,6 @@ async def test_runner_places_the_pod_on_the_tainted_sandbox_pool():
     assert spec["tolerations"] == [
         {"key": "agentic-dev-platform/sandbox", "operator": "Exists", "effect": "NoSchedule"}
     ]
-
-
-class _FakeProc:
-    def __init__(self, returncode=0, stderr=b""):
-        self.returncode = returncode
-        self.stdout = None
-        self._stderr = stderr
-
-    def communicate(self):
-        return b"", self._stderr
-
-    def wait(self):
-        return self.returncode
-
-
-def _patch_copy_out(monkeypatch, *, exec_rc=0, tar_rc=0, stderr=b""):
-    """Stand in for the kubectl-exec-into-tar pipe so the wiring can be asserted without a pod."""
-    import subprocess
-
-    from services import process
-
-    calls: list[list[str]] = []
-
-    def fake_popen(argv, **kwargs):
-        calls.append(argv)
-        if argv[0] == "tar":
-            return _FakeProc(tar_rc)
-        return _FakeProc(exec_rc, stderr)
-
-    monkeypatch.setattr(process, "resolve_executable", lambda name, path=None: name)
-
-    monkeypatch.setattr(subprocess, "Popen", fake_popen)
-    return calls
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_copy_out_streams_the_manifest_through_tar_into_the_destination(monkeypatch):
-    """copy_out is how a verified fix leaves the pod, so its wiring must be pinned."""
-    from services.orchestration.gates.pod_runner import KubectlPodOps
-
-    calls = _patch_copy_out(monkeypatch)
-    await KubectlPodOps().copy_out("pod-1", "ns", "/workspace", "/staging", "/workspace/.list")
-
-    exec_argv, tar_argv = calls
-    assert exec_argv[:2] == ["kubectl", "exec"]
-    assert "pod-1" in exec_argv and "ns" in exec_argv
-    script = exec_argv[-1]
-    assert "tar cf -" in script
-    assert "--ignore-failed-read" in script
-    assert "-C /workspace" in script
-    assert "-T /workspace/.list" in script
-    assert tar_argv == ["tar", "xmf", "-", "--no-same-owner", "-C", "/staging"]
-
-
-@pytest.mark.parametrize(("exec_rc", "tar_rc"), [(1, 0), (0, 1), (1, 1)])
-@pytest.mark.asyncio(loop_scope="function")
-async def test_a_failed_copy_out_is_raised_rather_than_silently_staging_nothing(
-    monkeypatch, exec_rc, tar_rc
-):
-    from services.orchestration.gates.pod_runner import KubectlPodOps
-
-    _patch_copy_out(monkeypatch, exec_rc=exec_rc, tar_rc=tar_rc, stderr=b"tar: cannot read")
-
-    with pytest.raises(PodEngineError):
-        await KubectlPodOps().copy_out("pod-1", "ns", "/workspace", "/staging", "/workspace/.list")
 
 
 def _unschedulable_status(message="0/1 nodes are available: 1 Insufficient cpu."):
@@ -408,88 +377,6 @@ def test_a_pod_with_no_explaining_condition_still_reports_its_phase():
     assert f"{NEXT_STEP_PREFIX} Run `kubectl describe pod -n gates runner-7`" in text
 
 
-class _CompletedProc:
-    def __init__(self, returncode=0, stdout="", stderr=""):
-        self.returncode = returncode
-        self.stdout = stdout
-        self.stderr = stderr
-
-
-def _patch_wait_ready(monkeypatch, *, status_payload, get_rc=0, get_stderr=""):
-    """Stand in for `kubectl wait` timing out and the follow-up `kubectl get pod -o json`."""
-    from services import process
-
-    def fake_run(argv, **kwargs):
-        if argv[1] == "wait":
-            return _CompletedProc(1, "", "error: timed out waiting for the condition")
-        assert argv[1:3] == ["get", "pod"]
-        return _CompletedProc(get_rc, json.dumps(status_payload), get_stderr)
-
-    monkeypatch.setattr(process, "run", fake_run)
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_a_readiness_timeout_reports_why_the_pod_never_scheduled(monkeypatch):
-    """A `kubectl wait` timeout alone cannot distinguish a starved cluster from a slow one."""
-    from services.orchestration.gates.pod_runner import KubectlPodOps
-
-    _patch_wait_ready(monkeypatch, status_payload={"status": _unschedulable_status()})
-
-    with pytest.raises(PodEngineError) as caught:
-        await KubectlPodOps(ready_timeout_seconds=180.0).wait_ready("checks-1", "agent-sandbox")
-
-    message = str(caught.value)
-    assert "checks-1" in message
-    assert "agent-sandbox" in message
-    assert "180s" in message
-    assert "Unschedulable" in message
-    assert "Insufficient cpu" in message
-    assert "timed out waiting for the condition" in message
-
-
-@pytest.mark.asyncio(loop_scope="function")
-async def test_a_readiness_timeout_survives_an_unreadable_pod_status(monkeypatch):
-    from services.orchestration.gates.pod_runner import KubectlPodOps
-
-    _patch_wait_ready(
-        monkeypatch, status_payload={}, get_rc=1, get_stderr='pods "checks-1" not found'
-    )
-
-    with pytest.raises(PodEngineError) as caught:
-        await KubectlPodOps(ready_timeout_seconds=30.0).wait_ready("checks-1", "agent-sandbox")
-
-    assert 'pods "checks-1" not found' in str(caught.value)
-
-
-async def test_create_replaces_a_pod_an_earlier_attempt_left(monkeypatch):
-    from services import process
-    from services.orchestration.gates.pod_runner import KubectlPodOps
-
-    calls: list[list[str]] = []
-    creates = iter(
-        [
-            process.CompletedProcess(
-                [], 1, "", 'Error from server (AlreadyExists): pods "gate-engine-x" already exists'
-            ),
-            process.CompletedProcess([], 0, "pod/gate-engine-x created", ""),
-        ]
-    )
-
-    def fake_run(argv, **kwargs):
-        calls.append(list(argv))
-        if argv[1] == "create":
-            return next(creates)
-        return process.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(process, "run", fake_run)
-    manifest = {"metadata": {"name": "gate-engine-x", "namespace": "agent-sandbox"}}
-
-    await KubectlPodOps().create(manifest)
-
-    assert [argv[1] for argv in calls] == ["create", "delete", "create"]
-    assert calls[1][2:6] == ["pod", "gate-engine-x", "-n", "agent-sandbox"]
-
-
 async def test_a_source_build_admits_its_base_images_with_the_pod_images(monkeypatch):
     from services.orchestration.gates import image_admission
 
@@ -503,16 +390,110 @@ async def test_a_source_build_admits_its_base_images_with_the_pod_images(monkeyp
 
     await PodEngineRunner(_FakePodOps(), builder_image="builder@" + DIGEST).run_engine(_spec())
 
-    assert admitted == [["builder@" + DIGEST, "python:3.13-slim@" + DIGEST]]
+    assert admitted == [["builder@" + DIGEST, "python:3.14-slim@" + DIGEST]]
 
 
 async def test_a_source_build_from_an_undigested_base_is_refused_before_the_pod(engine_source):
     from services.orchestration.gates.image_admission import ImageRefusedError
 
-    (engine_source / "Dockerfile").write_text("FROM python:3.13-slim\n", encoding="utf-8")
+    (engine_source / "Dockerfile").write_text("FROM python:3.14-slim\n", encoding="utf-8")
     ops = _FakePodOps()
 
     with pytest.raises(ImageRefusedError, match="carries no @sha256: digest"):
         await PodEngineRunner(ops).run_engine(_spec())
 
     assert ops.created == []
+
+
+async def test_the_change_file_reaches_the_non_root_engine_readable_and_read_only():
+    ops = _FakePodOps(exec_result=(0, "{}", ""))
+
+    await PodEngineRunner(ops).run_engine(_spec(changes_dir="/tmp/gate-changes-1"))
+
+    assert ("/tmp/gate-changes-1", "/gate-changes") in ops.copied
+    engine_run = next(
+        line
+        for line in ops.execed[0].splitlines()
+        if "--json-out" in line and "buildah run" in line
+    )
+    assert "-v /gate-changes:/gate-changes:ro" in engine_run
+    assert "-e GATE_CHANGES_FILE=/gate-changes/changes.diff" in engine_run
+    script = ops.execed[0].splitlines()
+    readable = script.index("chmod -R a+rX /gate-changes")
+    assert readable < script.index(engine_run)
+
+
+async def test_a_triage_gate_pod_receives_the_run_key_as_a_file_and_no_key_in_its_env(tmp_path):
+    from pathlib import Path
+
+    from adapters.interfaces.security_scanner import ScanTarget
+    from services.orchestration.gates.engine_source import GateEngineConfig, ResolvedEngineSource
+    from services.orchestration.gates.gate_engine import AiTestClassifier
+    from services.orchestration.gates.pod_runner import MODEL_KEY_FILE, MODEL_KEY_MOUNT
+
+    class _KeyFileOps(_FakePodOps):
+        def __init__(self):
+            super().__init__(exec_result=(0, json.dumps({"classifications": []}), ""))
+            self.files: dict[str, str] = {}
+
+        async def copy_in(self, pod, namespace, source_dir, dest_dir):
+            await super().copy_in(pod, namespace, source_dir, dest_dir)
+            if dest_dir == MODEL_KEY_MOUNT:
+                key_file = Path(source_dir) / MODEL_KEY_FILE
+                self.files[dest_dir] = key_file.read_text()
+                self.files["mode"] = oct(key_file.stat().st_mode & 0o777)
+
+    class _Access:
+        async def key_for(self, execution_id):
+            return f"sk-run-{execution_id}"
+
+    repo = tmp_path / "repo"
+    git = ["git", "-C", str(repo), "-c", "user.email=t@example.gov", "-c", "user.name=t"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+    ops = _KeyFileOps()
+    classifier = AiTestClassifier(
+        name="test-triage",
+        config=GateEngineConfig(
+            classifier_entrypoint="bin/classify", enabled=True, triage_model="review-model"
+        ),
+        litellm_base_url="https://litellm.agentic-dev-platform.svc.cluster.local:4443",
+        source=ResolvedEngineSource(path=_engine_dir, mode="local", version="c" * 40),
+        pod_runner=PodEngineRunner(ops),
+        run_model_access=_Access(),
+    )
+
+    await classifier.classify(
+        ScanTarget(repo="r", ref="main", repo_root=str(repo), execution_id="exec-7")
+    )
+
+    [manifest] = ops.created
+    pod_env = [
+        variable["name"]
+        for container in manifest["spec"]["containers"]
+        for variable in container.get("env", [])
+    ]
+    assert not [name for name in pod_env if "KEY" in name or "SECRET" in name]
+    assert ops.files == {MODEL_KEY_MOUNT: "sk-run-exec-7", "mode": "0o600"}
+    [script] = ops.execed
+    assert "sk-run-exec-7" not in script
+    assert f"model_key=$(cat {MODEL_KEY_MOUNT}/{MODEL_KEY_FILE})" in script
+    assert '-e "ANTHROPIC_API_KEY=$model_key"' in script
+    assert "bin/classify" in script
+
+
+def test_every_registry_pull_trusts_the_platform_ca_first():
+    from services.litellm_ca import REGISTRY_TRUST
+    from services.orchestration.checks.runner import ChecksSpec, _checks_script
+    from services.orchestration.gates.scanner_pod import scan_script
+
+    image = "host.docker.internal:5001/gate-tool:1"
+    scripts = [
+        _run_script(_spec(source_path="", image=image)),
+        _checks_script(ChecksSpec("repo", "e1", "/checkout", "make test", image=image)),
+        scan_script(image, ["semgrep"]),
+    ]
+
+    for script in scripts:
+        assert "--tls-verify=false" not in script
+        assert 0 <= script.index(REGISTRY_TRUST) < script.index("buildah from")

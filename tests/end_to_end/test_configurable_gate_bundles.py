@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any
@@ -189,6 +190,15 @@ async def test_the_engine_gate_maps_findings_into_the_scanner_family(tmp_path):
     entry.chmod(0o755)
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
+    git = ["git", "-C", str(repo_root), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (repo_root / "auth.py").write_text("TOKEN = None\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-qm", "base"], check=True)
+    base = subprocess.run(
+        [*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo_root / "auth.py").write_text("TOKEN = None\nSECRET = 'hunter2'\n")
 
     async def stub_engine(args, cwd, env):
         json_out = Path(args[args.index("--json-out") + 1])
@@ -220,7 +230,7 @@ async def test_the_engine_gate_maps_findings_into_the_scanner_family(tmp_path):
             review_model="security-review-model",
         ),
         litellm_base_url="http://litellm:4000",
-        litellm_api_key="sk-gateway",
+        run_model_access=_GatewayKey(),
         runner=stub_engine,
         source=ResolvedEngineSource(path=str(source_root), mode="local", version="c" * 40),
     )
@@ -231,7 +241,7 @@ async def test_the_engine_gate_maps_findings_into_the_scanner_family(tmp_path):
             task_id="AGENTDEV-1",
             execution_id="exec-exit",
             repo="agentic-demo-service",
-            ref="a" * 40,
+            ref=base,
             repo_root=str(repo_root),
         )
     )
@@ -347,3 +357,11 @@ async def test_a_pause_for_human_gate_parks_and_resumes():
 
     assert approved.status == PR_PROMOTED
     assert rejected.status == REVIEW_BLOCKED
+
+
+class _GatewayKey:
+    async def key_for(self, execution_id):
+        return "sk-gateway"
+
+    async def budget_stop(self, execution_id, failure_text=""):
+        return ""

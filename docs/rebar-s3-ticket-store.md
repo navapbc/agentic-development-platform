@@ -51,7 +51,7 @@ The reconciler's pass lock and phase gate use `refs/reconciler/*`, which sit out
 
 ## CI
 
-The `Reconcile Bridge` workflow assumes the writer role through GitHub OIDC, so no long-lived access key is stored. The role's trust policy must scope to that workflow on the default branch through the `sub` and `job_workflow_ref` claims, since a condition on the repository alone lets any workflow on any branch that requests `id-token: write` assume the role. Terraform owns that statement through the module's `writer_github_oidc_trust` input, and `docs/jira-sync-setup.md` carries the values to set. The workflow adds the `s3tickets` remote on every pass, because no clone carries `.git/config`. See `docs/jira-sync-setup.md` for the variables involved.
+The `Reconcile Bridge` workflow assumes the adp tenant's ticket sync CI role through GitHub OIDC, so no long-lived access key is stored. A `ticket_sync` CI binding of the adp bundle creates the role and its trust, which admits this repository's ID and the `job_workflow_ref` of `reconcile-bridge.yml` at the bundle's refs only, and the role writes only `tenants/adp/` of the platform ticket bucket. `docs/jira-sync-setup.md` carries the values to set. The workflow adds the `s3tickets` remote on every pass, because no clone carries `.git/config`. See `docs/jira-sync-setup.md` for the variables involved.
 
 ## Verifying
 
@@ -60,6 +60,10 @@ git fetch s3tickets 'refs/heads/tickets:refs/remotes/s3tickets/tickets' && git r
 ```
 
 `0 0` means the local store and S3 agree. `rebar fsck` checks store integrity separately.
+
+## A store with a history of its own
+
+A store whose `rebar init` ran against an empty bucket starts its `tickets` branch from a root commit of its own. A tenant's worker pushes such a store as soon as it seeds it, so the bucket's first history is the worker's. A store initialized elsewhere against the same empty bucket, or a worker store seeded before the bucket held anything, never converges with the bucket. rebar merges the bucket into it on each read and pushes only on a write, so ticket changes made through the bucket can stay invisible to intake. The `Ticket store sync` check of `inv deployment-validate` reports a root commit the bucket does not hold. To recover a tenant's worker store, move it aside with `kubectl -n tenant-<tenant> exec deploy/activity-worker -c activity-worker -- mv /tenants/<tenant>/rebar-tickets /tenants/<tenant>/rebar-tickets.diverged`, then restart the worker with `kubectl -n tenant-<tenant> rollout restart deploy/activity-worker`, which seeds a new store from the bucket and starts a new poll cursor. In AWS, `inv eks-api` forwards the private EKS API through the jump-host and writes the kubeconfig whose `--context agentic-platform-eks` these commands take. Ticket changes made only in the moved store stay in it.
 
 ## Operational notes
 

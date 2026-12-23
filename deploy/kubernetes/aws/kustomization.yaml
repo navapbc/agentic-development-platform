@@ -1,20 +1,29 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-# The review worker runs on ECS in AWS, so this overlay leaves out review-worker.yaml.
 resources:
   - namespaces.yaml
   - ../mcp-gateway.yaml
   - ../inbound-webhook.yaml
+  - ../slack-poster.yaml
+  - ../tenant-broker.yaml
+  - ../coordination.yaml
   - ../activity-worker.yaml
+  - ../review-worker.yaml
   - ../litellm.yaml
   - ../sandbox.yaml
+  - ../sandbox-template-writer.yaml
+  - ../deployment-validate.yaml
+  - ../token-reviewers.yaml
   - ../../../openhands/policies/networkpolicy-default-deny-egress.yaml
   - ../../../openhands/policies/networkpolicy-allow-egress.yaml
   - secret-provider-classes.yaml
+  - tenant-broker-secrets.yaml
+  - coordination-secrets.yaml
+  - tenant-broker-target.yaml
+  - slack-poster-target.yaml
   - aws-resources.yaml
   - network-policies.yaml
-  - kube-system-network-policies.yaml
 
 images:
   - name: 123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-dev-platform/mcp-gateway
@@ -38,15 +47,21 @@ configMapGenerator:
       - OPENHANDS_IN_CLUSTER=true
       - GATE_ENGINE_EXECUTION=pod
       - SCANNER_EXECUTION=pod
+      - SEMGREP_CONFIG=/opt/semgrep/rules
       - AWS_USE_FIPS_ENDPOINT=true
       - BEDROCK_CONNECTIVITY_PROVIDER=direct
       - DEPLOYMENT_POSTURE=deployed
+      - INTAKE_RUN_REVIEWS=true
+      - INTAKE_RUN_POLICY=true
+      - MODEL_PATH_PROBE=false
       - SANDBOX_NODE_POOL=sandbox
       - LANGFUSE_HOST=https://langfuse.platform.internal
       - OPENHANDS_AGENT_SERVER_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/openhands-agent-server:1.56.0-python@sha256:718bf6d719f34184810ecaebe607f1aafaf526e109654815e61ddd6238728023
+      - SANDBOX_TLS_SIDECAR_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/tls-sidecar:0.3.0@sha256:5a7f9c3e1d2b4a6c8e0f1a3b5c7d9e1f2a4b6c8d0e2f4a6b8c0d2e4f6a8b0c2d
       - GATE_ENGINE_BUILDER_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/buildah:v1.43.5@sha256:7c2b605262748ace2c5c57c5550942d0adad57aec82ede3070927722306c0ffb
       - SEMGREP_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/semgrep:1.177.0@sha256:acaac22ffc7b7cc5926de0751b223bce0b2491c33d18422fa72f632c78d81198
       - TRIVY_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969
+      - OSV_SCANNER_IMAGE=123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/osv-scanner:v2.7.1@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde
       - GATE_ENGINE_IMAGES={}
       - RUNTIME_IMAGES={}
   - name: rebar-store-aws-config
@@ -86,6 +101,12 @@ patches:
                       name: agentic-platform-eks
                 env:
                   - $patch: replace
+                  - name: TEMPORAL_TOKEN_FILE
+                    value: /var/run/secrets/temporal/token
+                  - name: TELEMETRY_TOKEN_FILE
+                    value: /var/run/secrets/telemetry/token
+                  - name: COORDINATION_TOKEN_FILE
+                    value: /var/run/secrets/coordination/token
                   - name: WORKER_ROLE
                     value: activity
                   - name: HEALTH_HEARTBEAT_FILE
@@ -99,17 +120,35 @@ patches:
                   - name: OPA_URL
                     value: http://127.0.0.1:8181
                   - name: LITELLM_BASE_URL
-                    value: http://litellm:4000
+                    value: https://litellm:4443
                   - name: SANDBOX_LITELLM_BASE_URL
-                    value: http://litellm.agentic-dev-platform.svc.cluster.local:4000
+                    value: https://litellm.agentic-dev-platform.svc.cluster.local:4443
                   - name: PLATFORM_SECRETS_DIR
                     value: /mnt/secrets
                   - name: PLATFORM_ENV_CONFIG_DIR
                     value: /app/config/env
                   - name: AWS_CONFIG_FILE
                     value: /app/config/aws/config
+                  - name: SLACK_POSTING_URL
+                    value: https://slack-poster.agentic-dev-platform.svc.cluster.local:8160
+                  - name: SLACK_POSTING_TOKEN_FILE
+                    value: /var/run/secrets/slack-posting/token
+                  - name: SLACK_POSTING_CA_FILE
+                    value: /etc/slack-poster-ca/ca.pem
                 volumeMounts:
                   - $patch: replace
+                  - name: tenant-broker-token
+                    mountPath: /var/run/secrets/tenant-broker
+                    readOnly: true
+                  - name: temporal-token
+                    mountPath: /var/run/secrets/temporal
+                    readOnly: true
+                  - name: telemetry-token
+                    mountPath: /var/run/secrets/telemetry
+                    readOnly: true
+                  - name: coordination-token
+                    mountPath: /var/run/secrets/coordination
+                    readOnly: true
                   - name: workspaces
                     mountPath: /repositories
                   - name: platform-config
@@ -125,8 +164,42 @@ patches:
                     mountPath: /tmp
                   - name: home
                     mountPath: /home/appuser
+                  - name: slack-posting-token
+                    mountPath: /var/run/secrets/slack-posting
+                    readOnly: true
+                  - name: slack-poster-ca
+                    mountPath: /etc/slack-poster-ca
+                    readOnly: true
             volumes:
               - $patch: replace
+              - name: tenant-broker-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: tenant-broker
+                        expirationSeconds: 600
+                        path: token
+              - name: temporal-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: temporal
+                        expirationSeconds: 600
+                        path: token
+              - name: telemetry-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: telemetry
+                        expirationSeconds: 600
+                        path: token
+              - name: coordination-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: coordination
+                        expirationSeconds: 600
+                        path: token
               - name: workspaces
                 persistentVolumeClaim:
                   claimName: workspaces
@@ -149,19 +222,30 @@ patches:
                 emptyDir: {}
               - name: home
                 emptyDir: {}
+              - name: slack-posting-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: slack-posting-service
+                        expirationSeconds: 600
+                        path: token
+              - name: slack-poster-ca
+                configMap:
+                  name: slack-poster-ca
+                  optional: true
   - target:
       kind: Deployment
-      name: inbound-webhook
+      name: review-worker
     patch: |
       apiVersion: apps/v1
       kind: Deployment
       metadata:
-        name: inbound-webhook
+        name: review-worker
       spec:
         template:
           spec:
             containers:
-              - name: inbound-webhook
+              - name: review-worker
                 envFrom:
                   - configMapRef:
                       name: agentic-platform-env
@@ -169,6 +253,189 @@ patches:
                       name: agentic-platform-eks
                 env:
                   - $patch: replace
+                  - name: TEMPORAL_TOKEN_FILE
+                    value: /var/run/secrets/temporal/token
+                  - name: TELEMETRY_TOKEN_FILE
+                    value: /var/run/secrets/telemetry/token
+                  - name: WORKER_ROLE
+                    value: review
+                  - name: HEALTH_HEARTBEAT_FILE
+                    value: /tmp/worker.heartbeat
+                  - name: REPOSITORY_ROOT
+                    value: /repositories
+                  - name: EXECUTION_WORKSPACE_ROOT
+                    value: /repositories/.agent-workspaces
+                  - name: GATE_ENGINE_ROOT
+                    value: /repositories/.gate-engines
+                  - name: LITELLM_BASE_URL
+                    value: https://litellm:4443
+                  - name: REBAR_LLM_BASE_URL
+                    value: https://litellm:4443
+                  - name: REBAR_REVIEW_NATIVE
+                    value: "false"
+                  - name: REBAR_LLM_CONFIG_FILE
+                    value: /app/config/platform/rebar-review.toml
+                  - name: REVIEW_TRUST_ROOT_PATH
+                    value: /app/config/env/review-trust-root.yaml
+                  - name: PLATFORM_SECRETS_DIR
+                    value: /mnt/secrets
+                  - name: PLATFORM_ENV_CONFIG_DIR
+                    value: /app/config/env
+                volumeMounts:
+                  - $patch: replace
+                  - name: tenant-broker-token
+                    mountPath: /var/run/secrets/tenant-broker
+                    readOnly: true
+                  - name: temporal-token
+                    mountPath: /var/run/secrets/temporal
+                    readOnly: true
+                  - name: telemetry-token
+                    mountPath: /var/run/secrets/telemetry
+                    readOnly: true
+                  - name: workspaces
+                    mountPath: /repositories
+                    readOnly: true
+                  - name: platform-config
+                    mountPath: /app/config/env
+                    readOnly: true
+                  - name: secrets
+                    mountPath: /mnt/secrets
+                    readOnly: true
+                  - name: tmp
+                    mountPath: /tmp
+                  - name: home
+                    mountPath: /home/appuser
+            volumes:
+              - $patch: replace
+              - name: tenant-broker-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: tenant-broker
+                        expirationSeconds: 600
+                        path: token
+              - name: temporal-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: temporal
+                        expirationSeconds: 600
+                        path: token
+              - name: telemetry-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: telemetry
+                        expirationSeconds: 600
+                        path: token
+              - name: workspaces
+                persistentVolumeClaim:
+                  claimName: workspaces
+                  readOnly: true
+              - name: platform-config
+                configMap:
+                  name: platform-config
+              - name: secrets
+                csi:
+                  driver: secrets-store.csi.k8s.io
+                  readOnly: true
+                  volumeAttributes:
+                    secretProviderClass: review-worker
+              - name: tmp
+                emptyDir: {}
+              - name: home
+                emptyDir: {}
+  - target:
+      kind: Deployment
+      name: slack-poster
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: slack-poster
+      spec:
+        template:
+          spec:
+            containers:
+              - name: slack-poster
+                envFrom:
+                  - configMapRef:
+                      name: agentic-platform-env
+                  - configMapRef:
+                      name: agentic-platform-eks
+                env:
+                  - $patch: replace
+                  - name: SERVER_TLS
+                    value: "true"
+                  - name: SERVER_TLS_CERTIFICATE_FILE
+                    value: /mnt/secrets/SLACK_POSTER_TLS_CERTIFICATE
+                  - name: SERVER_TLS_KEY_FILE
+                    value: /mnt/secrets/SLACK_POSTER_TLS_KEY
+                  - name: SERVER_TLS_CA_FILE
+                    value: /etc/slack-poster-ca/ca.pem
+                  - name: PLATFORM_SECRETS_DIR
+                    value: /mnt/secrets
+                  - name: PLATFORM_ENV_CONFIG_DIR
+                    value: /app/config/env
+                volumeMounts:
+                  - $patch: replace
+                  - name: platform-config
+                    mountPath: /app/config/env
+                    readOnly: true
+                  - name: secrets
+                    mountPath: /mnt/secrets
+                    readOnly: true
+                  - name: slack-poster-ca
+                    mountPath: /etc/slack-poster-ca
+                    readOnly: true
+                  - name: tmp
+                    mountPath: /tmp
+            volumes:
+              - $patch: replace
+              - name: platform-config
+                configMap:
+                  name: platform-config
+              - name: secrets
+                csi:
+                  driver: secrets-store.csi.k8s.io
+                  readOnly: true
+                  volumeAttributes:
+                    secretProviderClass: slack-poster
+              - name: slack-poster-ca
+                configMap:
+                  name: slack-poster-ca
+              - name: tmp
+                emptyDir: {}
+  - target:
+      kind: Deployment
+      name: tenant-broker
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: tenant-broker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: tenant-broker
+                envFrom:
+                  - configMapRef:
+                      name: agentic-platform-env
+                  - configMapRef:
+                      name: agentic-platform-eks
+                env:
+                  - $patch: replace
+                  - name: SERVER_TLS
+                    value: "true"
+                  - name: SERVER_TLS_CERTIFICATE_FILE
+                    value: /mnt/secrets/TENANT_BROKER_TLS_CERTIFICATE
+                  - name: SERVER_TLS_KEY_FILE
+                    value: /mnt/secrets/TENANT_BROKER_TLS_KEY
+                  - name: SERVER_TLS_CA_FILE
+                    value: /tmp/platform-ca-bundle.pem
+                  - name: LITELLM_BASE_URL
+                    value: https://litellm:4443
                   - name: PLATFORM_SECRETS_DIR
                     value: /mnt/secrets
                   - name: PLATFORM_ENV_CONFIG_DIR
@@ -193,9 +460,306 @@ patches:
                   driver: secrets-store.csi.k8s.io
                   readOnly: true
                   volumeAttributes:
+                    secretProviderClass: tenant-broker
+              - name: tmp
+                emptyDir: {}
+  - target:
+      kind: Deployment
+      name: coordination
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordination
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordination
+                envFrom:
+                  - configMapRef:
+                      name: agentic-platform-env
+                  - configMapRef:
+                      name: agentic-platform-eks
+                env:
+                  - $patch: replace
+                  - name: SERVER_TLS
+                    value: "true"
+                  - name: SERVER_TLS_CERTIFICATE_FILE
+                    value: /mnt/secrets/COORDINATION_TLS_CERTIFICATE
+                  - name: SERVER_TLS_KEY_FILE
+                    value: /mnt/secrets/COORDINATION_TLS_KEY
+                  - name: SERVER_TLS_CA_FILE
+                    value: /tmp/platform-ca-bundle.pem
+                  - name: TEMPORAL_TOKEN_FILE
+                    value: /var/run/secrets/temporal/token
+                  - name: PLATFORM_SECRETS_DIR
+                    value: /mnt/secrets
+                  - name: PLATFORM_ENV_CONFIG_DIR
+                    value: /app/config/env
+                volumeMounts:
+                  - $patch: replace
+                  - name: platform-config
+                    mountPath: /app/config/env
+                    readOnly: true
+                  - name: secrets
+                    mountPath: /mnt/secrets
+                    readOnly: true
+                  - name: temporal-token
+                    mountPath: /var/run/secrets/temporal
+                    readOnly: true
+                  - name: tmp
+                    mountPath: /tmp
+            volumes:
+              - $patch: replace
+              - name: platform-config
+                configMap:
+                  name: platform-config
+              - name: secrets
+                csi:
+                  driver: secrets-store.csi.k8s.io
+                  readOnly: true
+                  volumeAttributes:
+                    secretProviderClass: coordination
+              - name: temporal-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: temporal
+                        expirationSeconds: 600
+                        path: token
+              - name: tmp
+                emptyDir: {}
+  - target:
+      kind: Deployment
+      name: inbound-webhook
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: inbound-webhook
+      spec:
+        template:
+          spec:
+            containers:
+              - name: inbound-webhook
+                envFrom:
+                  - configMapRef:
+                      name: agentic-platform-env
+                  - configMapRef:
+                      name: agentic-platform-eks
+                env:
+                  - $patch: replace
+                  - name: TEMPORAL_TOKEN_FILE
+                    value: /var/run/secrets/temporal/token
+                  - name: TELEMETRY_TOKEN_FILE
+                    value: /var/run/secrets/telemetry/token
+                  - name: PLATFORM_SECRETS_DIR
+                    value: /mnt/secrets
+                  - name: PLATFORM_ENV_CONFIG_DIR
+                    value: /app/config/env
+                  - name: SLACK_POSTING_URL
+                    value: https://slack-poster.agentic-dev-platform.svc.cluster.local:8160
+                  - name: SLACK_POSTING_TOKEN_FILE
+                    value: /var/run/secrets/slack-posting/token
+                  - name: SLACK_POSTING_CA_FILE
+                    value: /etc/slack-poster-ca/ca.pem
+                volumeMounts:
+                  - $patch: replace
+                  - name: temporal-token
+                    mountPath: /var/run/secrets/temporal
+                    readOnly: true
+                  - name: telemetry-token
+                    mountPath: /var/run/secrets/telemetry
+                    readOnly: true
+                  - name: platform-config
+                    mountPath: /app/config/env
+                    readOnly: true
+                  - name: secrets
+                    mountPath: /mnt/secrets
+                    readOnly: true
+                  - name: tmp
+                    mountPath: /tmp
+                  - name: slack-posting-token
+                    mountPath: /var/run/secrets/slack-posting
+                    readOnly: true
+                  - name: slack-poster-ca
+                    mountPath: /etc/slack-poster-ca
+                    readOnly: true
+            volumes:
+              - $patch: replace
+              - name: temporal-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: temporal
+                        expirationSeconds: 600
+                        path: token
+              - name: telemetry-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: telemetry
+                        expirationSeconds: 600
+                        path: token
+              - name: platform-config
+                configMap:
+                  name: platform-config
+              - name: secrets
+                csi:
+                  driver: secrets-store.csi.k8s.io
+                  readOnly: true
+                  volumeAttributes:
                     secretProviderClass: inbound-webhook
               - name: tmp
                 emptyDir: {}
+              - name: slack-posting-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: slack-posting-service
+                        expirationSeconds: 600
+                        path: token
+              - name: slack-poster-ca
+                configMap:
+                  name: slack-poster-ca
+                  optional: true
+  - target:
+      kind: Deployment
+      name: sandbox-template-writer
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: sandbox-template-writer
+      spec:
+        template:
+          spec:
+            containers:
+              - name: sandbox-template-writer
+                envFrom:
+                  - configMapRef:
+                      name: agentic-platform-env
+                  - configMapRef:
+                      name: agentic-platform-eks
+                env:
+                  - $patch: replace
+                  - name: TMPDIR
+                    value: /tmp
+                  - name: PLATFORM_ENV_CONFIG_DIR
+                    value: /app/config/env
+                volumeMounts:
+                  - $patch: replace
+                  - name: platform-config
+                    mountPath: /app/config/env
+                    readOnly: true
+                  - name: tmp
+                    mountPath: /tmp
+            volumes:
+              - $patch: replace
+              - name: platform-config
+                configMap:
+                  name: platform-config
+              - name: tmp
+                emptyDir: {}
+  - target:
+      kind: CronJob
+      name: deployment-validate
+    patch: |
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: deployment-validate
+      spec:
+        jobTemplate:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: deployment-validate
+                    envFrom:
+                      - configMapRef:
+                          name: agentic-platform-env
+                      - configMapRef:
+                          name: agentic-platform-eks
+                    env:
+                      - $patch: replace
+                      - name: TEMPORAL_TOKEN_FILE
+                        value: /var/run/secrets/temporal/token
+                      - name: TELEMETRY_TOKEN_FILE
+                        value: /var/run/secrets/telemetry/token
+                      - name: LITELLM_BASE_URL
+                        value: https://litellm:4443
+                      - name: PLATFORM_SECRETS_DIR
+                        value: /mnt/secrets
+                      - name: SLACK_POSTING_URL
+                        value: https://slack-poster.agentic-dev-platform.svc.cluster.local:8160
+                      - name: SLACK_POSTING_TOKEN_FILE
+                        value: /var/run/secrets/slack-posting/token
+                      - name: SLACK_POSTING_CA_FILE
+                        value: /etc/slack-poster-ca/ca.pem
+                      - name: PLATFORM_ENV_CONFIG_DIR
+                        value: /app/config/env
+                    volumeMounts:
+                      - $patch: replace
+                      - name: temporal-token
+                        mountPath: /var/run/secrets/temporal
+                        readOnly: true
+                      - name: telemetry-token
+                        mountPath: /var/run/secrets/telemetry
+                        readOnly: true
+                      - name: secrets
+                        mountPath: /mnt/secrets
+                        readOnly: true
+                      - name: platform-config
+                        mountPath: /app/config/env
+                        readOnly: true
+                      - name: tmp
+                        mountPath: /tmp
+                      - name: slack-posting-token
+                        mountPath: /var/run/secrets/slack-posting
+                        readOnly: true
+                      - name: slack-poster-ca
+                        mountPath: /etc/slack-poster-ca
+                        readOnly: true
+                volumes:
+                  - $patch: replace
+                  - name: temporal-token
+                    projected:
+                      sources:
+                        - serviceAccountToken:
+                            audience: temporal
+                            expirationSeconds: 600
+                            path: token
+                  - name: telemetry-token
+                    projected:
+                      sources:
+                        - serviceAccountToken:
+                            audience: telemetry
+                            expirationSeconds: 600
+                            path: token
+                  - name: secrets
+                    csi:
+                      driver: secrets-store.csi.k8s.io
+                      readOnly: true
+                      volumeAttributes:
+                        secretProviderClass: deployment-validate
+                  - name: platform-config
+                    configMap:
+                      name: platform-config
+                  - name: tmp
+                    emptyDir: {}
+                  - name: slack-posting-token
+                    projected:
+                      sources:
+                        - serviceAccountToken:
+                            audience: slack-posting-service
+                            expirationSeconds: 600
+                            path: token
+                  - name: slack-poster-ca
+                    configMap:
+                      name: slack-poster-ca
+                      optional: true
   - target:
       kind: Deployment
       name: mcp-gateway
@@ -216,6 +780,12 @@ patches:
                       name: agentic-platform-eks
                 env:
                   - $patch: replace
+                  - name: TEMPORAL_TOKEN_FILE
+                    value: /var/run/secrets/temporal/token
+                  - name: TELEMETRY_TOKEN_FILE
+                    value: /var/run/secrets/telemetry/token
+                  - name: COORDINATION_TOKEN_FILE
+                    value: /var/run/secrets/coordination/token
                   - name: MCP_ALLOWED_HOSTS
                     value: mcp.internal.example,mcp.internal.example:443
                   - name: PLATFORM_SECRETS_DIR
@@ -224,6 +794,18 @@ patches:
                     value: /app/config/env
                 volumeMounts:
                   - $patch: replace
+                  - name: tenant-broker-token
+                    mountPath: /var/run/secrets/tenant-broker
+                    readOnly: true
+                  - name: temporal-token
+                    mountPath: /var/run/secrets/temporal
+                    readOnly: true
+                  - name: telemetry-token
+                    mountPath: /var/run/secrets/telemetry
+                    readOnly: true
+                  - name: coordination-token
+                    mountPath: /var/run/secrets/coordination
+                    readOnly: true
                   - name: platform-config
                     mountPath: /app/config/env
                     readOnly: true
@@ -234,6 +816,34 @@ patches:
                     mountPath: /tmp
             volumes:
               - $patch: replace
+              - name: tenant-broker-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: tenant-broker
+                        expirationSeconds: 600
+                        path: token
+              - name: temporal-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: temporal
+                        expirationSeconds: 600
+                        path: token
+              - name: telemetry-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: telemetry
+                        expirationSeconds: 600
+                        path: token
+              - name: coordination-token
+                projected:
+                  sources:
+                    - serviceAccountToken:
+                        audience: coordination
+                        expirationSeconds: 600
+                        path: token
               - name: platform-config
                 configMap:
                   name: platform-config
@@ -282,6 +892,10 @@ patches:
                       printf '%s\n' "$PLATFORM_CA_PEM" >> /tmp/ca-bundle.pem
                       export SSL_CERT_FILE=/tmp/ca-bundle.pem REQUESTS_CA_BUNDLE=/tmp/ca-bundle.pem
                     fi
+                    # LiteLLM builds its Bedrock URL from this and ignores AWS_USE_FIPS_ENDPOINT.
+                    if [ "${AWS_USE_FIPS_ENDPOINT:-}" = "true" ]; then
+                      export AWS_BEDROCK_RUNTIME_ENDPOINT="https://bedrock-runtime-fips.${AWS_REGION}.amazonaws.com"
+                    fi
                     exec docker/prod_entrypoint.sh "$@"
                   - litellm
                 env:
@@ -327,10 +941,16 @@ patches:
                     value: "True"
                   - name: HOME
                     value: /home/litellm
+                  - name: SSL_CERTFILE_PATH
+                    value: /mnt/secrets/litellm-tls-certificate
+                  - name: SSL_KEYFILE_PATH
+                    value: /mnt/secrets/litellm-tls-key
                 volumeMounts:
                   - name: secrets
                     mountPath: /mnt/secrets
                     readOnly: true
+                  - mountPath: /etc/litellm-tls
+                    $patch: delete
             volumes:
               - name: secrets
                 csi:
@@ -338,6 +958,19 @@ patches:
                   readOnly: true
                   volumeAttributes:
                     secretProviderClass: litellm
+              - name: litellm-tls
+                $patch: delete
+  # CoreDNS runs in the coredns namespace on EKS.
+  - target:
+      kind: NetworkPolicy
+      name: openhands-sandbox-allow-egress
+    patch: |
+      - op: test
+        path: /spec/egress/0/to/0/podSelector/matchLabels/k8s-app
+        value: kube-dns
+      - op: replace
+        path: /spec/egress/0/to/0/namespaceSelector/matchLabels/kubernetes.io~1metadata.name
+        value: coredns
   # Gate, checks, and scanner pods reach DNS, LiteLLM, and the registry only. The application
   # subnets hold the ECR and Signer interface endpoints, and the S3 range carries the image layers
   # through the S3 gateway endpoint. With signature verification on, the pods run as the
@@ -352,7 +985,7 @@ patches:
           - to:
               - namespaceSelector:
                   matchLabels:
-                    kubernetes.io/metadata.name: kube-system
+                    kubernetes.io/metadata.name: coredns
                 podSelector:
                   matchLabels:
                     k8s-app: kube-dns
@@ -370,7 +1003,7 @@ patches:
                     app.kubernetes.io/name: litellm
             ports:
               - protocol: TCP
-                port: 4000
+                port: 4443
           - to:
               - ipBlock:
                   cidr: 10.0.1.0/24

@@ -64,13 +64,14 @@ async def _retry(source: str, ticket_key: str, repo: str | None) -> int:
 async def install_schedule(source: str, client: Any = None) -> int:
     """Register the intake schedule for a source and remove another source's schedule.
 
-    The schedule installs paused, with the reason as its note, while the source cannot
-    authenticate with this process's credentials.
+    The schedule installs paused, with the reason as its note, while the platform administrators
+    have disabled the tenant or the source cannot authenticate with this process's credentials.
     """
     from services import temporal_client
     from services.integration.intake_readiness import intake_blocker
     from services.orchestration.task_queues import run_task_queue, tenant_schedule_id
     from services.orchestration.temporal_workflows.intake import IntakeInput, IntakeWorkflow
+    from services.orchestration.tenant_jobs import PostgresTenantPauses, tenant_disabled_reason
     from temporalio.client import (
         Schedule,
         ScheduleActionStartWorkflow,
@@ -82,7 +83,12 @@ async def install_schedule(source: str, client: Any = None) -> int:
     from temporalio.service import RPCError, RPCStatusCode
 
     settings = get_settings()
-    blocker = intake_blocker(source, settings)
+    disabled = bool(settings.tenant) and (
+        await PostgresTenantPauses().disabled(settings.tenant) is not None
+    )
+    blocker = (
+        tenant_disabled_reason(settings.tenant) if disabled else intake_blocker(source, settings)
+    )
     if client is None:
         client = await temporal_client.connect(settings.temporal_host, settings)
     schedule_id = intake_schedule_id(settings, source)
@@ -117,7 +123,13 @@ async def install_schedule(source: str, client: Any = None) -> int:
         await handle.delete()
         await client.create_schedule(schedule_id, schedule)
         print(f"[intake:{source}] replaced schedule '{schedule_id}'")
-    if blocker:
+    if disabled:
+        print(
+            f"[intake:{source}] schedule '{schedule_id}' is paused because {blocker}. "
+            "It resumes when they enable the tenant.",
+            flush=True,
+        )
+    elif blocker:
         print(
             f"[intake:{source}] schedule '{schedule_id}' is paused because {blocker}. "
             "It resumes when a worker starts and the source can authenticate.",
@@ -152,6 +164,8 @@ def _export_logs() -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from scripts.tenant_bundle import activate_tenant_bundle
+
     parser = argparse.ArgumentParser(
         description="Reconcile ticket intake from Jira or rebar into draft PR executions."
     )
@@ -177,6 +191,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Scope a --retry to one repository when the ticket fanned out to several.",
     )
     args = parser.parse_args(argv)
+    activate_tenant_bundle()
     _export_logs()
     source = resolve_intake_source(args.source, get_settings())
     if args.retry:

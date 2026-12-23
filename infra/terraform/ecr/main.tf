@@ -2,7 +2,7 @@ data "aws_caller_identity" "current" {}
 
 locals {
   enabled        = var.create_repository
-  create_kms_key = local.enabled && var.kms_key_arn == ""
+  create_kms_key = local.enabled && var.create_kms_key
   kms_key_arn    = local.create_kms_key ? aws_kms_key.this[0].arn : var.kms_key_arn
 
   architectures = ["arm64", "amd64"]
@@ -11,6 +11,13 @@ locals {
       description = "Keep the referrers indexes that protect the signatures of the retained images."
       pattern     = "sha256-*"
       count       = var.retained_signature_index_count
+    }],
+    # ECR never expires an image a higher rule matches, so a deployed image outlasts any number of
+    # newer publishes. The deploys tag each image they run deployed-<tag>.
+    [{
+      description = "Keep the newest images a deploy ran."
+      pattern     = "deployed-*"
+      count       = var.retained_deployed_image_count
     }],
     [for architecture in local.architectures : {
       description = "Keep the newest ${architecture} images."
@@ -68,6 +75,35 @@ resource "aws_ecr_repository" "this" {
   tags = merge(var.tags, { Name = "${var.name_prefix}-${replace(var.repository_name, "/", "-")}" })
 }
 
+# Every push, a signature, or a provenance artifact comes from a principal allowed to sign, so a
+# published tag always names an image one of them chose.
+resource "aws_ecr_repository_policy" "push" {
+  count = local.enabled && var.push_principal_arns != null ? 1 : 0
+
+  repository = aws_ecr_repository.this[0].name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Sid       = "PushOnlyByTheSigningPrincipals"
+      Effect    = "Deny"
+      Principal = "*"
+      Action = [
+        "ecr:CompleteLayerUpload",
+        "ecr:InitiateLayerUpload",
+        "ecr:PutImage",
+        "ecr:UploadLayerPart",
+      ]
+      Condition = { ArnNotLike = { "aws:PrincipalArn" = var.push_principal_arns } }
+    }]
+  })
+
+  # Deleting a repository deletes its policies, and a replacement keeps the same name, so the
+  # policies follow the repository or the new repository would have none.
+  lifecycle {
+    replace_triggered_by = [aws_ecr_repository.this[0]]
+  }
+}
+
 resource "aws_ecr_lifecycle_policy" "this" {
   count = local.enabled ? 1 : 0
 
@@ -98,4 +134,8 @@ resource "aws_ecr_lifecycle_policy" "this" {
       }],
     )
   })
+
+  lifecycle {
+    replace_triggered_by = [aws_ecr_repository.this[0]]
+  }
 }

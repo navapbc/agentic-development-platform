@@ -8,6 +8,8 @@ from datetime import timedelta
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
+from services.orchestration.temporal_workflows.suspendable import SuspendableWorkflow
+
 with workflow.unsafe.imports_passed_through():
     from services.orchestration.temporal_activities.bedrock import (
         MODEL_RETRY_POLICY,
@@ -33,9 +35,22 @@ with workflow.unsafe.imports_passed_through():
         ReviewRequest,
         review_plan,
     )
+    from services.orchestration.temporal_activities.suspension import (
+        ClearSuspensionRequest,
+        RecordSuspensionRequest,
+        clear_suspension,
+        record_suspension,
+    )
+    from services.review.verifier import (
+        REVIEW_VERIFICATION_PATCH,
+        ReviewVerificationReceiver,
+        invalid_signature_park,
+    )
 
 REPLAN_CAP = 2
 PLANNING_MODEL = "planning-model"
+# The planning model thinks before it answers, and its thinking counts against max_tokens.
+PLAN_MAX_TOKENS = 16000
 
 
 @dataclass
@@ -78,13 +93,85 @@ def _plan_prompt(params: PlanReviewInput, context_summary: str, prior_findings: 
 
 
 @workflow.defn
-class PlanReviewWorkflow:
+class PlanReviewWorkflow(ReviewVerificationReceiver, SuspendableWorkflow):
+    def __init__(self) -> None:
+        super().__init__()
+        self._signature_parks = 0
+
+    async def _verified_review(
+        self, params: PlanReviewInput, request: ReviewRequest, workflow_id: str
+    ) -> ReviewOutcome:
+        """Review the plan until the platform verifies the verdict's signature.
+
+        A verdict the platform cannot verify parks the run, and the plan is reviewed again once
+        the park is resumed.
+        """
+        retry = RetryPolicy(maximum_attempts=3)
+        short = timedelta(seconds=30)
+        while True:
+            outcome: ReviewOutcome = await workflow.execute_activity(
+                review_plan,
+                request,
+                start_to_close_timeout=timedelta(minutes=5),
+                retry_policy=retry,
+                task_queue=params.review_task_queue or workflow.info().task_queue,
+            )
+            if not workflow.patched(REVIEW_VERIFICATION_PATCH):
+                return outcome
+            verification = await self.verify_review(
+                execution_id=params.execution_id, content_hash=outcome.attestation_hash
+            )
+            if verification.verified:
+                return outcome
+            suspension = invalid_signature_park("PLAN_REVIEW", [verification])
+            self._signature_parks += 1
+            await workflow.execute_activity(
+                record_audit_event,
+                AuditEvent(
+                    event_id=(
+                        f"{params.execution_id}:REVIEW_SIGNATURE_INVALID:PLAN_REVIEW:"
+                        f"{self._signature_parks}"
+                    ),
+                    task_id=params.task_id,
+                    execution_id=params.execution_id,
+                    event_type="REVIEW_SIGNATURE_INVALID",
+                    stage="PLAN_REVIEW",
+                    new_state="PLAN_REVIEW",
+                    workflow_id=workflow_id,
+                    decision="park",
+                    reason=suspension.detail,
+                ),
+                start_to_close_timeout=short,
+                retry_policy=retry,
+            )
+            await workflow.execute_activity(
+                record_suspension,
+                RecordSuspensionRequest(
+                    workflow_id=workflow_id,
+                    reason=suspension.reason.value,
+                    resume_on=suspension.resume_on.value,
+                    stage=suspension.stage,
+                    detail=suspension.detail,
+                ),
+                start_to_close_timeout=short,
+                retry_policy=retry,
+            )
+            await self.await_resume(suspension)
+            await workflow.execute_activity(
+                clear_suspension,
+                ClearSuspensionRequest(workflow_id=workflow_id),
+                start_to_close_timeout=short,
+                retry_policy=retry,
+            )
+
     @workflow.run
     async def run(self, params: PlanReviewInput) -> PlanReviewOutput:
         retry = RetryPolicy(maximum_attempts=3)
         short = timedelta(seconds=30)
         model_timeout = timedelta(minutes=5)
-        workflow_id = workflow.info().workflow_id
+        info = workflow.info()
+        workflow_id = info.workflow_id
+        execution_owner = info.parent.workflow_id if info.parent else workflow_id
 
         async def persist(state: str) -> None:
             await workflow.execute_activity(
@@ -93,7 +180,7 @@ class PlanReviewWorkflow:
                     execution_id=params.execution_id,
                     task_id=params.task_id,
                     state=state,
-                    workflow_id=workflow_id,
+                    workflow_id=execution_owner,
                     repository=params.repo or None,
                     repository_sha=params.commit or None,
                 ),
@@ -153,7 +240,7 @@ class PlanReviewWorkflow:
             ModelRequest(
                 logical_model=PLANNING_MODEL,
                 prompt=_plan_prompt(params, context_summary, []),
-                max_tokens=2048,
+                max_tokens=PLAN_MAX_TOKENS,
                 execution_id=params.execution_id,
                 task_id=params.task_id,
                 stage="plan",
@@ -186,8 +273,8 @@ class PlanReviewWorkflow:
         plan_calls = 0
         while True:
             await persist("PLAN_REVIEW")
-            outcome: ReviewOutcome = await workflow.execute_activity(
-                review_plan,
+            outcome = await self._verified_review(
+                params,
                 ReviewRequest(
                     task_id=params.task_id,
                     execution_id=params.execution_id,
@@ -196,9 +283,7 @@ class PlanReviewWorkflow:
                     context_summary=context_summary,
                     repo=params.repo,
                 ),
-                start_to_close_timeout=model_timeout,
-                retry_policy=retry,
-                task_queue=params.review_task_queue or workflow.info().task_queue,
+                workflow_id,
             )
             plan_prompt += outcome.prompt_tokens
             plan_completion += outcome.completion_tokens
@@ -297,7 +382,7 @@ class PlanReviewWorkflow:
                 ModelRequest(
                     logical_model=PLANNING_MODEL,
                     prompt=_plan_prompt(params, context_summary, outcome.findings),
-                    max_tokens=2048,
+                    max_tokens=PLAN_MAX_TOKENS,
                     execution_id=params.execution_id,
                     task_id=params.task_id,
                     stage="plan",

@@ -1,11 +1,17 @@
-"""Drive an external review engine as a scanner-family gate backend."""
+"""Drive an external review engine as a scanner-family gate backend.
+
+A model-driven engine presents the run's key, which the tenant broker issues, and no other model
+credential. In a gate pod the key reaches the engine as a file of the pod's job, never in the pod's
+environment.
+"""
 
 from __future__ import annotations
 
 import json
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +27,7 @@ from adapters.interfaces.security_scanner import (
 from observability import current_tenant, tenant_tag
 from observability.generation import GENERATION_NAME_HEADER, SESSION_HEADER, TAGS_HEADER
 
+from services.orchestration.gates.change_diff import CHANGES_ENV, write_change
 from services.orchestration.gates.engine_source import (
     SARIF,
     CommandResult,
@@ -28,6 +35,7 @@ from services.orchestration.gates.engine_source import (
     ResolvedEngineSource,
     resolve_engine_source,
 )
+from services.orchestration.gates.pod_runner import MODEL_KEY_ENVS
 
 _SEVERITY = {"CRITICAL": CRITICAL, "HIGH": HIGH, "MEDIUM": MEDIUM, "LOW": LOW}
 _KIND = "ai-review"
@@ -98,7 +106,9 @@ def _engine_env(
 
     The compliance profile is passed as ``AI_REVIEW_PROFILE`` because the harness reads it from
     the environment, not a flag. Model routing env is added only for a model-driven engine, so a
-    SARIF tool needs no gateway or model configuration. When an execution id is present, the
+    SARIF tool needs no gateway or model configuration. The key variables are set only when
+    ``gateway_api_key`` is, so a gate pod, whose key arrives as a file, carries none. When an
+    execution id is present, the
     ``langfuse_`` join headers are injected through the CLI's ``ANTHROPIC_CUSTOM_HEADERS`` so the
     engine's model calls group under the execution and its stage in Langfuse, the same headers the
     platform stamps on its own calls to the gateway. The tenant rides in the same variable as the
@@ -115,10 +125,10 @@ def _engine_env(
                 "AI_REVIEW_MODEL": model or config.review_model,
                 "ANTHROPIC_BASE_URL": gateway_base_url,
                 "OPENAI_BASE_URL": gateway_base_url,
-                "ANTHROPIC_API_KEY": gateway_api_key,
-                "OPENAI_API_KEY": gateway_api_key,
             }
         )
+        if gateway_api_key:
+            env.update(dict.fromkeys(MODEL_KEY_ENVS, gateway_api_key))
         if config.tool == "claude" and config.max_output_tokens > 0:
             env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(config.max_output_tokens)
         headers: list[str] = []
@@ -162,7 +172,9 @@ async def _run_engine_json(
     json_out = Path(repo_root) / f".ai-{marker}-{uuid.uuid4().hex}.json"
     args = [str(entrypoint), "--against", base_ref, "--json-out", str(json_out)]
     try:
-        result = await runner(args, repo_root, env)
+        with tempfile.TemporaryDirectory(prefix="gate-changes-") as directory:
+            changes = await write_change(repo_root, base_ref, Path(directory))
+            result = await runner(args, repo_root, {**env, CHANGES_ENV: str(changes)})
         if result.returncode not in (0, 1):
             raise GateEngineError(
                 f"engine {name!r} exited {result.returncode}: {result.stderr.strip()[:400]}"
@@ -174,6 +186,58 @@ async def _run_engine_json(
         json_out.unlink(missing_ok=True)
 
 
+async def _run_model_key(access: Any, execution_id: str) -> str:
+    """Return the run's key, failing the gate as an outage when the broker issues none."""
+    from adapters.interfaces.security_scanner import ScannerUnavailableError
+
+    from services.tenant_broker.client import BrokerRefused
+
+    try:
+        return await access.key_for(execution_id)
+    except BrokerRefused as exc:
+        raise ScannerUnavailableError(str(exc)) from exc
+
+
+async def _run_in_pod(
+    runner: Any,
+    *,
+    name: str,
+    config: GateEngineConfig,
+    entrypoint: str,
+    source: ResolvedEngineSource,
+    target: ScanTarget,
+    against: str,
+    env: dict[str, str],
+    tls_verify: bool,
+    model_key: str,
+) -> dict:
+    """Run the engine in a gate pod, which receives the run's key as a file of its job.
+
+    config.image, when set, overrides the runtime. The pod pulls it instead of building the engine
+    Dockerfile, while the source is still mounted at the engine path so the harness stays current.
+    In pure image mode the source path is empty and the image is the whole tool. In local mode with
+    an image set, the pull provides the runtime and the mount provides the source.
+    """
+    from services.orchestration.gates.engine_source import IMAGE
+    from services.orchestration.gates.pod_runner import PodEngineSpec
+
+    spec = PodEngineSpec(
+        name=name,
+        execution_id=target.execution_id,
+        checkout_dir=target.repo_root,
+        entrypoint=entrypoint,
+        base_ref=against,
+        source_path="" if source.mode == IMAGE else source.path,
+        image=config.image,
+        tls_verify=tls_verify,
+        env=env,
+        model_key=model_key,
+    )
+    with tempfile.TemporaryDirectory(prefix="gate-changes-") as directory:
+        await write_change(target.repo_root, against, Path(directory))
+        return await runner.run_engine(replace(spec, changes_dir=directory))
+
+
 class AiReviewScanner:
     def __init__(
         self,
@@ -182,7 +246,6 @@ class AiReviewScanner:
         config: GateEngineConfig,
         profile: str = "",
         litellm_base_url: str = "",
-        litellm_api_key: str = "",
         runner: EngineRunner | None = None,
         source: ResolvedEngineSource | None = None,
         pod_runner: Any | None = None,
@@ -194,7 +257,6 @@ class AiReviewScanner:
         self._config = config
         self._profile = profile
         self._litellm_base_url = litellm_base_url
-        self._litellm_api_key = litellm_api_key
         self._runner = runner or _default_runner
         self._source = source
         self._pod_runner = pod_runner
@@ -220,40 +282,28 @@ class AiReviewScanner:
             raise GateEngineError(f"gate {self._name!r} engine is not enabled")
         return resolved
 
-    def _pod_model_access(self) -> Any | None:
-        """The per-run key resolution, which applies only to a model-driven engine in a pod."""
-        if self._pod_runner is None or not self._config.needs_model:
-            return None
-        return self._run_model_access
-
-    async def _gateway_api_key(self, execution_id: str) -> str:
-        access = self._pod_model_access()
-        if access is None:
-            return self._litellm_api_key
-        from adapters.interfaces.security_scanner import ScannerUnavailableError
-
-        from services.integration.litellm_admin import LiteLLMAdminError
-
-        try:
-            return await access.key_for(execution_id)
-        except LiteLLMAdminError as exc:
-            raise ScannerUnavailableError(str(exc)) from exc
+    def _model_access(self) -> Any | None:
+        """The run's key resolution, which applies only to a model-driven engine."""
+        return self._run_model_access if self._config.needs_model else None
 
     async def scan(self, target: ScanTarget) -> list[ScanFinding]:
         source = await self._resolve()
+        access = self._model_access()
+        model_key = await _run_model_key(access, target.execution_id) if access else ""
+        in_pod = self._pod_runner is not None
         env = _engine_env(
             config=self._config,
             profile=self._profile,
             gateway_base_url=self._litellm_base_url,
-            gateway_api_key=await self._gateway_api_key(target.execution_id),
+            gateway_api_key="" if in_pod else model_key,
             execution_id=target.execution_id,
             generation_name=self._name,
             model=self._review_model,
             tenant=current_tenant(),
         )
         against = target.base_ref or target.ref
-        if self._pod_runner is not None:
-            document = await self._run_in_pod(source, target, against, env)
+        if in_pod:
+            document = await self._scan_in_pod(source, target, against, env, model_key)
         else:
             document = await _run_engine_json(
                 name=self._name,
@@ -273,38 +323,33 @@ class AiReviewScanner:
             return parse_sarif(document, scanner=self._name)
         return map_review_findings(document, scanner=self._name)
 
-    async def _run_in_pod(
-        self, source: ResolvedEngineSource, target: ScanTarget, against: str, env: dict[str, str]
+    async def _scan_in_pod(
+        self,
+        source: ResolvedEngineSource,
+        target: ScanTarget,
+        against: str,
+        env: dict[str, str],
+        model_key: str,
     ) -> dict:
         from adapters.interfaces.security_scanner import ScannerUnavailableError
 
-        from services.orchestration.gates.engine_source import IMAGE
-        from services.orchestration.gates.pod_runner import PodEngineError, PodEngineSpec
+        from services.orchestration.gates.pod_runner import PodEngineError
 
-        runner = self._pod_runner
-        if runner is None:
-            raise ScannerUnavailableError("pod runner is not configured")
-
-        # config.image, when set, is a runtime override: the pod pulls it instead of building the
-        # engine Dockerfile, while the source is still mounted at the engine path so the harness
-        # stays current. In pure image mode the source path is empty and the image is the whole
-        # tool. In local mode with an image set, the pull provides the runtime and the mount
-        # provides the source.
-        spec = PodEngineSpec(
-            name=self._name,
-            execution_id=target.execution_id,
-            checkout_dir=target.repo_root,
-            entrypoint=self._config.review_entrypoint,
-            base_ref=against,
-            source_path="" if source.mode == IMAGE else source.path,
-            image=self._config.image,
-            tls_verify=self._tls_verify,
-            env=env,
-        )
         try:
-            return await runner.run_engine(spec)
+            return await _run_in_pod(
+                self._pod_runner,
+                name=self._name,
+                config=self._config,
+                entrypoint=self._config.review_entrypoint,
+                source=source,
+                target=target,
+                against=against,
+                env=env,
+                tls_verify=self._tls_verify,
+                model_key=model_key,
+            )
         except PodEngineError as exc:
-            access = self._pod_model_access()
+            access = self._model_access()
             reason = (
                 await access.budget_stop(target.execution_id, failure_text=str(exc))
                 if access is not None
@@ -406,16 +451,20 @@ class AiTestClassifier:
         name: str,
         config: GateEngineConfig,
         litellm_base_url: str = "",
-        litellm_api_key: str = "",
         runner: EngineRunner | None = None,
         source: ResolvedEngineSource | None = None,
+        pod_runner: Any | None = None,
+        tls_verify: bool = True,
+        run_model_access: Any | None = None,
     ) -> None:
         self._name = name
         self._config = config
         self._litellm_base_url = litellm_base_url
-        self._litellm_api_key = litellm_api_key
         self._runner = runner or _default_runner
         self._source = source
+        self._pod_runner = pod_runner
+        self._tls_verify = tls_verify
+        self._run_model_access = run_model_access
 
     @property
     def name(self) -> str:
@@ -431,20 +480,43 @@ class AiTestClassifier:
 
     async def classify(self, target: ScanTarget) -> FailureTriage:
         source = await self._resolve()
+        access = self._run_model_access
+        model_key = await _run_model_key(access, target.execution_id) if access else ""
+        in_pod = self._pod_runner is not None
         env = _engine_env(
             config=self._config,
             profile="",
             gateway_base_url=self._litellm_base_url,
-            gateway_api_key=self._litellm_api_key,
+            gateway_api_key="" if in_pod else model_key,
             execution_id=target.execution_id,
             generation_name=self._name,
             tenant=current_tenant(),
         )
+        against = target.base_ref or target.ref
+        if in_pod:
+            from services.orchestration.gates.pod_runner import PodEngineError
+
+            try:
+                payload = await _run_in_pod(
+                    self._pod_runner,
+                    name=self._name,
+                    config=self._config,
+                    entrypoint=self._config.classifier_entrypoint,
+                    source=source,
+                    target=target,
+                    against=against,
+                    env=env,
+                    tls_verify=self._tls_verify,
+                    model_key=model_key,
+                )
+            except PodEngineError as exc:
+                raise GateEngineError(str(exc)) from exc
+            return map_classifications(payload)
         payload = await _run_engine_json(
             name=self._name,
             entrypoint=Path(source.path).joinpath(*self._config.classifier_entrypoint.split("/")),
             repo_root=target.repo_root,
-            base_ref=target.base_ref or target.ref,
+            base_ref=against,
             env=env,
             gateway_base_url=self._litellm_base_url,
             model=self._config.triage_model,

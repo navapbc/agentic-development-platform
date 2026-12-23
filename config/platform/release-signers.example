@@ -1,0 +1,8 @@
+# The SSH keys allowed to sign the tags that inv local-publish publishes, in the allowed signers
+# format of ssh-keygen(1). Copy this file to config/platform/release-signers on the publishing
+# workstation and add one line per release signer. A tag the run publishes must be an annotated
+# tag signed with one of these keys, made with git -c gpg.format=ssh tag -s. A GPG signature, an
+# unsigned tag, or a key missing from this file publishes nothing and posts the reason to the
+# platform escalation channel.
+#
+# release@example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI...

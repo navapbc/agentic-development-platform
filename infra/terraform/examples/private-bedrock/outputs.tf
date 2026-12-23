@@ -191,11 +191,13 @@ output "temporal_tls" {
     ca_secret_arn                 = module.temporal_control_plane.tls_ca_secret_arn
     internode_secret_arn          = module.temporal_control_plane.tls_internode_secret_arn
     frontend_secret_arn           = module.temporal_control_plane.tls_frontend_secret_arn
+    ui_secret_arn                 = module.temporal_control_plane.tls_ui_secret_arn
     frontend_acm_certificate_arn  = module.temporal_control_plane.frontend_acm_certificate_arn
     internode_acm_certificate_arn = module.temporal_control_plane.internode_acm_certificate_arn
     certificate_expiry_topic_arn  = module.temporal_control_plane.certificate_expiry_topic_arn
     frontend_server_name          = module.temporal_control_plane.frontend_server_name
     internode_server_name         = module.temporal_control_plane.internode_server_name
+    ui_server_name                = try(module.temporal_control_plane.ui.server_name, null)
   }
 }
 
@@ -205,19 +207,18 @@ output "temporal_ui_repository_url" {
 }
 
 output "temporal_client" {
-  description = "Settings a Temporal client uses: TEMPORAL_HOST, TEMPORAL_NAMESPACE, TEMPORAL_TLS_SERVER_NAME, the secret to inject as TEMPORAL_TLS_CA, and the security group to attach."
+  description = "Settings a Temporal client uses: TEMPORAL_HOST, TEMPORAL_TLS_SERVER_NAME, the secret to inject as TEMPORAL_TLS_CA, and the security group to attach."
   value = {
     endpoint          = module.temporal_control_plane.endpoint
-    namespace         = module.temporal_control_plane.namespace
     server_name       = module.temporal_control_plane.frontend_server_name
     ca_secret_arn     = module.temporal_control_plane.client_ca_secret_arn
     security_group_id = module.temporal_control_plane.client_security_group_id
   }
 }
 
-output "temporal_ui_url" {
-  description = "HTTPS address of the Temporal UI load balancer, reachable from the management tier."
-  value       = module.temporal_control_plane.ui_url
+output "temporal_ui" {
+  description = "What inv temporal-ui starts and forwards to: the cluster, the UI service, the UI port, and the name on the UI certificate. Null without the UI."
+  value       = module.temporal_control_plane.ui
 }
 
 output "temporal_deploy" {
@@ -226,14 +227,15 @@ output "temporal_deploy" {
 }
 
 output "off_hours" {
-  description = "The automation documents that put the services to sleep and wake them, the role they assume, the function that runs their steps, the parameter holding the counts the wake restores, the alert topic, and the metric namespace."
+  description = "The function that runs the sleep and wake steps, the dead-letter queue of the schedule deliveries it did not receive, the parameter holding the counts the wake restores, the alert topic, the metric namespace, and the sleep schedule."
   value = {
-    documents             = module.off_hours.documents
-    automation_role_arn   = module.off_hours.automation_role_arn
     function_name         = module.off_hours.function_name
+    function_arn          = module.off_hours.function_arn
+    dead_letter_queue_url = module.off_hours.dead_letter_queue_url
     wake_counts_parameter = module.off_hours.wake_counts_parameter
     alert_topic_arn       = module.off_hours.alert_topic_arn
     metric_namespace      = module.off_hours.metric_namespace
+    sleep_schedule_name   = module.off_hours.sleep_schedule_name
   }
 }
 
@@ -247,13 +249,28 @@ output "github_image_exception_role_arn" {
   value       = module.github_image_publisher.exception_role_arn
 }
 
+output "github_image_exception_environment" {
+  description = "The repository and GitHub environment the image-exception role trusts. inv tenant-verify-aws --only github checks that the environment requires a reviewer and refuses self-review. Null without the image publisher and tenants."
+  value       = module.github_image_publisher.exception_environment
+}
+
+output "github_provenance_role_arn" {
+  description = "The role the sign-provenance workflow assumes on a v tag to sign catalog image provenance. Null when disabled."
+  value       = module.github_image_publisher.provenance_role_arn
+}
+
+output "provenance_signing_profile_arn" {
+  description = "The production AWS Signer profile that signs catalog image provenance. Null when the image publisher is disabled."
+  value       = module.github_image_publisher.provenance_signing_profile_arn
+}
+
 output "config_bucket" {
   description = "The tenant config bucket, which holds platform/image_exceptions.yaml. Set it as the AWS_CONFIG_BUCKET repository variable. Null without tenants."
   value       = module.tenant_config_store.bucket
 }
 
 output "eks" {
-  description = "Cluster name, private endpoint, Pod Identity roles, security groups, workspace file system, node scheduling, Load Balancer Controller settings, each tenant's secrets, and the MCP gateway zone and each tenant's gateway host name that the EKS deploy reads. Null without create_eks."
+  description = "Cluster name, private endpoint, Pod Identity roles, security groups, workspace file system, node scheduling, Load Balancer Controller settings, the MCP gateway zone and domain, and the tenant registry bucket that the EKS deploy reads. The tenants and their gateway host names come from the tenant registry. Null without create_eks."
   value = local.eks_enabled ? {
     cluster_name              = module.eks_cluster.cluster_name
     region                    = var.region
@@ -274,42 +291,46 @@ output "eks" {
       litellm  = var.eks_litellm_image
     }
     platform_environment        = module.container_services.platform_environment
-    environment_config          = local.container_environment_config
+    environment_config          = local.platform_environment_config
     webhook_certificate_arn     = var.eks_webhook_certificate_arn
     mcp_gateway_certificate_arn = var.eks_mcp_gateway_certificate_arn
     mcp_gateway_client_cidrs    = var.eks_mcp_gateway_client_cidrs
     mcp_gateway_zone_id         = try(aws_route53_zone.mcp_gateway[0].zone_id, null)
     mcp_gateway_domain          = var.eks_mcp_gateway_domain
-    mcp_gateway_hosts           = local.eks_mcp_gateway_hosts
+    tenant_config_bucket        = module.tenant_config_store.bucket
     temporal_ca_secret_arn      = module.temporal_control_plane.client_ca_secret_arn
     deployer                    = module.eks_deployer.deploy
     secret_arns                 = try(local.eks_deploy_inputs.secrets, {})
-    tenants                     = [for entry in local.eks_tenant_inputs : { name = entry.name, secrets = entry.secrets }]
-    image_settings = {
-      OPENHANDS_AGENT_SERVER_IMAGE = var.eks_agent_server_image
-      GATE_ENGINE_BUILDER_IMAGE    = var.eks_buildah_image
-      SEMGREP_IMAGE                = var.eks_semgrep_image
-      TRIVY_IMAGE                  = var.eks_trivy_image
-      GATE_ENGINE_IMAGES           = jsonencode(var.eks_gate_engine_images)
-      RUNTIME_IMAGES               = jsonencode(var.eks_runtime_images)
-    }
+    image_settings              = local.eks_image_settings
   } : null
 }
 
-output "tenants" {
-  description = "Each tenant's worker role, namespaces, secrets, image prefix, config bundle prefix and publisher role, and ticket store, with the config bucket."
-  value = local.tenants_enabled ? {
-    config_bucket = module.tenant_config_store.bucket
-    tenants = {
-      for name, tenant in local.tenant_records : name => merge(tenant, {
-        worker_role_arn        = module.eks_cluster.pod_identity_role_arns["tenant_${name}"]
-        workspace_access_point = module.container_services.workspace.tenant_access_point_arns[name]
-      })
-    }
-  } : null
+output "evidence_store" {
+  description = "The Object Lock bucket of audit events and evidence and the roles that may write it, which tickets_isolation.yaml names as evidence_bucket and audit_bucket. Null without tenants."
+  value = module.evidence_store.bucket_id == null ? null : {
+    bucket           = module.evidence_store.bucket_id
+    bucket_arn       = module.evidence_store.bucket_arn
+    retention_days   = var.evidence_retention_days
+    writer_role_arns = local.evidence_writer_arns
+  }
+}
+
+output "ticket_store" {
+  description = "The platform ticket bucket, which holds each tenant's rebar ticket store at tenants/<tenant>/tickets, and its key. Null without tenants."
+  value = module.ticket_store.bucket == null ? null : {
+    bucket        = module.ticket_store.bucket
+    bucket_arn    = module.ticket_store.bucket_arn
+    kms_key_arn   = module.ticket_store.kms_key_arn
+    tenant_prefix = module.ticket_store.tenant_prefix
+  }
 }
 
 output "image_signing_profile_arn" {
   description = "The AWS Signer profile inv publish-platform-images signs the catalog images with. Null without the EKS cluster and the container services."
   value       = try(aws_signer_signing_profile.platform[0].arn, null)
+}
+
+output "tenant_admin_operator" {
+  description = "The tenant-admin-operator one-shot task that inv tenant-* and inv limit-grant --approve or --deny run with the operator's presigned AWS identity. Null without the management plane."
+  value       = module.container_services.tenant_admin_operator
 }

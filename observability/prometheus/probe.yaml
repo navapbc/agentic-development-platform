@@ -1,0 +1,2 @@
+tls_config:
+  ca_file: /etc/prometheus-tls/ca.pem

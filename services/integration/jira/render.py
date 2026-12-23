@@ -150,6 +150,29 @@ def render_adf(blocks: Iterable[Block]) -> dict[str, Any]:
     return {"type": "doc", "version": 1, "content": [_adf_block(block) for block in blocks]}
 
 
+def _markdown_inline(node: Inline) -> str:
+    if isinstance(node, Link):
+        return f"[{node.text}]({node.url})"
+    return node.value
+
+
+def _markdown_block(block: Block) -> str:
+    if isinstance(block, Heading):
+        return f"{'#' * block.level} {block.text}"
+    if isinstance(block, Paragraph):
+        return "".join(_markdown_inline(span) for span in block.spans)
+    if isinstance(block, BulletList):
+        return "\n".join(
+            "- " + "".join(_markdown_inline(span) for span in item) for item in block.items
+        )
+    return f"```{block.language}\n{block.text}\n```"
+
+
+def render_markdown(blocks: Iterable[Block]) -> str:
+    """Render the blocks as Markdown, which the Cloud comment codec converts to ADF."""
+    return "\n\n".join(_markdown_block(block) for block in blocks)
+
+
 def plain_text_to_adf(body: str) -> dict[str, Any]:
     from rebar.reconciler.adapters.jira.adf import text_to_adf
 

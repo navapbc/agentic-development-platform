@@ -53,6 +53,7 @@ def _runtime_profile(repo: str) -> str:
 @activity.defn
 async def record_manifest(req: RecordManifestRequest) -> str:
     from services.coordination.manifest import DeterminismManifest, PostgresManifestStore
+    from services.integration.image_resolution import run_image_digests
     from services.orchestration.gates.config import load_gates_config
     from services.orchestration.gates.manifest import gate_manifest
     from services.orchestration.temporal_activities.review import review_prompt_versions
@@ -63,6 +64,7 @@ async def record_manifest(req: RecordManifestRequest) -> str:
     bundle_version = await _resolve_bundle_version()
     resolved_models = await _resolve_models()
     tenant, config_bundle = _active_config_bundle()
+    image_digests = await run_image_digests()
 
     manifest = DeterminismManifest(
         execution_id=req.execution_id,
@@ -77,6 +79,7 @@ async def record_manifest(req: RecordManifestRequest) -> str:
         tenant=tenant,
         config_bundle=config_bundle,
         runtime_profile=_runtime_profile(req.repo),
+        image_digests=image_digests,
     )
     record = await PostgresManifestStore().record(manifest)
     return record.event_id

@@ -75,3 +75,32 @@ def test_select_resumable_returns_only_older_build_fixes():
     resumable = select_resumable([fix_old, fix_current, ci_wait], current_build_id="1.4.2")
 
     assert resumable == [fix_old]
+
+
+async def test_a_park_is_recorded_for_its_own_tenant_or_the_one_the_process_serves(monkeypatch):
+    from services.orchestration.suspension_store import PostgresSuspensionStore, SuspensionRecord
+    from sqlalchemy.dialects import postgresql
+
+    statements: list = []
+
+    class _Connection:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def execute(self, statement):
+            statements.append(statement.compile(dialect=postgresql.dialect()).params)
+
+    class _Engine:
+        def begin(self):
+            return _Connection()
+
+    monkeypatch.setenv("TENANT", "adp")
+    store = PostgresSuspensionStore(_Engine())  # pyright: ignore[reportArgumentType]
+
+    await store.record(SuspensionRecord("wf-1", "awaiting_review", "human_approval"))
+    await store.record(SuspensionRecord("wf-2", "tenant_disabled", "tenant_enabled", tenant="beta"))
+
+    assert [params["tenant"] for params in statements] == ["adp", "beta"]

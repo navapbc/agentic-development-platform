@@ -6,7 +6,6 @@ metadata:
   labels:
     app.kubernetes.io/name: review-worker
     app.kubernetes.io/part-of: agentic-dev-platform
-automountServiceAccountToken: false
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -26,10 +25,9 @@ spec:
       labels:
         app.kubernetes.io/name: review-worker
         app.kubernetes.io/part-of: agentic-dev-platform
-      annotations:
-        agentic-dev-platform/bedrock-client: "true"
     spec:
       serviceAccountName: review-worker
+      terminationGracePeriodSeconds: 2460
       securityContext:
         fsGroup: 10001
         seccompProfile:
@@ -45,6 +43,10 @@ spec:
             - secretRef:
                 name: agentic-platform-env
           env:
+            - name: TEMPORAL_TOKEN_FILE
+              value: /var/run/secrets/temporal/token
+            - name: TELEMETRY_TOKEN_FILE
+              value: /var/run/secrets/telemetry/token
             - name: WORKER_ROLE
               value: review
             - name: HEALTH_HEARTBEAT_FILE
@@ -54,7 +56,11 @@ spec:
             - name: REPOSITORY_ROOT
               value: /workspaces/repositories
             - name: LITELLM_BASE_URL
-              value: http://litellm:4000
+              value: https://litellm:4443
+            - name: REBAR_LLM_BASE_URL
+              value: https://litellm:4443
+            - name: REBAR_REVIEW_NATIVE
+              value: "false"
             - name: REBAR_LLM_CONFIG_FILE
               value: /app/config/platform/rebar-review.toml
             - name: REPO_INTELLIGENCE_URL
@@ -72,12 +78,16 @@ spec:
                 configMapKeyRef:
                   name: agentic-platform
                   key: temporal_host
-            - name: TEMPORAL_NAMESPACE
-              valueFrom:
-                configMapKeyRef:
-                  name: agentic-platform
-                  key: temporal_namespace
           volumeMounts:
+            - name: tenant-broker-token
+              mountPath: /var/run/secrets/tenant-broker
+              readOnly: true
+            - name: temporal-token
+              mountPath: /var/run/secrets/temporal
+              readOnly: true
+            - name: telemetry-token
+              mountPath: /var/run/secrets/telemetry
+              readOnly: true
             - name: workspaces
               mountPath: /workspaces
               readOnly: true
@@ -116,6 +126,27 @@ spec:
             timeoutSeconds: 10
             failureThreshold: 3
       volumes:
+        - name: tenant-broker-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: tenant-broker
+                  expirationSeconds: 600
+                  path: token
+        - name: temporal-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: temporal
+                  expirationSeconds: 600
+                  path: token
+        - name: telemetry-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: telemetry
+                  expirationSeconds: 600
+                  path: token
         - name: workspaces
           persistentVolumeClaim:
             claimName: workspaces

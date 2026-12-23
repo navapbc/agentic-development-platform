@@ -1,5 +1,11 @@
 server:
   http_listen_port: 3200
+  http_tls_config:
+    cert_file: /etc/tempo-tls/tempo.pem
+    key_file: /etc/tempo-tls/tempo-key.pem
+  # The query frontend and the querier of this one process call each other over gRPC, which stays
+  # on loopback.
+  grpc_listen_address: 127.0.0.1
 
 distributor:
   receivers:
@@ -7,6 +13,10 @@ distributor:
       protocols:
         grpc:
           endpoint: 0.0.0.0:4317
+          tls:
+            cert_file: /etc/tempo-tls/tempo.pem
+            key_file: /etc/tempo-tls/tempo-key.pem
+            min_version: "1.2"
 
 ingester:
   max_block_duration: 5m
@@ -23,7 +33,8 @@ storage:
       bucket: tempo
       access_key: ${MINIO_ROOT_USER}
       secret_key: ${MINIO_ROOT_PASSWORD}
-      insecure: true
+      insecure: false
+      tls_ca_path: /etc/tempo-tls/ca.pem
       forcepathstyle: true
     wal:
       path: /var/tempo/wal

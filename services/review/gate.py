@@ -1,4 +1,4 @@
-"""The platform review gate: run the kernel, attest the verdict, persist evidence."""
+"""The review gate: run the kernel, sign the verdict with the tenant's key, persist evidence."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 from scripts.config import Settings, get_settings
 
-from services.review.attestation import Attestor, HmacAttestor, ReviewAttestationError
+from services.review.attestation import Attestor, ReviewAttestationError
 from services.review.classification import (
     CLASSIFICATION_SECURITY,
     CLASSIFICATION_STANDARD,
@@ -19,8 +19,6 @@ from services.review.types import RawReview, ReviewInput, ReviewResult, ReviewSt
 
 SOURCE_COMPONENT = "review-kernel"
 
-SIGNED_STAGES = frozenset(ReviewStage)
-
 
 def _classification_for_stage(stage: ReviewStage) -> str:
     if stage is ReviewStage.SECURITY_REVIEW:
@@ -29,40 +27,43 @@ def _classification_for_stage(stage: ReviewStage) -> str:
 
 
 class ReviewSigningNotConfigured(ReviewAttestationError):
-    """Signing is enabled for a signed stage but the key or trust root is missing."""
+    """The review signing key or trust root is missing, or the run has no tenant."""
 
 
-def select_attestor(stage: ReviewStage, settings: Settings | None = None) -> Attestor:
-    """Select the verdict attestor for a review stage.
+def select_attestor(
+    stage: ReviewStage, settings: Settings | None = None, *, tenant: str
+) -> Attestor:
+    """Select the verdict attestor for a review stage of a run of ``tenant``.
 
-    Signing is on by default and covers every review stage. A signed stage fails
-    closed when the signing key or trust root is not configured, so a verdict never
-    silently downgrades to the symmetric secret. Every stage uses the HMAC attestor
-    only when signing is disabled.
+    Every verdict is signed with the tenant's own review signing key. A stage fails closed when
+    the signing key or trust root is not configured, or when the run has no tenant. The attestor
+    signs under the principal of ``tenant`` and verifies against only the active keys of
+    ``tenant``, so a verdict signed with another tenant's key fails.
     """
     resolved = settings or get_settings()
-    if resolved.review_signing_enabled and stage in SIGNED_STAGES:
-        has_key = bool(resolved.review_signing_key or resolved.review_signing_key_path)
-        if not has_key or not resolved.review_trust_root_path:
-            raise ReviewSigningNotConfigured(
-                "review signing is enabled but the review signing key or "
-                f"review_trust_root_path is not set for stage {stage.value}"
-            )
-        from services.orchestration.signing_keys import SigningKeyError, review_signing_key_path
-        from services.review.attestation import SshsigAttestor
-        from services.review.trust_root import load_trust_root
-
-        trust_root = load_trust_root(resolved.review_trust_root_path)
-        try:
-            key_path = review_signing_key_path(resolved)
-        except SigningKeyError as exc:
-            raise ReviewSigningNotConfigured(str(exc)) from exc
-        return SshsigAttestor(
-            key_path=key_path,
-            principal=trust_root.principal,
-            trust_root=trust_root.allowed_signers(),
+    has_key = bool(resolved.review_signing_key or resolved.review_signing_key_path)
+    if not has_key or not resolved.review_trust_root_path:
+        raise ReviewSigningNotConfigured(
+            f"the review signing key or review_trust_root_path is not set for stage {stage.value}"
         )
-    return HmacAttestor(resolved.review_attestation_secret)
+    if not tenant:
+        raise ReviewSigningNotConfigured(
+            f"the run of stage {stage.value} has no tenant, so no tenant key can verify its verdict"
+        )
+    from services.orchestration.signing_keys import SigningKeyError, review_signing_key_path
+    from services.review.attestation import SshsigAttestor
+    from services.review.trust_root import load_trust_root, review_principal
+
+    trust_root = load_trust_root(resolved.review_trust_root_path)
+    try:
+        key_path = review_signing_key_path(resolved)
+    except SigningKeyError as exc:
+        raise ReviewSigningNotConfigured(str(exc)) from exc
+    return SshsigAttestor(
+        key_path=key_path,
+        principal=review_principal(tenant),
+        trust_root=trust_root.allowed_signers(tenant),
+    )
 
 
 def verdict_payload(review: ReviewInput, raw: RawReview) -> dict[str, Any]:
@@ -97,13 +98,13 @@ class ReviewGate:
         self,
         kernel: ReviewKernel,
         sink: EvidenceSink,
-        attestor: Attestor | None = None,
+        attestor: Attestor,
         *,
         retention: str | None = None,
     ) -> None:
         self._kernel = kernel
         self._sink = sink
-        self._attestor = attestor or HmacAttestor(get_settings().review_attestation_secret)
+        self._attestor = attestor
         self._retention = retention
 
     async def review(self, review: ReviewInput, *, execution_id: str) -> ReviewResult:

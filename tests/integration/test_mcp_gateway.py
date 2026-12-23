@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import inspect
 import json
+from dataclasses import replace
 
+import httpx
 import pytest
 from adapters.interfaces.git_host import CodeHit, FileContent, PRComment, PRFeedback
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp import Client
+from services.integration.github.mediator import GitHubMediator
+from services.integration.jira.credentials import UnconfiguredProjectError
 from services.integration.mcp_gateway import server as gateway
 from services.integration.mcp_gateway.server import HEALTH_PATHS, build_app, build_server
-from services.integration.mcp_gateway.tools import READ_TOOL_NAMES, ReadOnlyToolset
+from services.integration.mcp_gateway.tools import (
+    READ_TOOL_NAMES,
+    ReadOnlyToolset,
+    UnconfiguredIssueReader,
+)
 from starlette.testclient import TestClient
 
 
@@ -92,7 +100,7 @@ def _initialize(client: TestClient, host: str = "localhost", token: str | None =
 
 
 async def test_gateway_serves_exactly_the_read_tools():
-    async with create_connected_server_and_client_session(build_server(_toolset())) as session:
+    async with Client(build_server(_toolset())) as session:
         listed = await session.list_tools()
 
     names = {tool.name for tool in listed.tools}
@@ -101,7 +109,7 @@ async def test_gateway_serves_exactly_the_read_tools():
 
 
 async def test_gateway_read_tools_return_results():
-    async with create_connected_server_and_client_session(build_server(_toolset())) as session:
+    async with Client(build_server(_toolset())) as session:
         task = _result_dict(await session.call_tool("jira_get_task", {"issue_key": "T-1"}))
         assert task["key"] == "T-1"
 
@@ -153,12 +161,235 @@ async def test_gateway_read_tools_return_results():
 
 
 async def test_gateway_refuses_a_tool_outside_the_catalog():
-    async with create_connected_server_and_client_session(build_server(_toolset())) as session:
+    async with Client(build_server(_toolset())) as session:
         result = await session.call_tool(
             "promote_pr", {"repo": "agentic-demo-service", "number": 5}
         )
 
-    assert result.isError is True
+    assert result.is_error is True
+
+
+def _error_text(result) -> str:
+    assert result.is_error is True
+    return result.content[0].text
+
+
+class _UnconfiguredProjectJira:
+    def get_issue(self, issue_key: str) -> dict:
+        raise UnconfiguredProjectError(issue_key.split("-")[0])
+
+
+class _FailingEvidence(_FakeEvidence):
+    async def get_artifact(self, artifact_id: str) -> dict:
+        raise RuntimeError("connection to db-internal.example:5432 refused")
+
+
+async def test_a_tenant_without_jira_yaml_sees_why_the_jira_read_was_refused():
+    toolset = replace(_toolset(), jira=UnconfiguredIssueReader("tenant-a"))
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool("jira_get_task", {"issue_key": "T-1"})
+
+    assert "has no jira.yaml" in _error_text(result)
+
+
+async def test_an_issue_in_an_unconfigured_project_names_the_project_in_the_refusal():
+    toolset = replace(_toolset(), jira=_UnconfiguredProjectJira())
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool("jira_get_task", {"issue_key": "OTHER-1"})
+
+    assert "no complete Jira source (site, token, board) for project: OTHER" in _error_text(result)
+
+
+async def test_a_repository_outside_the_allowlist_names_the_repository_in_the_refusal():
+    mediator = GitHubMediator(
+        backend=_FakeGitHub(),
+        ledger=None,
+        gate=None,
+        allowed_repos=frozenset({"agentic-demo-service"}),
+    )
+    toolset = replace(_toolset(), github=mediator)
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool(
+            "github_read_file", {"repo": "other-repo", "path": "a.py", "ref": "main"}
+        )
+
+    assert "repository not allowlisted: other-repo" in _error_text(result)
+
+
+async def test_an_unexpected_failure_withholds_the_exception_text():
+    toolset = replace(_toolset(), evidence=_FailingEvidence())
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool("evidence_read_artifact", {"artifact_id": "art-1"})
+
+    text = _error_text(result)
+    assert "evidence_read_artifact" in text
+    assert "db-internal" not in text
+
+
+def _status_error(
+    status: int, body: dict | None = None, *, text: str = "", headers: dict | None = None
+) -> httpx.HTTPStatusError:
+    request = httpx.Request("GET", "https://internal.example/api")
+    if text:
+        response = httpx.Response(status, text=text, headers=headers, request=request)
+    else:
+        response = httpx.Response(status, json=body or {}, headers=headers, request=request)
+    return httpx.HTTPStatusError(
+        f"{status} from internal.example", request=request, response=response
+    )
+
+
+class _MissingGitHub(_FakeGitHub):
+    async def read_file(self, repo: str, path: str, ref: str) -> FileContent:
+        raise _status_error(404)
+
+    async def read_pr_feedback(self, repo: str, number: int) -> PRFeedback:
+        raise _status_error(404)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "reason"),
+    [
+        (
+            "github_read_file",
+            {"repo": "svc", "path": "missing.py", "ref": "main"},
+            "missing.py does not exist in svc at main",
+        ),
+        (
+            "github_read_pr_feedback",
+            {"repo": "svc", "number": 7},
+            "pull request 7 does not exist in svc",
+        ),
+    ],
+)
+async def test_a_github_read_of_something_missing_names_what_is_missing(tool, arguments, reason):
+    toolset = replace(_toolset(), github=_MissingGitHub())
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool(tool, arguments)
+
+    text = _error_text(result)
+    assert reason in text
+    assert "internal.example" not in text
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "reason"),
+    [
+        (403, {"error": "repo not allowlisted"}, "repository not allowlisted: svc"),
+        (
+            503,
+            {"error": "repository intelligence has no index for svc"},
+            "repository intelligence has no index for svc",
+        ),
+        (400, {"error": "repo and focus are required"}, "repo and focus are required"),
+    ],
+)
+async def test_a_refused_context_package_states_the_refusal(status, body, reason):
+    async def refused(repo: str, commit: str, focus: str) -> dict:
+        raise _status_error(status, body)
+
+    toolset = replace(_toolset(), context_fetch=refused)
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool(
+            "repo_get_context_package", {"repo": "svc", "focus": "auth"}
+        )
+
+    text = _error_text(result)
+    assert reason in text
+    assert "internal.example" not in text
+
+
+async def test_an_unexpected_status_from_a_read_stays_opaque():
+    async def failing(repo: str, commit: str, focus: str) -> dict:
+        raise _status_error(500)
+
+    toolset = replace(_toolset(), context_fetch=failing)
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool(
+            "repo_get_context_package", {"repo": "svc", "focus": "auth"}
+        )
+
+    text = _error_text(result)
+    assert "repo_get_context_package" in text
+    assert "internal.example" not in text
+    assert "500" not in text
+
+
+class _LimitedGitHub(_FakeGitHub):
+    def __init__(self, error: httpx.HTTPStatusError) -> None:
+        self._error = error
+
+    async def read_file(self, repo: str, path: str, ref: str) -> FileContent:
+        raise self._error
+
+    async def search_code(self, repo: str, query: str, ref: str = "") -> list[CodeHit]:
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    ("error", "reason"),
+    [
+        (_status_error(429, headers={"retry-after": "30"}), "retry after 30 seconds"),
+        (
+            _status_error(403, headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": "0"}),
+            "retry after 1970-01-01T00:00:00+00:00",
+        ),
+        (_status_error(403, headers={"retry-after": "60"}), "retry after 60 seconds"),
+    ],
+    ids=["too many requests", "primary limit", "secondary limit"],
+)
+async def test_a_rate_limited_github_read_says_when_to_retry(error, reason):
+    toolset = replace(_toolset(), github=_LimitedGitHub(error))
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool(
+            "github_read_file", {"repo": "svc", "path": "a.py", "ref": "main"}
+        )
+
+    text = _error_text(result)
+    assert "GitHub rate limited the request" in text
+    assert reason in text
+
+
+async def test_a_search_github_rejects_names_the_search():
+    toolset = replace(_toolset(), github=_LimitedGitHub(_status_error(422)))
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool("github_search_code", {"repo": "svc", "query": "a b("})
+
+    assert "GitHub could not search svc for a b(" in _error_text(result)
+
+
+async def test_a_context_refusal_without_a_json_body_names_only_the_status():
+    async def refused(repo: str, commit: str, focus: str) -> dict:
+        raise _status_error(503, text="<html>upstream internal.example down</html>")
+
+    toolset = replace(_toolset(), context_fetch=refused)
+
+    async with Client(build_server(toolset)) as session:
+        result = await session.call_tool(
+            "repo_get_context_package", {"repo": "svc", "focus": "auth"}
+        )
+
+    text = _error_text(result)
+    assert "repository intelligence answered 503" in text
+    assert "internal.example" not in text
+
+
+async def test_the_registered_tools_keep_the_input_schema_of_the_catalog_methods():
+    async with Client(build_server(_toolset())) as session:
+        listed = await session.list_tools()
+
+    schemas = {tool.name: tool.input_schema for tool in listed.tools}
+    assert schemas["github_search_code"]["required"] == ["repo", "query"]
+    assert schemas["repo_get_context_package"]["properties"]["commit"]["default"] == ""
 
 
 def test_gateway_health_paths_answer_an_alb_target_health_check_without_a_token():
@@ -177,8 +408,10 @@ def test_gateway_health_paths_answer_an_alb_target_health_check_without_a_token(
 
 def test_gateway_checks_the_host_header_against_the_configured_list_when_bound_to_all_interfaces():
     app = build_app(
-        build_server(_toolset(), host="0.0.0.0", allowed_hosts=["mcp.internal.example:443"]),
+        build_server(_toolset()),
         TOKEN,
+        host="0.0.0.0",
+        allowed_hosts=["mcp.internal.example:443"],
     )
 
     with TestClient(app) as client:
@@ -192,7 +425,7 @@ def test_gateway_checks_the_host_header_against_the_configured_list_when_bound_t
 
 
 def test_gateway_leaves_the_host_header_unchecked_when_no_allowed_hosts_are_configured():
-    app = build_app(build_server(_toolset(), host="0.0.0.0", allowed_hosts=[]), TOKEN)
+    app = build_app(build_server(_toolset()), TOKEN, host="0.0.0.0", allowed_hosts=[])
 
     with TestClient(app) as client:
         response = _initialize(client, "anything.example")
@@ -226,7 +459,7 @@ class _CountingToolset:
 )
 def test_a_request_without_the_token_is_refused_and_invokes_no_tool(authorization):
     toolset = _CountingToolset()
-    app = build_app(build_server(toolset, host="0.0.0.0", allowed_hosts=[]), TOKEN)
+    app = build_app(build_server(toolset), TOKEN, host="0.0.0.0", allowed_hosts=[])
     headers = {"Accept": "application/json, text/event-stream", "Host": "localhost"}
     if authorization is not None:
         headers["Authorization"] = authorization
@@ -254,7 +487,7 @@ def test_a_request_without_the_token_is_refused_and_invokes_no_tool(authorizatio
 
 def test_a_request_with_the_token_lists_and_invokes_the_tools():
     toolset = _CountingToolset()
-    app = build_app(build_server(toolset, host="0.0.0.0", allowed_hosts=[]), TOKEN)
+    app = build_app(build_server(toolset), TOKEN, host="0.0.0.0", allowed_hosts=[])
     headers = {
         "Accept": "application/json, text/event-stream",
         "Host": "localhost",

@@ -27,7 +27,7 @@ from temporalio.exceptions import ApplicationError
 from temporalio.testing import ActivityEnvironment
 
 
-async def _admit_any(image, settings, ops=None):
+async def _admit_any(image, settings, ops=None, *, execution_id=""):
     return None
 
 
@@ -156,6 +156,47 @@ async def test_stage_appends_the_plan_to_the_coder_context(tmp_path, monkeypatch
     assert runtime.received["context"] == "briefing pack\n\nApproved change plan:\nEdit feature.py"
 
 
+async def test_stage_tells_the_coder_the_checks_and_lockfiles_the_platform_runs_after_it(
+    tmp_path, monkeypatch
+):
+    from services.orchestration.checks import config as checks_config
+    from services.orchestration.checks.config import ChecksConfig
+
+    materializer = _FakeMaterializer(tmp_path)
+    runtime = _FakeRuntime()
+    monkeypatch.setattr(impl, "_build_materializer", lambda: materializer)
+    monkeypatch.setattr(impl, "_build_runtime", lambda repo="", **_: runtime)
+    monkeypatch.setattr(image_admission, "admit_sandbox_image", _admit_any)
+    node = ChecksConfig(
+        repo="agentic-demo-ts",
+        image="node:24",
+        command="npm ci && npm test",
+        lock_command="npm install --package-lock-only --ignore-scripts",
+        lock_manifests=("package.json",),
+        lockfiles=("package-lock.json",),
+    )
+    monkeypatch.setattr(checks_config, "checks_for_repo", lambda repo, settings: node)
+
+    await run_implementation_stage(
+        ImplementationRequest(
+            task_id="AGENTDEV-1",
+            execution_id="exec-1",
+            repo="agentic-demo-ts",
+            base="main",
+            commit="a" * 40,
+            task="Implement",
+            context="briefing pack",
+        )
+    )
+
+    context = runtime.received["context"]
+    assert context.startswith(
+        "briefing pack\n\nAfter you finish, the platform runs `npm ci && npm test`"
+    )
+    assert "do not ask the reviewer to install dependencies or run the checks" in context
+    assert "regenerates `package-lock.json` from `package.json`" in context
+
+
 def _request() -> ImplementationRequest:
     return ImplementationRequest(
         task_id="AGENTDEV-1",
@@ -237,7 +278,7 @@ async def test_a_stage_failure_is_not_retried(tmp_path, monkeypatch):
 async def test_a_pending_image_scan_is_retried_and_runs_no_agent(tmp_path, monkeypatch):
     runtime = _FakeRuntime()
 
-    async def scan_pending(image, settings, ops=None):
+    async def scan_pending(image, settings, ops=None, *, execution_id=""):
         raise image_admission.ImageScanPendingError(f"{image} has no completed scan")
 
     monkeypatch.setattr(impl, "_build_materializer", lambda: _FakeMaterializer(tmp_path))
@@ -252,11 +293,11 @@ async def test_a_pending_image_scan_is_retried_and_runs_no_agent(tmp_path, monke
     assert runtime.received == {}
 
 
-async def test_a_run_key_the_litellm_admin_api_refused_is_retried(tmp_path, monkeypatch):
-    from services.integration.litellm_admin import LiteLLMAdminError
+async def test_a_run_key_the_tenant_broker_could_not_issue_is_retried(tmp_path, monkeypatch):
+    from services.tenant_broker.client import BrokerRefused
 
     async def refused(execution_id):
-        raise LiteLLMAdminError("LiteLLM admin API returned 503", status=503)
+        raise BrokerRefused(502, "litellm_unavailable", "LiteLLM did not serve the request")
 
     monkeypatch.setattr(impl, "_build_materializer", lambda: _FakeMaterializer(tmp_path))
     monkeypatch.setattr(impl, "_run_model_key", refused)
@@ -266,7 +307,7 @@ async def test_a_run_key_the_litellm_admin_api_refused_is_retried(tmp_path, monk
         await ActivityEnvironment().run(run_implementation_stage, _request())
 
     assert failed.value.non_retryable is False
-    assert failed.value.type == "LiteLLMAdminError"
+    assert failed.value.type == "BrokerRefused"
 
 
 async def test_a_litellm_admin_failure_after_the_agent_ran_is_not_retried(tmp_path, monkeypatch):

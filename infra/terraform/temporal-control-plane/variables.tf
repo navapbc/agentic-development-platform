@@ -10,9 +10,15 @@ variable "name_prefix" {
 }
 
 variable "kms_key_arn" {
-  description = "Customer-managed KMS key ARN that encrypts the image repositories. Empty creates one key per repository."
+  description = "Customer-managed KMS key ARN that encrypts the image repositories when create_repository_keys is false."
   type        = string
   default     = ""
+}
+
+variable "create_repository_keys" {
+  description = "Create one KMS key per image repository. False encrypts every repository with kms_key_arn."
+  type        = bool
+  default     = true
 }
 
 variable "tags" {
@@ -51,6 +57,12 @@ variable "tls_secret_readers" {
 
 variable "ca_secret_readers" {
   description = "IAM role ARNs, such as the execution roles of the Temporal clients, allowed to read the CA secret only."
+  type        = list(string)
+  default     = []
+}
+
+variable "ca_secret_reader_arn_patterns" {
+  description = "IAM role ARN patterns, such as the tenant worker roles the platform creates outside Terraform, allowed to read the CA secret only. Each pattern names this account."
   type        = list(string)
   default     = []
 }
@@ -133,9 +145,17 @@ variable "server_image" {
 }
 
 variable "admin_tools_image" {
-  description = "Admin-tools image reference with its digest. Empty creates no task or service."
+  description = "Admin-tools image reference with its digest. Empty creates no task or service. When both references carry the Temporal release tag inv publish-temporal-images writes, they name the same release."
   type        = string
   default     = ""
+
+  validation {
+    condition = try(
+      regex(":([0-9]+[.][0-9]+[.][0-9]+)-[^/:]*$", split("@", var.admin_tools_image)[0])[0] == regex(":([0-9]+[.][0-9]+[.][0-9]+)-[^/:]*$", split("@", var.server_image)[0])[0],
+      true,
+    )
+    error_message = "admin_tools_image and server_image name different Temporal releases. The schema action applies the schema of the admin-tools release, so it must be the release the server runs."
+  }
 }
 
 variable "ui_image" {
@@ -153,7 +173,7 @@ variable "server_count" {
 variable "server_cpu" {
   description = "CPU units of a server task."
   type        = number
-  default     = 1024
+  default     = 512
 }
 
 variable "server_memory" {
@@ -169,13 +189,13 @@ variable "num_history_shards" {
 }
 
 variable "namespace" {
-  description = "Namespace the admin-tools task registers and the workers use."
+  description = "Namespace of the platform's governance workflows, which the admin-tools task registers. Each tenant's runs use the namespace tenant-<tenant>, which onboarding registers."
   type        = string
-  default     = "default"
+  default     = "platform"
 }
 
 variable "namespace_retention" {
-  description = "Retention of closed workflow histories in the namespace."
+  description = "Retention of closed workflow histories in the platform namespace."
   type        = string
   default     = "720h"
 }
@@ -216,24 +236,24 @@ variable "dynamic_config" {
       "limit.versionCompatibleSetLimitPerQueue",
       "limit.versionBuildIdLimitPerQueue",
     ])) == 0
-    error_message = "dynamic_config sets a Worker Versioning V1 key, which server 1.33 removes. The workers run on Worker Deployments."
+    error_message = "dynamic_config sets a Worker Versioning V1 key. Server 1.33 serves those APIs only when the key opts in, and server 1.34 removes them. The workers run on Worker Deployments."
   }
 }
 
-variable "ui_acm_certificate_arn" {
-  description = "ACM certificate the UI load balancer presents. Empty creates no UI."
+variable "ui_server_name" {
+  description = "Name on the UI server certificate, which inv temporal-certs put requires and the operator's browser verifies the UI against."
   type        = string
-  default     = ""
+  default     = "temporal-ui.temporal.internal"
 }
 
 variable "ui_allowed_cidr_blocks" {
-  description = "CIDRs allowed to reach the UI load balancer on 443, such as a VPN client range."
+  description = "CIDRs allowed to reach the UI tasks on port 8080, such as a VPN client range."
   type        = list(string)
   default     = []
 }
 
 variable "ui_operator_security_group_ids" {
-  description = "Security groups, such as the jumphost task group, allowed to reach the UI load balancer on 443. The module adds the matching egress rule to each group."
+  description = "Security groups, such as the jumphost task group, allowed to reach the UI tasks on port 8080. The module adds the matching egress rule to each group."
   type        = list(string)
   default     = []
 }
@@ -263,7 +283,29 @@ variable "access_log_bucket" {
 }
 
 variable "load_balancer_log_retention_days" {
-  description = "Days the NLB and ALB access logs are kept."
+  description = "Days the NLB access logs are kept."
   type        = number
   default     = 365
+}
+
+variable "token_review" {
+  description = "EKS cluster whose TokenReview API verifies the projected service account tokens pods present: its name, API endpoint, and base64 certificate authority data. The server task role's access entry may only create tokenreviews. Empty refuses every pod token."
+  type = object({
+    cluster_name               = string
+    endpoint                   = string
+    certificate_authority_data = string
+  })
+  default = { cluster_name = "", endpoint = "", certificate_authority_data = "" }
+}
+
+variable "web_identity_issuer" {
+  description = "Issuer of the account's AWS outbound web identity tokens, which platform ECS tasks and Lambda functions present. Empty refuses every web identity token."
+  type        = string
+  default     = ""
+}
+
+variable "platform_role_arns" {
+  description = "IAM roles of the platform ECS tasks and Lambda functions whose web identity tokens the server admits to every namespace."
+  type        = list(string)
+  default     = []
 }

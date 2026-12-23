@@ -1,12 +1,14 @@
 """The images a tenant pod may run, and the findings the platform accepts in them.
 
-`config/<environment>/image_policy.yaml` belongs to the platform and is never part of a tenant's
+`config/local/image_policy.yaml` belongs to the platform and is never part of a tenant's
 bundle. In AWS the composition root generates it. It names the repositories each kind of image
 may come from:
 
 - `catalog`, the platform's own repositories, signed with `signatures.platform_profile`
 - `tenant_prefix`, the tenant's ECR prefix, where `{tenant}` stands for the tenant's name, signed
-  with the tenant's profile in `signatures.tenant_profiles`
+  with the tenant's profile in `signatures.tenant_profiles`. In a platform process that reads the
+  tenant registry, the profile a tenant's record names under `resources.signing_profile` replaces
+  the one the file names for that tenant.
 - `caches`, the pull-through cache prefixes, which carry no signature
 - `registries`, any other prefix the deployment admits, such as a workstation registry
 
@@ -15,7 +17,18 @@ mirror the tenant's registries.yaml names is admitted too, unless it points into
 hosts outside the entries, so a tenant cannot reach another tenant's prefix through a mirror.
 
 An entry ending in `/` admits every repository under it, and any other entry admits exactly that
-repository. Every image reference must carry an `@sha256:` digest.
+repository.
+
+`preset` names one of PRESETS, which sets every image dimension: the reference form, the
+signature requirement, the provenance requirement, the scan gate, and the low-churn image source.
+The policy may override a trust dimension only in the stricter direction, and may set the
+low-churn source either way. Without a preset, every image reference must carry an `@sha256:`
+digest and each dimension keeps the value the file writes. `provenance.catalog_publisher` names
+the release workflow and signing profile catalog provenance must come from.
+
+A tenant's bundle may hold `image_policy_tenant.yaml`, which tightens the trust dimensions for
+that tenant and may declare the publisher of the tenant's own images. It may not set the preset,
+the low-churn source, or the catalog publisher, and a looser dimension refuses the file.
 
 An image_exceptions.yaml lists scan findings accepted for one image digest each, with a reason,
 the day the entry was written, and an expiry at most EXCEPTION_WINDOW_DAYS after that day. Two
@@ -33,11 +46,14 @@ levels exist, and each accepts findings only within its owner's scope:
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from pathlib import Path
 from typing import Any
+
+from scripts.tenant_registry import SIGNING_PROFILE_RESOURCE
 
 from services.integration.credentials import (
     ConfigError,
@@ -49,6 +65,7 @@ from services.integration.credentials import (
 )
 
 POLICY = "image_policy"
+TENANT_POLICY = "image_policy_tenant"
 EXCEPTIONS = "image_exceptions"
 CATALOG = "catalog"
 TENANT = "tenant"
@@ -58,12 +75,48 @@ INSPECTOR = "inspector"
 OFF = "off"
 SCAN_GATES = (INSPECTOR, OFF)
 SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
+UNSCORED = "UNTRIAGED"
 DOCKER_HUB = "docker.io"
 PLATFORM_SCOPE = "platform"
 TENANT_SCOPE = "tenant"
 EXCEPTION_SCOPES = (PLATFORM_SCOPE, TENANT_SCOPE)
 EXCEPTION_WINDOW_DAYS = 30
-_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+TAG = "tag"
+DIGEST = "digest"
+REFERENCE_FORMS = (TAG, DIGEST)
+PUBLISHED_OR_LOCAL = "published-or-local"
+LOCAL = "local"
+PUBLISHED = "published"
+LOW_CHURN_SOURCES = (PUBLISHED_OR_LOCAL, LOCAL, PUBLISHED)
+PLATFORM_DEVELOPMENT = "platform-development"
+CLIENT_DEVELOPMENT = "client-development"
+STAGING = "staging"
+PRODUCTION = "production"
+GITHUB_HOSTED = "github-hosted"
+SELF_HOSTED = "self-hosted"
+RUNNERS = (GITHUB_HOSTED, SELF_HOSTED)
+PLATFORM_REPOSITORY = "navapbc/agentic-development-platform"
+PLATFORM_REPOSITORY_ID = "1339837798"
+SIGNING_WORKFLOW = ".github/workflows/sign-provenance.yml"
+RELEASE_REFS = "refs/tags/v*"
+
+
+@dataclass(frozen=True)
+class Preset:
+    references: str
+    verification: bool
+    provenance: bool
+    scan_gate: str
+    low_churn: str
+
+
+PRESETS: dict[str, Preset] = {
+    PLATFORM_DEVELOPMENT: Preset(TAG, False, False, OFF, PUBLISHED_OR_LOCAL),
+    CLIENT_DEVELOPMENT: Preset(TAG, False, False, OFF, LOCAL),
+    STAGING: Preset(TAG, True, False, INSPECTOR, PUBLISHED),
+    PRODUCTION: Preset(DIGEST, True, True, INSPECTOR, PUBLISHED),
+}
+DIGEST_PATTERN = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 @dataclass(frozen=True)
@@ -89,7 +142,7 @@ def parse_reference(text: str) -> ImageReference:
     if not reference or any(character.isspace() for character in reference):
         raise ConfigError(f"{text!r} is not an image reference")
     remainder, _, digest = reference.partition("@")
-    if digest and not _DIGEST.match(digest):
+    if digest and not DIGEST_PATTERN.match(digest):
         raise ConfigError(f"{text!r} carries a digest that is not sha256:<64 hex digits>")
     first, slash, rest = remainder.partition("/")
     if slash and ("." in first or ":" in first or first == "localhost"):
@@ -121,6 +174,36 @@ class SignaturePolicy:
 
 
 @dataclass(frozen=True)
+class CatalogPublisher:
+    """The release workflow and signing profile a deployment trusts for catalog provenance."""
+
+    repository: str = PLATFORM_REPOSITORY
+    repository_id: str = PLATFORM_REPOSITORY_ID
+    workflow: str = SIGNING_WORKFLOW
+    ref: str = RELEASE_REFS
+    runner: str = GITHUB_HOSTED
+    profile_arn: str = ""
+
+
+@dataclass(frozen=True)
+class TenantPublisher:
+    """The workflow a tenant declares its own images' provenance must name."""
+
+    repository: str
+    workflow: str = ""
+    ref: str = ""
+    reusable_workflow: str = f"{PLATFORM_REPOSITORY}/{SIGNING_WORKFLOW}"
+    reusable_ref: str = RELEASE_REFS
+
+
+@dataclass(frozen=True)
+class ProvenancePolicy:
+    required: bool = False
+    catalog_publisher: CatalogPublisher = field(default_factory=CatalogPublisher)
+    tenant_publisher: TenantPublisher | None = None
+
+
+@dataclass(frozen=True)
 class ImagePolicy:
     catalog: tuple[str, ...] = ()
     tenant_prefix: str = ""
@@ -130,6 +213,10 @@ class ImagePolicy:
     scan_gate: str = OFF
     severity: str = "HIGH"
     signatures: SignaturePolicy = field(default_factory=SignaturePolicy)
+    preset: str = ""
+    references: str = DIGEST
+    low_churn_source: str = LOCAL
+    provenance: ProvenancePolicy = field(default_factory=ProvenancePolicy)
 
     def entries(self, tenant: str) -> list[tuple[str, str]]:
         """Return each admitting entry with its kind, the tenant's prefix expanded."""
@@ -141,8 +228,12 @@ class ImagePolicy:
         return entries
 
     def blocking(self) -> tuple[str, ...]:
-        """Return the severities at and above the one that blocks an image."""
-        return SEVERITIES[SEVERITIES.index(self.severity) :]
+        """Return the severities at and above the one that blocks an image, and the unscored one.
+
+        Inspector reports a vulnerability no source has scored as UNTRIAGED, which blocks until
+        it is scored below the threshold or an exception accepts it.
+        """
+        return (*SEVERITIES[SEVERITIES.index(self.severity) :], UNSCORED)
 
 
 def _matches(name: str, entry: str) -> bool:
@@ -156,25 +247,141 @@ def _strings(raw: Any, key: str) -> tuple[str, ...]:
     return tuple(value.strip() for value in values if value.strip())
 
 
-def parse_policy(raw: Mapping[str, Any]) -> ImagePolicy:
-    scan = raw.get("scan") or {}
-    gate = str(scan.get("gate") or OFF)
-    if gate not in SCAN_GATES:
-        raise ConfigError(f"image_policy.yaml scan.gate must be one of {', '.join(SCAN_GATES)}")
-    severity = str(scan.get("severity") or "HIGH").upper()
-    if severity not in SEVERITIES:
-        raise ConfigError(f"image_policy.yaml scan.severity must be one of {', '.join(SEVERITIES)}")
-    signed = raw.get("signatures") or {}
+_TRUST_DIMENSIONS = (
+    ("references", "reference form", "references"),
+    ("verification", "signature requirement", "signatures.verification"),
+    ("provenance", "provenance requirement", "provenance.required"),
+    ("scan_gate", "scan gate", "scan.gate"),
+)
+_STRICTNESS: dict[str, tuple[Any, ...]] = {
+    "references": (TAG, DIGEST),
+    "verification": (False, True),
+    "provenance": (False, True),
+    "scan_gate": (OFF, INSPECTOR),
+}
+_DECLARATION_KEYS = ("repository", "workflow", "ref", "reusable_workflow", "reusable_ref")
+
+
+def _mapping(raw: Mapping[str, Any], key: str, source: str) -> Mapping[str, Any]:
+    value = raw.get(key) or {}
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{source} {key} must be a mapping")
+    return value
+
+
+def _written_trust(raw: Mapping[str, Any], source: str) -> dict[str, Any]:
+    """Return the trust dimensions the file writes, each checked against its allowed values."""
+    written: dict[str, Any] = {}
+    if "references" in raw:
+        form = str(raw["references"])
+        if form not in REFERENCE_FORMS:
+            raise ConfigError(f"{source} references must be one of {', '.join(REFERENCE_FORMS)}")
+        written["references"] = form
+    signed = _mapping(raw, "signatures", source)
+    if "verification" in signed:
+        written["verification"] = bool(signed["verification"])
+    provenance = _mapping(raw, "provenance", source)
+    if "required" in provenance:
+        written["provenance"] = bool(provenance["required"])
+    scan = _mapping(raw, "scan", source)
+    if "gate" in scan:
+        gate = str(scan["gate"] or OFF)
+        if gate not in SCAN_GATES:
+            raise ConfigError(f"{source} scan.gate must be one of {', '.join(SCAN_GATES)}")
+        written["scan_gate"] = gate
+    return written
+
+
+def _tightened(
+    floor: Mapping[str, Any], written: Mapping[str, Any], source: str, against: str
+) -> dict[str, Any]:
+    """Return floor with each written dimension applied, refusing one looser than the floor."""
+    effective = dict(floor)
+    for dimension, label, key in _TRUST_DIMENSIONS:
+        if dimension not in written:
+            continue
+        order = _STRICTNESS[dimension]
+        if order.index(written[dimension]) < order.index(floor[dimension]):
+            raise ConfigError(f"{source} sets the {label} ({key}) looser than {against}")
+        effective[dimension] = written[dimension]
+    return effective
+
+
+def _catalog_publisher(provenance: Mapping[str, Any]) -> CatalogPublisher:
+    entry = provenance.get("catalog_publisher") or {}
+    if not isinstance(entry, Mapping):
+        raise ConfigError("image_policy.yaml provenance.catalog_publisher must be a mapping")
+    default = CatalogPublisher()
+    repository = str(entry.get("repository") or default.repository).strip()
+    inherited = {
+        name: getattr(default, name) for name in ("workflow", "ref", "runner", "profile_arn")
+    }
+    inherited["repository_id"] = default.repository_id if repository == default.repository else ""
+    publisher = CatalogPublisher(
+        repository=repository,
+        **{name: str(entry.get(name) or value).strip() for name, value in inherited.items()},
+    )
+    if publisher.runner not in RUNNERS:
+        raise ConfigError(
+            "image_policy.yaml provenance.catalog_publisher.runner must be one of "
+            f"{', '.join(RUNNERS)}"
+        )
+    return publisher
+
+
+def _signature_policy(signed: Mapping[str, Any], verification: bool) -> SignaturePolicy:
     tenant_profiles = signed.get("tenant_profiles") or {}
     if not isinstance(tenant_profiles, dict):
         raise ConfigError("image_policy.yaml signatures.tenant_profiles maps each tenant to an ARN")
     signatures = SignaturePolicy(
-        verification=bool(signed.get("verification", False)),
+        verification=verification,
         platform_profile=str(signed.get("platform_profile") or ""),
         tenant_profiles={str(k): str(v) for k, v in tenant_profiles.items()},
     )
     if signatures.verification and not signatures.platform_profile:
         raise ConfigError("image_policy.yaml signatures.verification needs platform_profile")
+    return signatures
+
+
+def parse_policy(raw: Mapping[str, Any]) -> ImagePolicy:
+    source = "image_policy.yaml"
+    scan = _mapping(raw, "scan", source)
+    severity = str(scan.get("severity") or "HIGH").upper()
+    if severity not in SEVERITIES:
+        raise ConfigError(f"image_policy.yaml scan.severity must be one of {', '.join(SEVERITIES)}")
+    preset_name = str(raw.get("preset") or "").strip()
+    if preset_name and preset_name not in PRESETS:
+        raise ConfigError(f"image_policy.yaml preset must be one of {', '.join(PRESETS)}")
+    written = _written_trust(raw, source)
+    if preset_name:
+        preset = PRESETS[preset_name]
+        floor = {
+            "references": preset.references,
+            "verification": preset.verification,
+            "provenance": preset.provenance,
+            "scan_gate": preset.scan_gate,
+        }
+        trust = _tightened(floor, written, source, f"the {preset_name} preset")
+        default_source = preset.low_churn
+    else:
+        trust = {
+            "references": DIGEST,
+            "verification": False,
+            "provenance": False,
+            "scan_gate": OFF,
+            **written,
+        }
+        default_source = LOCAL
+    low_churn = str(_mapping(raw, "sources", source).get("low_churn") or default_source)
+    if low_churn not in LOW_CHURN_SOURCES:
+        raise ConfigError(
+            f"image_policy.yaml sources.low_churn must be one of {', '.join(LOW_CHURN_SOURCES)}"
+        )
+    catalog_publisher = _catalog_publisher(_mapping(raw, "provenance", source))
+    if trust["provenance"] and not catalog_publisher.profile_arn:
+        raise ConfigError(
+            "image_policy.yaml provenance.required needs provenance.catalog_publisher.profile_arn"
+        )
     tenant_prefix = str(raw.get("tenant_prefix") or "").strip()
     if tenant_prefix and ("{tenant}" not in tenant_prefix or not tenant_prefix.endswith("/")):
         raise ConfigError("image_policy.yaml tenant_prefix must contain {tenant} and end with /")
@@ -184,40 +391,205 @@ def parse_policy(raw: Mapping[str, Any]) -> ImagePolicy:
         caches=_strings(raw, "caches"),
         registries=_strings(raw, "registries"),
         platform_registries=_strings(raw, "platform_registries"),
-        scan_gate=gate,
+        scan_gate=trust["scan_gate"],
         severity=severity,
-        signatures=signatures,
+        signatures=_signature_policy(_mapping(raw, "signatures", source), trust["verification"]),
+        preset=preset_name,
+        references=trust["references"],
+        low_churn_source=low_churn,
+        provenance=ProvenancePolicy(
+            required=trust["provenance"],
+            catalog_publisher=catalog_publisher,
+        ),
     )
 
 
-def load_policy(environment: str, root: Path | None = None) -> ImagePolicy:
-    """Load the environment's image policy. Every environment has one."""
-    if not env_config_path(POLICY, environment=environment, root=root).exists():
+def _tenant_publisher(provenance: Mapping[str, Any], source: str) -> TenantPublisher | None:
+    """Return the publisher of the tenant's own images, or None when it requires no provenance.
+
+    provenance.required governs the catalog images alone, and provenance.tenant_images governs
+    the tenant's own images, so a tenant sets each independently.
+    """
+    misplaced = [key for key in _DECLARATION_KEYS if key in provenance]
+    if misplaced:
         raise ConfigError(
-            f"config/{environment}/image_policy.yaml is required. It names the registries a "
-            "tenant pod may pull from. Copy image_policy.yaml.example to create it."
+            f"{source} sets provenance.{misplaced[0]}, which belongs under provenance.tenant_images"
         )
-    require_current_config(POLICY, environment=environment, root=root)
-    return parse_policy(load_env_config(POLICY, environment=environment, root=root))
+    images = _mapping(provenance, "tenant_images", f"{source} provenance")
+    declared = {key: str(images.get(key) or "").strip() for key in _DECLARATION_KEYS}
+    if not images.get("required"):
+        if any(declared.values()):
+            raise ConfigError(
+                f"{source} declares a publisher in provenance.tenant_images without "
+                "provenance.tenant_images.required: true, so the declaration would check nothing"
+            )
+        return None
+    if not declared["repository"]:
+        raise ConfigError(
+            f"{source} provenance.tenant_images needs repository, the repository the tenant's "
+            "provenance names"
+        )
+    default = TenantPublisher(repository=declared["repository"])
+    return TenantPublisher(
+        repository=declared["repository"],
+        workflow=declared["workflow"],
+        ref=declared["ref"],
+        reusable_workflow=declared["reusable_workflow"] or default.reusable_workflow,
+        reusable_ref=declared["reusable_ref"] or default.reusable_ref,
+    )
+
+
+def tighten_for_tenant(
+    policy: ImagePolicy, raw: Mapping[str, Any], source: str = f"{TENANT_POLICY}.yaml"
+) -> ImagePolicy:
+    """Return the policy a tenant's image_policy_tenant.yaml tightens, or raise ConfigError.
+
+    The file may tighten the trust dimensions and declare the publisher of the tenant's own
+    images. It may not set the deployment's preset, low-churn source, or catalog publisher.
+    """
+    expected = current_config_version(TENANT_POLICY)
+    if config_version(raw) != expected:
+        raise ConfigError(f"{source} config_version must be {expected}")
+    provenance = _mapping(raw, "provenance", source)
+    deployment_only = (
+        ("preset", "preset" in raw),
+        ("sources.low_churn", "low_churn" in _mapping(raw, "sources", source)),
+        ("provenance.catalog_publisher", "catalog_publisher" in provenance),
+    )
+    for key, present in deployment_only:
+        if present:
+            raise ConfigError(
+                f"{source} may not set {key}, which only the deployment's image_policy.yaml sets"
+            )
+    floor = {
+        "references": policy.references,
+        "verification": policy.signatures.verification,
+        "provenance": policy.provenance.required,
+        "scan_gate": policy.scan_gate,
+    }
+    trust = _tightened(floor, _written_trust(raw, source), source, "the deployment's image policy")
+    if trust["verification"] and not policy.signatures.platform_profile:
+        raise ConfigError("image_policy.yaml signatures.verification needs platform_profile")
+    return replace(
+        policy,
+        references=trust["references"],
+        scan_gate=trust["scan_gate"],
+        signatures=replace(policy.signatures, verification=trust["verification"]),
+        provenance=replace(
+            policy.provenance,
+            required=trust["provenance"],
+            tenant_publisher=_tenant_publisher(provenance, source),
+        ),
+    )
+
+
+def _tenant_policy_path() -> Path | None:
+    from services.integration.tenant_config import tenant_bundle_dir
+
+    directory = tenant_bundle_dir()
+    if directory is None:
+        return None
+    path = directory / f"{TENANT_POLICY}.yaml"
+    return path if path.is_file() else None
+
+
+_record_profiles_lock = threading.Lock()
+_record_profiles_source: tuple[Any, Any] | None = None
+
+
+def with_tenant_profiles(policy: ImagePolicy, profiles: Mapping[str, str]) -> ImagePolicy:
+    """Return the policy with each tenant's signing profile replaced by the one the map names."""
+    if not profiles:
+        return policy
+    tenant_profiles = {**policy.signatures.tenant_profiles, **profiles}
+    return replace(policy, signatures=replace(policy.signatures, tenant_profiles=tenant_profiles))
+
+
+def record_signing_profiles() -> dict[str, str]:
+    """Return the signing profile each tenant registry record names.
+
+    A tenant's own worker reads no registry, so it gets only its own profile, which the deploy
+    renders from the tenant's record into its environment.
+    """
+    from scripts.config import get_settings
+
+    from services.integration.registry_tenants import RegistryTenants, reads_registry
+
+    global _record_profiles_source
+    settings = get_settings()
+    if not reads_registry(settings):
+        if settings.tenant and settings.tenant_signing_profile:
+            return {settings.tenant: settings.tenant_signing_profile}
+        return {}
+    with _record_profiles_lock:
+        if _record_profiles_source is None or _record_profiles_source[0] is not settings:
+            _record_profiles_source = (settings, RegistryTenants(settings, ()))
+        tenants = _record_profiles_source[1]
+    return {
+        record.name: str(record.resources[SIGNING_PROFILE_RESOURCE])
+        for record in tenants.records()
+        if record.resources.get(SIGNING_PROFILE_RESOURCE)
+    }
+
+
+def load_policy(root: Path | None = None) -> ImagePolicy:
+    """Load the platform's image policy, which every deployment has.
+
+    Without an explicit root, the signing profiles of the tenant registry records replace the
+    file's, and the tenant bundle's image_policy_tenant.yaml tightens it.
+    """
+    path = env_config_path(POLICY, root=root)
+    if not path.exists():
+        raise ConfigError(
+            f"{path} is required. It names the registries a tenant pod may pull from. Copy "
+            "image_policy.yaml.example to create it."
+        )
+    require_current_config(POLICY, root=root)
+    policy = parse_policy(load_env_config(POLICY, root=root))
+    if root is not None:
+        return policy
+    policy = with_tenant_profiles(policy, record_signing_profiles())
+    tenant_path = _tenant_policy_path()
+    if tenant_path is None:
+        return policy
+    raw = load_env_config(TENANT_POLICY, directory=tenant_path.parent)
+    return tighten_for_tenant(policy, raw, source=str(tenant_path))
 
 
 @dataclass(frozen=True)
 class FindingException:
+    """Accepts the listed findings, all from one cause, in one image digest until it expires."""
+
     image: str
-    finding: str
+    findings: tuple[str, ...]
     reason: str
     expires: date
     created: date | None = None
     requester: str = ""
     approver: str = ""
 
+    def __post_init__(self) -> None:
+        if isinstance(self.findings, str):
+            object.__setattr__(self, "findings", (self.findings,))
+
     def describe(self) -> str:
-        return f"{self.finding} in {self.image}"
+        return f"{', '.join(self.findings)} in {self.image}"
+
+    def without(self, findings: Iterable[str]) -> FindingException | None:
+        """Return the entry without the given findings, or None when it keeps none."""
+        dropped = set(findings)
+        kept = tuple(finding for finding in self.findings if finding not in dropped)
+        return replace(self, findings=kept) if kept else None
 
     def to_entry(self) -> dict[str, Any]:
+        listed: dict[str, Any] = (
+            {"finding": self.findings[0]}
+            if len(self.findings) == 1
+            else {"findings": list(self.findings)}
+        )
         entry: dict[str, Any] = {
             "image": self.image,
-            "finding": self.finding,
+            **listed,
             "reason": self.reason,
             "created": self.created,
             "expires": self.expires,
@@ -228,7 +600,7 @@ class FindingException:
 
 
 def _required_fields(scope: str) -> tuple[str, ...]:
-    common = ("image", "finding", "reason", "created", "expires")
+    common = ("image", "reason", "created", "expires")
     return (*common, "requester", "approver") if scope == PLATFORM_SCOPE else common
 
 
@@ -239,6 +611,20 @@ def _date(value: Any, context: str, key: str) -> date:
         return date.fromisoformat(str(value))
     except ValueError as exc:
         raise ConfigError(f"{context} {key} must be a YYYY-MM-DD date") from exc
+
+
+def exception_dates(entry: Mapping[str, Any], context: str) -> tuple[date, date]:
+    """Return an exception's created and expires dates, refusing an expiry outside the window."""
+    created = _date(entry["created"], context, "created")
+    expires = _date(entry["expires"], context, "expires")
+    if expires < created:
+        raise ConfigError(f"{context} expires on {expires}, before it was created on {created}")
+    if (expires - created).days > EXCEPTION_WINDOW_DAYS:
+        raise ConfigError(
+            f"{context} expires on {expires}, more than {EXCEPTION_WINDOW_DAYS} days after it "
+            f"was created on {created}"
+        )
+    return created, expires
 
 
 def parse_exception(
@@ -252,27 +638,34 @@ def parse_exception(
     missing = [key for key in _required_fields(scope) if not str(entry.get(key) or "").strip()]
     if missing:
         raise ConfigError(f"{context} needs {', '.join(missing)}")
+    findings = _findings(entry, context)
     image = parse_reference(str(entry["image"]))
     if not image.digest:
         raise ConfigError(f"{context} image must carry an @sha256: digest")
-    created = _date(entry["created"], context, "created")
-    expires = _date(entry["expires"], context, "expires")
-    if expires < created:
-        raise ConfigError(f"{context} expires on {expires}, before it was created on {created}")
-    if (expires - created).days > EXCEPTION_WINDOW_DAYS:
-        raise ConfigError(
-            f"{context} expires on {expires}, more than {EXCEPTION_WINDOW_DAYS} days after it "
-            f"was created on {created}"
-        )
+    created, expires = exception_dates(entry, context)
     return FindingException(
         image=f"{image.name}@{image.digest}",
-        finding=str(entry["finding"]).strip(),
+        findings=findings,
         reason=str(entry["reason"]).strip(),
         expires=expires,
         created=created,
         requester=str(entry.get("requester") or "").strip(),
         approver=str(entry.get("approver") or "").strip(),
     )
+
+
+def _findings(entry: Mapping[str, Any], context: str) -> tuple[str, ...]:
+    """Return the entry's finding IDs, from `finding` for one or `findings` for several."""
+    if "finding" in entry and "findings" in entry:
+        raise ConfigError(f"{context} names both finding and findings")
+    raw = entry.get("findings", entry.get("finding"))
+    listed = raw if isinstance(raw, list) else [raw]
+    findings = tuple(str(item or "").strip() for item in listed)
+    if not findings or not all(findings):
+        raise ConfigError(f"{context} needs findings, a list of finding IDs")
+    if len(set(findings)) != len(findings):
+        raise ConfigError(f"{context} lists a finding more than once")
+    return findings
 
 
 def parse_exceptions(
@@ -294,10 +687,11 @@ def parse_exceptions(
     for index, entry in enumerate(entries):
         context = f"{source} exceptions[{index}]"
         exception = parse_exception(entry, scope=scope, context=context)
-        key = (exception.image, exception.finding)
-        if key in seen:
-            raise ConfigError(f"{context} accepts {exception.describe()} a second time")
-        seen.add(key)
+        for finding in exception.findings:
+            key = (exception.image, finding)
+            if key in seen:
+                raise ConfigError(f"{context} accepts {finding} in {exception.image} a second time")
+            seen.add(key)
         parsed.append(exception)
     return tuple(parsed)
 
@@ -385,7 +779,7 @@ def require_scope(
         )
 
 
-def load_exceptions(environment: str) -> tuple[FindingException, ...]:
+def load_exceptions() -> tuple[FindingException, ...]:
     """Return the entries the pull gate honours, the platform's and the run tenant's.
 
     Each file's entries are limited to its scope. A missing or unusable file contributes no
@@ -393,7 +787,7 @@ def load_exceptions(environment: str) -> tuple[FindingException, ...]:
     """
     from services.integration.image_exceptions import gate_exceptions
 
-    return gate_exceptions(environment)
+    return gate_exceptions()
 
 
 def accepted(
@@ -402,7 +796,7 @@ def accepted(
     """Return the unexpired exception that accepts the finding in the image, if any."""
     key = f"{image.name}@{image.digest}"
     for exception in exceptions:
-        if exception.image == key and exception.finding == finding and exception.expires >= today:
+        if exception.image == key and finding in exception.findings and exception.expires >= today:
             return exception
     return None
 
@@ -442,11 +836,24 @@ def admit(
     policy: ImagePolicy,
     tenant: str,
     mirrors: Mapping[str, str] | None = None,
+    *,
+    digest_required: bool = False,
 ) -> AdmittedImage:
-    """Admit an image reference or raise ConfigError naming why the policy refuses it."""
+    """Admit an image reference or raise ConfigError naming why the policy refuses it.
+
+    A tag is admitted where the policy allows tags, unless digest_required, as for a pod image,
+    which always names the digest its run resolved.
+    """
     reference = parse_reference(text)
-    if not reference.digest:
-        raise ConfigError(f"the image {text} carries no @sha256: digest, which every image needs")
+    if not reference.digest and digest_required:
+        raise ConfigError(
+            f"the image {text} carries no @sha256: digest, which every pod image needs, and the "
+            "run recorded none for it at start"
+        )
+    if not reference.digest and policy.references == DIGEST:
+        raise ConfigError(
+            f"the image {text} carries no @sha256: digest, which the image policy requires"
+        )
     resolved = _mirrored(reference, mirrors or {})
     for entry, kind in policy.entries(tenant):
         if _matches(resolved.name, entry):
@@ -469,6 +876,7 @@ def configured_images(settings: Any) -> dict[str, str]:
     images = {
         "GATE_ENGINE_BUILDER_IMAGE": settings.gate_engine_builder_image,
         "OPENHANDS_AGENT_SERVER_IMAGE": settings.openhands_agent_server_image,
+        "SANDBOX_TLS_SIDECAR_IMAGE": settings.sandbox_tls_sidecar_image,
         "SEMGREP_IMAGE": settings.semgrep_image,
         "TRIVY_IMAGE": settings.trivy_image,
     }
@@ -478,10 +886,10 @@ def configured_images(settings: Any) -> dict[str, str]:
     for engine in load_gate_engine_configs(settings):
         if engine.enabled and engine.mode == IMAGE and engine.image:
             images[f"gate engine {engine.name}"] = engine.image
-    for repo, config in load_checks_configs(settings).items():
+    for repo, config in load_checks_configs().items():
         if config.image:
             images[f"checks of {repo}"] = resolve_image(config.image, settings)
-    profiles = load_profiles(settings)
+    profiles = load_profiles()
     for repository in load_repository_registry(settings).repositories.values():
         profile = profiles.get(repository.profile) if repository.profile else None
         if profile is None:
@@ -499,22 +907,40 @@ def configured_images(settings: Any) -> dict[str, str]:
 def image_problems(settings: Any) -> list[str]:
     """Return why the effective config names an image the policy does not admit.
 
-    The tenant's own image_exceptions.yaml must parse and stay within the tenant's scope.
+    Under signature verification the builder image, which verifies every other image, must name
+    a digest. The tenant's own image_exceptions.yaml must parse and stay within the tenant's
+    scope. Where the policy requires catalog provenance, each catalog image named by digest must
+    carry a statement naming the catalog publisher. A registry that cannot serve the statements
+    raises ProvenanceUnavailableError, which refuses nothing, so the bundle is checked again later.
     """
     from services.integration.image_exceptions import read_tenant
-    from services.orchestration.gates import registry_mirrors
+    from services.orchestration.gates import image_admission, registry_mirrors
 
     try:
-        policy = load_policy(settings.environment)
+        policy = load_policy()
         registries = registry_mirrors.current()
         read_tenant(settings, policy)
-    except ConfigError as exc:
+    except (ConfigError, registry_mirrors.RegistryConfigError) as exc:
         return [str(exc)]
     mirrors = dict(registries.mirrors) if registries else {}
     problems = []
+    builder = settings.gate_engine_builder_image
+    if policy.signatures.verification and builder and "@sha256:" not in builder:
+        problems.append(
+            f"GATE_ENGINE_BUILDER_IMAGE: the builder image {builder} runs notation verify for "
+            "every other image, so under signature verification it must name an @sha256: "
+            "digest, as inv publish-platform-images writes it"
+        )
     for where, image in configured_images(settings).items():
         try:
-            admit(image, policy, settings.tenant, mirrors)
+            admitted = admit(image, policy, settings.tenant, mirrors)
         except ConfigError as exc:
+            problems.append(f"{where}: {exc}")
+            continue
+        if admitted.kind != CATALOG or not admitted.requested.digest:
+            continue
+        try:
+            image_admission.provenance_for(admitted, policy, settings.tenant)
+        except image_admission.ImageRefusedError as exc:
             problems.append(f"{where}: {exc}")
     return problems

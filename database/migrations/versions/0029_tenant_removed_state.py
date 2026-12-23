@@ -1,0 +1,29 @@
+"""add TENANT_REMOVED to the execution_state enum
+
+Revision ID: 0029_tenant_removed_state
+Revises: 0028_tenant_disable
+Create Date: 2026-12-14
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from alembic import op
+
+revision: str = "0029_tenant_removed_state"
+down_revision: str | None = "0028_tenant_disable"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+
+def upgrade() -> None:
+    op.execute(
+        "ALTER TYPE agent_platform.execution_state ADD VALUE IF NOT EXISTS 'TENANT_REMOVED' "
+        "AFTER 'CANCELLED'"
+    )
+
+
+def downgrade() -> None:
+    # PostgreSQL does not support removing a value from an enum type.
+    raise NotImplementedError("cannot remove TENANT_REMOVED from the execution_state enum")

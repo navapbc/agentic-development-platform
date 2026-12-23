@@ -177,3 +177,37 @@ run "no_reader_means_nobody_reads" {
     error_message = "The secret policy admits a reader although none is listed."
   }
 }
+
+run "a_reader_pattern_admits_the_roles_it_matches_to_the_ca_only" {
+  command = plan
+
+  variables {
+    create_temporal_control_plane = true
+    ca_secret_reader_arn_patterns = ["arn:aws:iam::111111111111:role/agentic-platform-tenant-*"]
+  }
+
+  assert {
+    condition = one([for statement in jsondecode(local.secret_policies["ca"]).Statement : statement if statement.Sid == "AllowReaderPatterns"]) == {
+      Sid       = "AllowReaderPatterns"
+      Effect    = "Allow"
+      Principal = { AWS = "*" }
+      Action    = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+      Resource  = "*"
+      Condition = {
+        ArnLike      = { "aws:PrincipalArn" = ["arn:aws:iam::111111111111:role/agentic-platform-tenant-*"] }
+        StringEquals = { "aws:PrincipalAccount" = "111111111111" }
+      }
+    }
+    error_message = "The CA secret policy does not admit the roles the reader pattern matches."
+  }
+
+  assert {
+    condition     = one([for statement in jsondecode(local.secret_policies["ca"]).Statement : statement.Condition.ArnNotLike["aws:PrincipalArn"] if statement.Sid == "DenyOtherReaders"]) == ["arn:aws:iam::111111111111:role/agentic-platform-tenant-*"]
+    error_message = "The CA secret policy denies the roles the reader pattern matches."
+  }
+
+  assert {
+    condition     = alltrue([for statement in jsondecode(local.secret_policies["internode"]).Statement : statement.Sid != "AllowReaderPatterns"])
+    error_message = "A reader pattern reaches a secret other than the CA."
+  }
+}

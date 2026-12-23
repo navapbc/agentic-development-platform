@@ -1,0 +1,9 @@
+# The Semgrep Registry rule packs the semgrep image carries, each pinned by the SHA-256 of the
+# YAML https://semgrep.dev/c/<pack> serves. The image build refuses a pack whose content differs,
+# the daily upstream check reports each pack whose content changed, and
+# inv semgrep-rules-update rewrites the pins. The Semgrep Rules License v1.0 governs the rules.
+p/default 3be23ae776ff19410f26d1da6e3d6b765014238f45897f1e784f5886609738b6
+p/python fe02c5825aed72db1cfd630f1c58c58e11ce12ab95fcaf92c98c90c81d908b76
+p/typescript 745b13761f38588a36695be1da76b251369d4f6f61c22122a21e4386eae46b90
+p/java e187e2fcec0a22eeb5cebe112ad24e824b65fc12307375cf913be58286a1ba06
+p/golang 181302ce8fce7b01167e14183b326ef843a3e1edf6ca53a55c267fe19a79128d

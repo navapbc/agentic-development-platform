@@ -16,24 +16,37 @@ locals {
 
   # Clients verify the frontend against the CA secret unless an ACM frontend chains to a public root.
   client_ca = local.enabled && (local.frontend_from_secrets || !var.frontend_certificate_publicly_trusted)
-  # Only the server reads the internode and frontend keys. Every task and every client reads the CA.
+  # The admin-tools task, which holds the Temporal database secret, and the UI read the internode
+  # key, which they present to the internal frontend.
+  tls_task_readers = {
+    ca        = ["server", "admin_tools", "ui"]
+    internode = ["server", "admin_tools", "ui"]
+    frontend  = ["server"]
+    ui        = ["ui"]
+  }
   tls_readers = {
     for key in keys(local.tls_secrets) : key => distinct(concat(
       var.tls_secret_readers,
       key == "ca" ? var.ca_secret_readers : [],
-      [for name, role in aws_iam_role.execution : role.arn if key == "ca" || name == "server"],
+      [for name, role in aws_iam_role.execution : role.arn if contains(local.tls_task_readers[key], name)],
     ))
   }
 
   tls_secrets = local.enabled ? merge(
     {
-      ca        = "PEM bundle of the CA that issues the internode certificate, and the frontend certificate when it comes from Secrets Manager."
+      ca        = "PEM bundle of the CA that issues the internode and UI certificates, and the frontend certificate when it comes from Secrets Manager."
       internode = "JSON with the PEM certificate and private_key the Temporal services present to each other over mutual TLS."
     },
     local.frontend_from_secrets ? {
       frontend = "JSON with the PEM certificate and private_key the Temporal frontend presents to clients."
     } : {},
+    local.ui ? {
+      ui = "JSON with the PEM certificate and private_key the Temporal UI presents to operators."
+    } : {},
   ) : {}
+
+  # Roles created outside Terraform, such as a tenant's workers, read the CA by role name pattern.
+  tls_reader_patterns = { for key in keys(local.tls_secrets) : key => key == "ca" ? var.ca_secret_reader_arn_patterns : [] }
 
   secret_policies = {
     for key, readers in local.tls_readers : key => jsonencode({
@@ -48,6 +61,19 @@ locals {
             Resource  = "*"
           },
         ],
+        length(local.tls_reader_patterns[key]) == 0 ? [] : [
+          {
+            Sid       = "AllowReaderPatterns"
+            Effect    = "Allow"
+            Principal = { AWS = "*" }
+            Action    = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+            Resource  = "*"
+            Condition = {
+              ArnLike      = { "aws:PrincipalArn" = local.tls_reader_patterns[key] }
+              StringEquals = { "aws:PrincipalAccount" = local.account_id }
+            }
+          },
+        ],
         [
           merge(
             {
@@ -57,8 +83,11 @@ locals {
               Action    = "secretsmanager:GetSecretValue"
               Resource  = "*"
             },
-            length(readers) == 0 ? {} : {
-              Condition = { ArnNotEquals = { "aws:PrincipalArn" = readers } }
+            length(readers) + length(local.tls_reader_patterns[key]) == 0 ? {} : {
+              Condition = merge(
+                length(readers) == 0 ? {} : { ArnNotEquals = { "aws:PrincipalArn" = readers } },
+                length(local.tls_reader_patterns[key]) == 0 ? {} : { ArnNotLike = { "aws:PrincipalArn" = local.tls_reader_patterns[key] } },
+              )
             },
           ),
         ],

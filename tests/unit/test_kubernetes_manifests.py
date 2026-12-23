@@ -15,7 +15,7 @@ REPOSITORY = Path(__file__).resolve().parents[2]
 MANIFESTS = REPOSITORY / "deploy" / "kubernetes"
 LOCAL_OVERLAY = MANIFESTS / "local"
 CONFIG_LOCAL = REPOSITORY / "config" / "local"
-GENERATED_CONFIG = ("github.yaml", "jira.yaml", "integrations.yaml", "repositories.yaml")
+GENERATED_CONFIG = ("integrations.yaml",)
 
 
 def _container_env(documents: Iterable[dict[str, Any] | None], name: str) -> dict[str, Any]:
@@ -45,9 +45,9 @@ def _overlay_patch_env(kind: str, name: str) -> dict[str, Any]:
 def _hermetic_overlay(root: Path) -> Path:
     """Reproduce the tree the overlay walks up to, from tracked files only.
 
-    Its generators read four `config/local` files that the repository does not track, so a
-    checkout renders in place only on a machine that already runs the sandbox, and it
-    includes the sandbox network policies under `openhands/policies`.
+    Its generators read the platform file `config/local/integrations.yaml`, which the repository
+    does not track, so a checkout renders in place only on a machine that already runs the
+    sandbox, and it includes the sandbox network policies under `openhands/policies`.
     """
     manifests = root / "deploy" / "kubernetes"
     shutil.copytree(MANIFESTS, manifests)
@@ -115,14 +115,14 @@ def _aws_overlay_documents(name: str) -> list[dict[str, Any]]:
     return [document for document in yaml.safe_load_all(text) if document]
 
 
-def test_the_kube_system_policies_sit_alone_in_their_own_manifest():
-    kube_system = _aws_overlay_documents("kube-system-network-policies.yaml")
-    others = _aws_overlay_documents("network-policies.yaml")
+def test_the_aws_overlay_places_nothing_in_kube_system():
     overlay = yaml.safe_load((MANIFESTS / "aws" / "kustomization.yaml").read_text())
+    documents = [
+        document
+        for name in overlay["resources"]
+        if (MANIFESTS / "aws" / name).is_file()
+        for document in _aws_overlay_documents(name)
+    ]
 
-    assert kube_system
-    assert {(d["kind"], d["metadata"]["namespace"]) for d in kube_system} == {
-        ("NetworkPolicy", "kube-system")
-    }
-    assert "kube-system" not in {d["metadata"]["namespace"] for d in others}
-    assert "kube-system-network-policies.yaml" in overlay["resources"]
+    assert documents
+    assert "kube-system" not in {d["metadata"].get("namespace") for d in documents}

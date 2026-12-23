@@ -4,13 +4,19 @@ datasources:
   - name: Tempo
     type: tempo
     access: proxy
-    url: http://tempo:3200
+    url: https://tempo:3200
     isDefault: true
     jsonData:
       httpMethod: GET
+      tlsAuthWithCACert: true
+    secureJsonData:
+      tlsCACert: $__file{/etc/grafana-tls/ca.pem}
   - name: Prometheus
     type: prometheus
     access: proxy
-    url: http://prometheus:9090
+    url: https://prometheus:9090
     jsonData:
       httpMethod: POST
+      tlsAuthWithCACert: true
+    secureJsonData:
+      tlsCACert: $__file{/etc/grafana-tls/ca.pem}

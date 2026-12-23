@@ -51,7 +51,7 @@ def _review_input() -> ReviewInput:
 
 @requires_live_llm
 def test_proxied_review_tier_routes_through_litellm():
-    cfg = review_llm_config("review-model", _proxied_settings())
+    cfg = review_llm_config("review-model", _proxied_settings(), api_key="change-me-locally")
     runner = get_runner(cfg)
 
     result = runner.run(
@@ -74,7 +74,7 @@ def test_native_review_records_in_process_usage_and_the_answering_leg():
 
     raw = RebarReviewKernel()._run_multipass(_review_input(), cfg, "review-model")
 
-    assert raw.verdict in (Verdict.PASS, Verdict.BLOCK)
+    assert raw.verdict in (Verdict.PASSED, Verdict.BLOCK)
     assert raw.usage.llm_calls > 0
     assert raw.usage.prompt_tokens > 0
     assert raw.usage.completion_tokens > 0
@@ -90,7 +90,7 @@ def test_native_and_proxied_agree_on_the_verdict_over_a_shared_fixture():
     )
     proxied = RebarReviewKernel()._run_multipass(
         _review_input(),
-        review_llm_config("review-model", _proxied_settings()),
+        review_llm_config("review-model", _proxied_settings(), api_key="change-me-locally"),
         "review-model",
     )
 

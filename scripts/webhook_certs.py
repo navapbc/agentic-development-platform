@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -27,31 +26,13 @@ from scripts.temporal_certs import (
     REPO_ROOT,
     SERVER_AUTH,
     CertificateError,
-    _certificate_text,
     _inside,
-    _new_key,
-    _openssl,
+    extended_key_usages,
+    issue_self_signed,
 )
 
 CERTIFICATE = "webhook.pem"
 KEY = "webhook-key.pem"
-
-_CONFIG = """\
-[req]
-distinguished_name = dn
-prompt = no
-x509_extensions = leaf
-
-[dn]
-CN = {name}
-
-[leaf]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth
-subjectAltName = DNS:{name}
-subjectKeyIdentifier = hash
-"""
 
 
 def default_name(region: str) -> str:
@@ -61,7 +42,7 @@ def default_name(region: str) -> str:
 def issue(
     directory: Path, name: str, *, days: int = 397, force: bool = False, repo_root: Path = REPO_ROOT
 ) -> list[Path]:
-    """Write a self-signed server certificate for `name` and its P-256 key into `directory`."""
+    """Write a self-signed server certificate for `name` and its P-384 key into `directory`."""
     directory = directory.expanduser().resolve()
     if _inside(directory, repo_root.resolve()):
         raise CertificateError(
@@ -77,25 +58,7 @@ def issue(
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     previous_umask = os.umask(0o077)
     try:
-        _new_key(directory / KEY)
-        with tempfile.NamedTemporaryFile("w", suffix=".cnf", delete=False) as config:
-            config.write(_CONFIG.format(name=name))
-        try:
-            _openssl(
-                "req",
-                "-new",
-                "-x509",
-                "-config",
-                config.name,
-                "-key",
-                str(directory / KEY),
-                "-days",
-                str(days),
-                "-out",
-                str(directory / CERTIFICATE),
-            )
-        finally:
-            os.unlink(config.name)
+        issue_self_signed(directory / CERTIFICATE, directory / KEY, name, days)
     finally:
         os.umask(previous_umask)
     return targets
@@ -107,7 +70,7 @@ def import_certificate(directory: Path, tracked_arn: str, acm: Any) -> str:
     missing = [name for name in (CERTIFICATE, KEY) if not (directory / name).exists()]
     if missing:
         raise CertificateError(f"{directory} is missing {', '.join(missing)}. Run issue first.")
-    if SERVER_AUTH not in _certificate_text(directory / CERTIFICATE):
+    if SERVER_AUTH not in extended_key_usages(directory / CERTIFICATE):
         raise CertificateError(f"{CERTIFICATE} lacks the extended key usage {SERVER_AUTH}.")
     request: dict[str, Any] = {
         "Certificate": (directory / CERTIFICATE).read_bytes(),

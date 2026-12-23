@@ -1,6 +1,6 @@
 """Parse, authenticate, and route inbound Jira issue webhooks to the shared intake path.
 
-JiraIntakeHandler runs intake inside the webhook with the platform's Jira credentials.
+JiraIntakeHandler runs one tenant's intake in the process that holds the tenant's Jira credentials.
 TenantJiraIntakeHandler holds no Jira credentials. It verifies a delivery with its tenant's
 secret and starts a JiraIssueIntakeWorkflow for the issue key on the tenant's task queue, so the
 tenant's activity worker reads the issue with the tenant's credentials.
@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -82,14 +82,23 @@ class JiraIntakeHandler:
     name = "jira_intake"
 
     def __init__(
-        self, *, secret: str, jira_resolver: JiraCredentialResolver, context: IntakeContext
+        self,
+        *,
+        tenant: str,
+        secret: str,
+        jira_resolver: JiraCredentialResolver,
+        context: IntakeContext,
     ) -> None:
+        self._tenant = tenant
         self._secret = secret
         self._resolver = jira_resolver
         self._context = context
 
     def verify(self, body: bytes, headers: Mapping[str, str]) -> bool:
         return verify_jira_signature(self._secret, body, headers.get(_SIGNATURE_HEADER, ""))
+
+    def tenant(self) -> str:
+        return self._tenant
 
     def delivery_id(self, headers: Mapping[str, str], payload: dict[str, Any]) -> str:
         return jira_delivery_id(payload)
@@ -110,7 +119,12 @@ class JiraIntakeHandler:
         )
         started = sum(1 for record in report.started if not record.duplicate)
         duplicates = sum(1 for record in report.started if record.duplicate)
-        return {"started": started, "duplicates": duplicates, "held": len(report.held)}
+        return {
+            "started": started,
+            "duplicates": duplicates,
+            "held": len(report.held),
+            "deferred": len(report.deferred),
+        }
 
 
 @dataclass(frozen=True)
@@ -137,6 +151,9 @@ class TenantJiraIntakeHandler:
 
     def verify(self, body: bytes, headers: Mapping[str, str]) -> bool:
         return verify_jira_signature(self._secret, body, headers.get(_SIGNATURE_HEADER, ""))
+
+    def tenant(self) -> str:
+        return self._tenant
 
     def delivery_id(self, headers: Mapping[str, str], payload: dict[str, Any]) -> str:
         base = jira_delivery_id(payload)
@@ -166,10 +183,13 @@ def issue_intake_workflow_id(event: TenantIssueEvent) -> str:
 
 
 class TemporalIssueIntake:
-    """Start one JiraIssueIntakeWorkflow per delivery on the tenant's task queue."""
+    """Start one JiraIssueIntakeWorkflow per delivery on the task queue of the tenant's namespace.
 
-    def __init__(self, client: Any, settings: Settings) -> None:
-        self._client = client
+    `clients` returns the client of a tenant's namespace.
+    """
+
+    def __init__(self, clients: Callable[[str], Any], settings: Settings) -> None:
+        self._clients = clients
         self._settings = settings
 
     def task_queue(self, tenant: str) -> str:
@@ -196,7 +216,7 @@ class TemporalIssueIntake:
         workflow_id = issue_intake_workflow_id(event)
         task_queue = self.task_queue(event.tenant)
         try:
-            await self._client.start_workflow(
+            await self._clients(event.tenant).start_workflow(
                 JiraIssueIntakeWorkflow.run,
                 JiraIssueIntakeInput(issue_key=event.key),
                 id=workflow_id,

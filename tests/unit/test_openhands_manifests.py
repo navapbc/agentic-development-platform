@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import threading
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -20,11 +20,12 @@ from openhands.runtime.provisioner import (
     _free_port,
     _http_ready,
     build_pod_manifest,
+    claim_request,
 )
+from tests.support import TLS_SIDECAR_IMAGE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFESTS = REPO_ROOT / "openhands"
-POD = MANIFESTS / "images" / "agent-server-pod.yaml"
 POLICIES = MANIFESTS / "policies"
 
 
@@ -57,64 +58,46 @@ def test_http_ready_false_when_nothing_listens() -> None:
     assert _http_ready(_free_port()) is False
 
 
-def test_pod_pins_agent_server_image_and_hardens_the_container() -> None:
-    pod = _load(POD)
-    container = pod["spec"]["containers"][0]
-    assert container["image"].startswith("ghcr.io/openhands/agent-server:1.56.0-python@sha256:")
-    assert container["securityContext"]["readOnlyRootFilesystem"] is True
-    assert container["ports"][0]["containerPort"] == 8000
-    assert pod["metadata"]["labels"]["app"] == "openhands-sandbox"
-    assert container["securityContext"]["runAsNonRoot"] is True
-    assert container["securityContext"]["allowPrivilegeEscalation"] is False
-    assert container["securityContext"]["runAsUser"] == 10001
-    assert container["readinessProbe"]["exec"]["command"][-1].endswith(":8000/health")
-
-
-def test_pod_builder_matches_the_declarative_manifest() -> None:
-    pod = _load(POD)
+def test_pod_hardens_the_agent_server_container() -> None:
     built = build_pod_manifest(
-        SandboxSpec(
-            execution_id="exec-1",
-            image=pod["spec"]["containers"][0]["image"],
-            litellm_base_url="http://litellm:4000",
-        )
+        SandboxSpec(tls_sidecar_image=TLS_SIDECAR_IMAGE, execution_id="exec-1", image="img")
     )
-    assert built["spec"]["containers"][0]["image"] == pod["spec"]["containers"][0]["image"]
-    assert built["spec"]["containers"][0]["securityContext"]["runAsUser"] == 10001
-    assert built["metadata"]["labels"]["app"] == pod["metadata"]["labels"]["app"]
-    assert (
-        built["spec"]["containers"][0]["ports"][0]["containerPort"]
-        == pod["spec"]["containers"][0]["ports"][0]["containerPort"]
-    )
+    container = built["spec"]["containers"][0]
+    assert container["securityContext"] == {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "runAsNonRoot": True,
+        "runAsUser": 10001,
+        "runAsGroup": 10001,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    assert built["spec"]["securityContext"] == {"seccompProfile": {"type": "RuntimeDefault"}}
+    assert container["readinessProbe"]["exec"]["command"][-1].endswith(":8000/health")
     assert "runtimeClassName" not in built["spec"]
-    assert built["spec"]["activeDeadlineSeconds"] == pod["spec"]["activeDeadlineSeconds"]
 
 
-class _ReadyPodCore:
+class _ReadyClaims:
     def __init__(self) -> None:
-        self.manifests: list[dict] = []
-        self.exists = False
+        self.requests: list = []
 
-    def create_namespaced_pod(self, namespace: str, manifest: dict) -> None:
-        self.manifests.append(manifest)
-        self.exists = True
+    async def wait_for_pool(self, namespace: str, name: str) -> None:
+        return None
 
-    def read_namespaced_pod(self, name: str, namespace: str) -> SimpleNamespace:
-        from kubernetes.client.exceptions import ApiException
+    async def create(self, request) -> None:
+        self.requests.append(request)
 
-        if not self.exists:
-            raise ApiException(status=404)
-        ready = SimpleNamespace(type="Ready", status="True")
-        return SimpleNamespace(
-            status=SimpleNamespace(phase="Running", pod_ip="10.0.0.5", conditions=[ready])
-        )
+    async def get(self, namespace: str, name: str):
+        from openhands.runtime.sandbox_tls import service_name
+        from services.orchestration.sandbox_claims import ClaimState
 
-    def delete_namespaced_pod(self, name: str, namespace: str, grace_period_seconds=None) -> None:
-        self.exists = False
+        return ClaimState(ready=True, service_fqdn=service_name(name, namespace))
+
+    async def delete(self, namespace: str, name: str, **kwargs) -> bool:
+        return True
 
 
 @pytest.mark.parametrize("max_wall_clock_seconds", [60.0, 1800.0, 7200.5])
-async def test_the_sandbox_pod_deadline_outlasts_every_bounded_phase(
+async def test_the_sandbox_claim_deadline_outlasts_every_bounded_phase(
     max_wall_clock_seconds: float,
 ) -> None:
     from openhands.runtime.conversation import FakeConversationDriver
@@ -122,57 +105,75 @@ async def test_the_sandbox_pod_deadline_outlasts_every_bounded_phase(
     from openhands.runtime.runtime import SandboxRuntime
     from tests.support import hermetic_settings
 
-    core = _ReadyPodCore()
+    claims = _ReadyClaims()
     provisioner = KubernetesSandboxProvisioner(
-        in_cluster=False,
         ready_timeout_seconds=SANDBOX_READY_TIMEOUT_SECONDS,
         poll_interval_seconds=0.0,
+        claims=cast(Any, claims),
     )
-    cast(Any, provisioner)._core = core
     runtime = SandboxRuntime.from_settings(
         provisioner,
         FakeConversationDriver(),
         hermetic_settings(openhands_max_wall_clock_seconds=max_wall_clock_seconds),
     )
+    started = datetime.now(UTC)
 
     await runtime.run_implementation(execution_id="exec-1", task="t")
 
-    deadline = core.manifests[0]["spec"]["activeDeadlineSeconds"]
-    assert deadline >= (
+    lifetime = (claims.requests[0].shutdown_time - started).total_seconds()
+    assert lifetime >= (
         SANDBOX_READY_TIMEOUT_SECONDS + max_wall_clock_seconds + PATCH_EXTRACTION_TIMEOUT_SECONDS
     )
 
 
 def test_builder_swaps_runtime_class_without_touching_the_pod_shape() -> None:
     hardened = build_pod_manifest(
-        SandboxSpec(execution_id="exec-1", image="img", runtime_class="gvisor")
+        SandboxSpec(
+            tls_sidecar_image=TLS_SIDECAR_IMAGE,
+            execution_id="exec-1",
+            image="img",
+            runtime_class="gvisor",
+        )
     )
     assert hardened["spec"]["runtimeClassName"] == "gvisor"
 
 
-def test_pod_without_workspace_binding_writes_only_to_scratch_volumes() -> None:
-    built = build_pod_manifest(SandboxSpec(execution_id="exec-1", image="img"))
+def test_the_agent_server_verifies_litellm_against_the_platform_ca_alone() -> None:
+    built = build_pod_manifest(
+        SandboxSpec(tls_sidecar_image=TLS_SIDECAR_IMAGE, execution_id="exec-1", image="img")
+    )
+    container = built["spec"]["containers"][0]
+
+    assert {"name": "SSL_VERIFY", "value": "/etc/litellm-ca/ca.pem"} in container["env"]
+    assert {"name": "litellm-ca", "mountPath": "/etc/litellm-ca", "readOnly": True} in container[
+        "volumeMounts"
+    ]
+    assert {"name": "litellm-ca", "configMap": {"name": "litellm-ca"}} in built["spec"]["volumes"]
+
+
+def test_the_pod_writes_only_to_scratch_volumes() -> None:
+    built = build_pod_manifest(
+        SandboxSpec(tls_sidecar_image=TLS_SIDECAR_IMAGE, execution_id="exec-1", image="img")
+    )
     container = built["spec"]["containers"][0]
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
-    assert {volume["name"] for volume in built["spec"]["volumes"]} == {"agent-tmp", "agent-home"}
-    assert {mount["mountPath"] for mount in container["volumeMounts"]} == {"/tmp", "/home/sandbox"}
-    assert container["workingDir"] == "/home/sandbox"
+    writable = [mount for mount in container["volumeMounts"] if not mount.get("readOnly")]
+    volumes = {volume["name"]: volume for volume in built["spec"]["volumes"]}
+    assert all(volumes[mount["name"]]["emptyDir"] == {} for mount in writable)
+    assert {mount["mountPath"] for mount in writable} == {
+        "/home/sandbox",
+        "/home/sandbox/.tmp",
+        "/workspace",
+    }
     assert {"name": "HOME", "value": "/home/sandbox"} in container["env"]
-
-
-def test_pod_builder_mounts_match_the_declarative_manifest() -> None:
-    pod = _load(POD)
-    built = build_pod_manifest(SandboxSpec(execution_id="exec-1", image="img"))
-    assert built["spec"]["volumes"] == pod["spec"]["volumes"]
-    assert (
-        built["spec"]["containers"][0]["volumeMounts"]
-        == pod["spec"]["containers"][0]["volumeMounts"]
-    )
+    assert {"name": "TMPDIR", "value": "/home/sandbox/.tmp"} in container["env"]
+    assert {"name": "TMUX_TMPDIR", "value": "/home/sandbox/.tmp"} in container["env"]
 
 
 def test_pod_binds_an_ephemeral_workspace_volume() -> None:
     built = build_pod_manifest(
         SandboxSpec(
+            tls_sidecar_image=TLS_SIDECAR_IMAGE,
             execution_id="exec-1",
             image="img",
             workspace=WorkspaceBinding(),
@@ -192,6 +193,7 @@ def test_pod_binds_an_ephemeral_workspace_volume() -> None:
 def test_pod_workspace_honours_a_custom_mount_path() -> None:
     built = build_pod_manifest(
         SandboxSpec(
+            tls_sidecar_image=TLS_SIDECAR_IMAGE,
             execution_id="exec-1",
             image="img",
             workspace=WorkspaceBinding(mount_path="/repo"),
@@ -233,33 +235,79 @@ def test_security_group_policy_targets_the_sandbox_pods() -> None:
     assert policy["spec"]["podSelector"]["matchLabels"]["app"] == "openhands-sandbox"
 
 
-def test_a_session_key_reaches_the_agent_server_environment() -> None:
-    spec = SandboxSpec(execution_id="exec-1", image="agent-server:test", session_api_key="k" * 40)
+def _certificate():
+    from openhands.runtime.sandbox_tls import SandboxAuthority
 
-    env = build_pod_manifest(spec)["spec"]["containers"][0]["env"]
-
-    assert {"name": "SESSION_API_KEY", "value": "k" * 40} in env
+    return SandboxAuthority("agent-sandbox").issue("agent-sandbox-exec-1", datetime.now(UTC))
 
 
-def test_no_session_key_leaves_the_agent_server_on_loopback() -> None:
-    env = build_pod_manifest(SandboxSpec(execution_id="exec-1", image="agent-server:test"))["spec"][
-        "containers"
-    ][0]["env"]
+def test_the_run_settings_reach_the_agent_server_and_the_tls_key_the_sidecar_alone() -> None:
+    spec = SandboxSpec(
+        tls_sidecar_image=TLS_SIDECAR_IMAGE,
+        execution_id="exec-1",
+        image="agent-server:test",
+        session_api_key="k" * 40,
+    )
+    certificate = _certificate()
 
-    assert all(variable["name"] != "SESSION_API_KEY" for variable in env)
+    request = claim_request(spec, certificate, now=datetime.now(UTC))
+    containers = build_pod_manifest(spec)["spec"]["containers"]
+
+    assert request.env == {}
+    assert request.container_env["agent-server"]["SESSION_API_KEY"] == "k" * 40
+    assert request.container_env["tls-sidecar"] == {
+        "TLS_SIDECAR_CERTIFICATE": certificate.certificate_pem,
+        "TLS_SIDECAR_KEY": certificate.key_pem,
+    }
+    assert all(
+        variable["name"] not in ("SESSION_API_KEY", "TLS_SIDECAR_KEY")
+        for container in containers
+        for variable in container.get("env", [])
+    )
+    assert {
+        "name": "TLS_SIDECAR_KEY",
+        "value": certificate.key_pem,
+        "containerName": "tls-sidecar",
+    } in request.manifest()["spec"]["env"]
+
+
+def test_the_pod_serves_the_agent_server_only_through_the_tls_sidecar() -> None:
+    agent, sidecar = build_pod_manifest(
+        SandboxSpec(tls_sidecar_image=TLS_SIDECAR_IMAGE, execution_id="exec-1", image="img")
+    )["spec"]["containers"]
+
+    assert agent["args"] == ["--host", "127.0.0.1", "--port", "8000"]
+    assert "ports" not in agent
+    assert sidecar["image"] == TLS_SIDECAR_IMAGE
+    assert sidecar["ports"] == [{"name": "https", "containerPort": 8443}]
+    assert sidecar["args"][sidecar["args"].index("-upstream") + 1] == "http://127.0.0.1:8000"
+    assert sidecar["securityContext"]["readOnlyRootFilesystem"] is True
+
+
+def test_a_sandbox_pod_without_the_tls_sidecar_image_is_refused() -> None:
+    with pytest.raises(ValueError, match="SANDBOX_TLS_SIDECAR_IMAGE is empty"):
+        build_pod_manifest(SandboxSpec(execution_id="exec-1", image="img"))
 
 
 def test_the_sandbox_pod_lands_on_the_tainted_node_pool() -> None:
-    spec = build_pod_manifest(SandboxSpec(execution_id="exec-1", image="img", node_pool="sandbox"))[
-        "spec"
-    ]
+    spec = build_pod_manifest(
+        SandboxSpec(
+            tls_sidecar_image=TLS_SIDECAR_IMAGE,
+            execution_id="exec-1",
+            image="img",
+            node_pool="sandbox",
+        )
+    )["spec"]
 
     assert spec["nodeSelector"] == {NODE_POOL_LABEL: "sandbox"}
     assert spec["tolerations"] == [
         {"key": SANDBOX_TAINT_KEY, "operator": "Exists", "effect": "NoSchedule"}
     ]
     assert (
-        "nodeSelector" not in build_pod_manifest(SandboxSpec(execution_id="e", image="i"))["spec"]
+        "nodeSelector"
+        not in build_pod_manifest(
+            SandboxSpec(tls_sidecar_image=TLS_SIDECAR_IMAGE, execution_id="e", image="i")
+        )["spec"]
     )
 
 

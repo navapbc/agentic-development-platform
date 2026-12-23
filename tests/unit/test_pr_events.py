@@ -69,7 +69,7 @@ async def test_resolver_ignores_terminal_execution_rows():
 
     sql = _compiled(connection.statements[0])
     assert workflow_id is None
-    assert "state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED')" in sql
+    assert "state NOT IN ('COMPLETED', 'FAILED', 'CANCELLED', 'TENANT_REMOVED')" in sql
 
 
 @pytest.mark.asyncio

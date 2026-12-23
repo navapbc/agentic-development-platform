@@ -1,0 +1,40 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "PushTheTenantImages",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:BatchGetImage",
+        "ecr:CompleteLayerUpload",
+        "ecr:CreateRepository",
+        "ecr:DescribeImages",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:InitiateLayerUpload",
+        "ecr:PutImage",
+        "ecr:UploadLayerPart"
+      ],
+      "Resource": "arn:${partition}:ecr:${region}:${account_id}:repository/${name_prefix}/tenants/${tenant}/*"
+    },
+    {
+      "Sid": "SignInToEcr",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Sid": "SignInToEcrOnlyInTheDeploymentRegion",
+      "Effect": "Deny",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*",
+      "Condition": {"StringNotEquals": {"aws:RequestedRegion": "${region}"}}
+    },
+    {
+      "Sid": "SignTheTenantImages",
+      "Effect": "Allow",
+      "Action": ["signer:SignPayload", "signer:GetSigningProfile"],
+      "Resource": "${tenant_signing_profile_arn}"
+    }
+  ]
+}

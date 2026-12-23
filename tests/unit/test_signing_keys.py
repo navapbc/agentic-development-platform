@@ -117,3 +117,35 @@ def test_review_preflight_reports_an_invalid_injected_key(tmp_path):
 
     with pytest.raises(ReviewSigningConfigError):
         review_signing_preflight(settings)
+
+
+@requires_ssh_keygen
+@pytest.mark.parametrize(
+    ("key_type", "bits", "comment"),
+    [
+        ("ed25519", "", "reviewer@adp"),
+        ("ed25519", "", ""),
+        ("rsa", "3072", "two words"),
+        ("ecdsa", "256", "p256"),
+        ("ecdsa", "384", ""),
+        ("ecdsa", "521", "p521"),
+    ],
+)
+def test_the_public_key_line_is_the_one_ssh_keygen_derives(tmp_path, key_type, bits, comment):
+    """The line seeds the rebar identity's genesis key, so its comment must survive too."""
+    key_path = tmp_path / "key"
+    size = ["-b", bits] if bits else []
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", key_type, *size, "-N", "", "-C", comment, "-f", str(key_path)],
+        check=True,
+    )
+    derived = subprocess.run(
+        ["ssh-keygen", "-y", "-f", str(key_path)], capture_output=True, text=True, check=True
+    )
+
+    assert signing_keys.public_key_of(str(key_path)) == derived.stdout.strip()
+
+
+def test_an_unreadable_key_file_is_a_signing_key_error(tmp_path):
+    with pytest.raises(SigningKeyError):
+        signing_keys.public_key_of(str(tmp_path / "missing"))

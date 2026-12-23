@@ -64,6 +64,17 @@ variable "cpu_architecture" {
   default     = "ARM64"
 }
 
+variable "container_insights" {
+  description = "Container Insights level of the jumphost cluster, enhanced, enabled, or disabled."
+  type        = string
+  default     = "enabled"
+
+  validation {
+    condition     = contains(["enhanced", "enabled", "disabled"], var.container_insights)
+    error_message = "container_insights must be enhanced, enabled, or disabled."
+  }
+}
+
 variable "duration_in_secs" {
   description = "Task self-termination TTL. The connect script can override it per session."
   type        = number

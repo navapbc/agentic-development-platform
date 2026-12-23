@@ -148,7 +148,7 @@ def _patch_gate_source(monkeypatch, cfg) -> None:
     monkeypatch.setattr(gate_source, "resolve_gate_handle", lambda *a, **k: object())
     monkeypatch.setattr(gate_source, "apply_handle", lambda config, handle: config)
     monkeypatch.setattr(gate_source, "gate_read_root", lambda handle: contextlib.nullcontext())
-    monkeypatch.setattr(review_llm, "review_llm_config", lambda tier: cfg)
+    monkeypatch.setattr(review_llm, "review_llm_config", lambda tier, api_key="": cfg)
 
 
 def test_run_converts_failover_exhaustion_to_a_block(monkeypatch):
@@ -183,3 +183,21 @@ def test_run_propagates_a_non_failover_error(monkeypatch):
 
     with pytest.raises(ValueError, match="a real bug"):
         RebarReviewKernel().run(_review_input())
+
+
+def test_a_proxied_review_names_the_run_as_its_langfuse_session(monkeypatch):
+    from rebar.llm.config import LLMConfig
+    from services.review.kernel import RebarReviewKernel
+
+    _patch_gate_source(monkeypatch, LLMConfig(runner="pydantic_ai", model="review-model"))
+    seen = {}
+
+    def _capture(self, review, config, tier):
+        seen["headers"] = dict(config.headers)
+        return "raw"
+
+    monkeypatch.setattr(RebarReviewKernel, "_run_multipass", _capture)
+
+    RebarReviewKernel("sk-run", session_id="intake-0fe07d89").run(_review_input())
+
+    assert seen["headers"]["x-litellm-session-id"] == "intake-0fe07d89"

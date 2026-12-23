@@ -10,7 +10,8 @@ import base64
 import contextlib
 import logging
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 from opentelemetry import baggage, propagate, trace
@@ -28,6 +29,8 @@ from observability.gateway import tenant_tag
 log = logging.getLogger("observability")
 
 _TRACER_NAME = "adevx"
+TELEMETRY_CREDENTIAL_FILE_ENV = "TELEMETRY_TOKEN_FILE"
+TELEMETRY_WEB_IDENTITY_AUDIENCE_ENV = "TELEMETRY_WEB_IDENTITY_AUDIENCE"
 _configured = False
 _provider: TracerProvider | None = None
 _llm_instrumented = False
@@ -112,13 +115,67 @@ def _composite_propagator() -> CompositePropagator:
     return CompositePropagator([TraceContextTextMapPropagator(), W3CBaggagePropagator()])
 
 
+class _BearerToken:
+    """gRPC call metadata carrying the token source's current token on every call."""
+
+    def __init__(self, token: Callable[[], str]) -> None:
+        self._token = token
+
+    def __call__(self, context: Any, callback: Any) -> None:
+        try:
+            token = self._token()
+        except Exception as error:  # noqa: BLE001
+            callback((), error)
+            return
+        callback((("authorization", f"Bearer {token}"),), None)
+
+
+def _telemetry_token() -> Callable[[], str] | None:
+    """The source of the token an export presents to the collector, or None without one.
+
+    The kubelet rewrites a projected service account token before it expires, so the file is
+    read on every export. An ECS task requests an AWS outbound web identity token for the
+    audience TELEMETRY_WEB_IDENTITY_AUDIENCE names, and requests a new one well before the last
+    one expires.
+    """
+    if token_file := os.getenv(TELEMETRY_CREDENTIAL_FILE_ENV, "").strip():
+        path = Path(token_file)
+        return lambda: path.read_text(encoding="utf-8").strip()
+    if audience := os.getenv(TELEMETRY_WEB_IDENTITY_AUDIENCE_ENV, "").strip():
+        from services.temporal_client import WebIdentityToken
+
+        return WebIdentityToken(audience).token
+    return None
+
+
+def collector_credentials() -> Any | None:
+    """TLS credentials that present the telemetry token on every collector export.
+
+    The collector refuses an export without a token whose audience is ``telemetry``. Returns
+    ``None`` when neither TELEMETRY_TOKEN_FILE nor TELEMETRY_WEB_IDENTITY_AUDIENCE is set, which
+    keeps the exporter's own TLS setup. The server roots come from OTEL_EXPORTER_OTLP_CERTIFICATE,
+    as they do without a token.
+    """
+    token = _telemetry_token()
+    if token is None:
+        return None
+    import grpc
+
+    certificate = os.getenv("OTEL_EXPORTER_OTLP_CERTIFICATE", "").strip()
+    roots = Path(certificate).read_bytes() if certificate else None
+    return grpc.composite_channel_credentials(
+        grpc.ssl_channel_credentials(root_certificates=roots),
+        grpc.metadata_call_credentials(_BearerToken(token)),
+    )
+
+
 def _build_exporter() -> SpanExporter | None:
     if os.getenv("OTEL_TRACES_EXPORTER", "").strip().lower() == "none":
         return None
     try:
         from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 
-        return OTLPSpanExporter()
+        return OTLPSpanExporter(credentials=collector_credentials())
     except Exception:  # noqa: BLE001
         log.warning("otlp exporter unavailable; spans will not be exported", exc_info=True)
         return None
@@ -130,8 +187,11 @@ def _build_langfuse_exporter() -> SpanExporter | None:
     Native review calls bypass the LiteLLM Langfuse callback, so their generations
     reach Langfuse only through pydantic-ai OTEL spans exported here. Returns
     ``None`` without Langfuse credentials or the OTLP HTTP exporter, so the platform
-    degrades to collector-only tracing rather than failing.
+    degrades to collector-only tracing rather than failing. A tenant process, one with
+    TENANT set, never exports to Langfuse. The collector forwards its generations.
     """
+    if os.getenv("TENANT", "").strip():
+        return None
     host = os.getenv("LANGFUSE_HOST")
     public_key = os.getenv("LANGFUSE_PUBLIC_KEY")
     secret_key = os.getenv("LANGFUSE_SECRET_KEY")

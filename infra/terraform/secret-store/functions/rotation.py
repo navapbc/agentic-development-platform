@@ -55,6 +55,16 @@ LANGFUSE = "langfuse"
 LITELLM = "litellm"
 MONITOR = "monitor"
 ROLE_KEYS = (PLATFORM_MIGRATOR, PLATFORM_APP, TEMPORAL, LANGFUSE, LITELLM, MONITOR)
+# The platform schema's grants and row-level security policies name these NOLOGIN roles, and the
+# migrator cannot create roles, so they exist before the migrations run.
+TENANT_RUNTIME = "tenant_runtime"
+PLATFORM_SERVICE = "platform_service"
+PLATFORM_READONLY = "platform_readonly"
+GROUP_ROLES = (TENANT_RUNTIME, PLATFORM_SERVICE, PLATFORM_READONLY)
+# The management plane's login that creates each tenant's login role. It authenticates through IAM,
+# so it has no password secret.
+PLATFORM_ADMIN = "tenant_admin"
+RDS_IAM = "rds_iam"
 
 _IDENTIFIER = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 
@@ -232,6 +242,40 @@ class DataApi:
         self._call("commit_transaction", transactionId=transaction_id)
 
 
+MANAGEMENT_LOGIN_ATTRIBUTES = (
+    "SELECT r.rolcanlogin AND r.rolcreaterole, "
+    "r.rolsuper OR r.rolbypassrls OR r.rolreplication OR EXISTS ("
+    "SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid "
+    "WHERE m.member = r.oid AND g.rolname = 'rds_superuser') "
+    "FROM pg_roles r WHERE r.rolname = :name"
+)
+
+
+def management_login_configured(data_api: DataApi) -> bool:
+    """Whether the management plane's login already has the attributes the bootstrap sets.
+
+    A login that is a superuser, bypasses row-level security, replicates, or belongs to
+    rds_superuser reads every tenant's rows past the forced row-level security. The bootstrap
+    sets none of those, so it refuses such a login rather than leave it in place.
+    """
+    records = data_api.execute(
+        MANAGEMENT_LOGIN_ATTRIBUTES,
+        database="postgres",
+        parameters=[{"name": "name", "value": {"stringValue": PLATFORM_ADMIN}}],
+    )
+    if not records:
+        return False
+    configured, elevated = (bool(field.get("booleanValue")) for field in records[0])
+    if elevated:
+        raise RotationError(
+            f"The {PLATFORM_ADMIN} login is a superuser, bypasses row-level security, "
+            "replicates, or belongs to rds_superuser, and the management plane must read tenant "
+            "rows only through row-level security. Remove that attribute or membership, then "
+            "run the bootstrap again."
+        )
+    return configured
+
+
 def role_can_log_in(data_api: DataApi, username: str) -> bool:
     records = data_api.execute(
         "SELECT rolcanlogin FROM pg_roles WHERE rolname = :name",
@@ -269,6 +313,36 @@ def role_statements(username: str, password: str, *, exists: bool) -> tuple[str,
     return (*create, password_statement(username, password), f"GRANT {role} TO CURRENT_USER")
 
 
+def group_role_statements(existing: frozenset[str]) -> tuple[str, ...]:
+    return tuple(
+        f"CREATE ROLE {quote_identifier(role)} NOLOGIN"
+        for role in GROUP_ROLES
+        if role not in existing
+    )
+
+
+def platform_admin_statements(*, exists: bool, configured: bool = False) -> tuple[str, ...]:
+    """Let the management plane's login create each tenant's login role with no superuser.
+
+    PostgreSQL 16 lets a CREATEROLE role grant only the roles it holds WITH ADMIN OPTION, so the
+    master user grants it tenant_runtime and rds_iam that way. Membership in rds_iam limits the
+    login itself to IAM authentication. PostgreSQL 16 also refuses the master user an ALTER ROLE
+    of a CREATEROLE role it holds no ADMIN OPTION on, so a login that already has the attributes
+    is not altered.
+    """
+    admin = quote_identifier(PLATFORM_ADMIN)
+    attributes = "LOGIN CREATEROLE NOSUPERUSER"
+    grants = (
+        f"GRANT {quote_identifier(TENANT_RUNTIME)} TO {admin} WITH ADMIN OPTION",
+        f"GRANT {quote_identifier(RDS_IAM)} TO {admin} WITH ADMIN OPTION",
+    )
+    if exists and configured:
+        return grants
+    if exists:
+        return (f"ALTER ROLE {admin} WITH {attributes}", *grants)
+    return (f"CREATE ROLE {admin} {attributes}", *grants)
+
+
 def database_statements(database: str, owner: str, *, exists: bool) -> tuple[str, ...]:
     name, owner_role = quote_identifier(database), quote_identifier(owner)
     if exists:
@@ -280,10 +354,12 @@ def database_statements(database: str, owner: str, *, exists: bool) -> tuple[str
 
 def platform_database_statements(database: str, *, migrator: str, app: str) -> tuple[str, ...]:
     name = quote_identifier(database)
+    groups = ", ".join(quote_identifier(role) for role in GROUP_ROLES)
     return (
         f"REVOKE ALL ON DATABASE {name} FROM PUBLIC",
         f"GRANT CONNECT, TEMPORARY, CREATE ON DATABASE {name} TO {quote_identifier(migrator)}",
         f"GRANT CONNECT, TEMPORARY ON DATABASE {name} TO {quote_identifier(app)}",
+        f"GRANT CONNECT ON DATABASE {name} TO {groups}",
     )
 
 
@@ -322,6 +398,7 @@ def bootstrap_plan(
     existing_databases: frozenset[str],
     platform_database: str,
     platform_schema: str,
+    management_login_configured: bool = False,
 ) -> list[BootstrapStep]:
     missing = [key for key in ROLE_KEYS if key not in credentials]
     if missing:
@@ -329,11 +406,23 @@ def bootstrap_plan(
     names = {key: credentials[key]["username"] for key in ROLE_KEYS}
     migrator, app = names[PLATFORM_MIGRATOR], names[PLATFORM_APP]
 
-    role_sql: list[str] = []
+    role_sql: list[str] = list(group_role_statements(existing_roles))
     for key in ROLE_KEYS:
         exists = names[key] in existing_roles
         role_sql.extend(role_statements(names[key], credentials[key]["password"], exists=exists))
     role_sql.append(f"GRANT pg_monitor TO {quote_identifier(names[MONITOR])}")
+    role_sql.extend(
+        platform_admin_statements(
+            exists=PLATFORM_ADMIN in existing_roles, configured=management_login_configured
+        )
+    )
+    # Every platform table forces row-level security on its owner too, so the migrator, the
+    # application role, and the management plane's login each read and write rows only through
+    # platform_service.
+    role_sql.extend(
+        f"GRANT {quote_identifier(PLATFORM_SERVICE)} TO {quote_identifier(name)}"
+        for name in (migrator, app, PLATFORM_ADMIN)
+    )
 
     service_databases = {
         "temporal": names[TEMPORAL],
@@ -378,6 +467,12 @@ def existing_databases(data_api: DataApi) -> frozenset[str]:
     return _names(data_api, "SELECT datname FROM pg_database")
 
 
+def _rotating(secrets_client: Any, arn: str) -> bool:
+    """Whether the secret holds an AWSPENDING version a rotation has not yet promoted."""
+    stages = secrets_client.describe_secret(SecretId=arn).get("VersionIdsToStages") or {}
+    return any(AWSPENDING in names and AWSCURRENT not in names for names in stages.values())
+
+
 def run_bootstrap(
     data_api: DataApi,
     secrets_client: Any,
@@ -386,6 +481,34 @@ def run_bootstrap(
     platform_database: str,
     platform_schema: str,
 ) -> dict[str, Any]:
+    """Create the service roles and databases and set each role's password to its AWSCURRENT.
+
+    A rotation between setSecret and finishSecret has already given the role its AWSPENDING
+    password, so the bootstrap refuses while any role secret is rotating rather than reset that
+    role to the password the rotation is about to retire.
+    """
+    rotating = sorted(
+        key for key, arn in role_secret_arns.items() if _rotating(secrets_client, arn)
+    )
+    if rotating:
+        commands = " and ".join(
+            f"`aws secretsmanager rotate-secret --secret-id {role_secret_arns[key]}`"
+            for key in rotating
+        )
+        raise RotationError(
+            f"A rotation is in progress on the {', '.join(rotating)} role secret, and the "
+            "bootstrap would reset each rotating password to its outgoing value. Run the "
+            "bootstrap again once the rotation finishes. A rotation that does not finish has "
+            "failed, so fix the error the rotation function logged and start it again with "
+            f"{commands}."
+        )
+    master = next(iter(_names(data_api, "SELECT current_user")), "")
+    if master == PLATFORM_ADMIN:
+        raise RotationError(
+            f"The cluster's master user is {PLATFORM_ADMIN}, the name of the management plane's "
+            "login, and the bootstrap would limit the master user to IAM authentication. "
+            "Create the cluster with another master_username."
+        )
     credentials = {
         key: _secret_json(secrets_client, arn, AWSCURRENT) for key, arn in role_secret_arns.items()
     }
@@ -395,6 +518,7 @@ def run_bootstrap(
         existing_databases=existing_databases(data_api),
         platform_database=platform_database,
         platform_schema=platform_schema,
+        management_login_configured=management_login_configured(data_api),
     )
     for step in plan:
         if step.transactional:

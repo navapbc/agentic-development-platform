@@ -8,7 +8,7 @@ from typing import Any, Protocol
 
 from database.engine import shared_platform_engine
 from database.models.schema import audit_events
-from scripts.config import Settings
+from scripts.config import Settings, get_settings
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -116,6 +116,7 @@ class PostgresEditPauseStore:
                         "category": record.category,
                         "changed_fields": list(record.changed_fields),
                     },
+                    tenant=get_settings().tenant,
                 )
                 .on_conflict_do_nothing(index_elements=[audit_events.c.event_id])
             )

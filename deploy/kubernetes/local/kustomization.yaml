@@ -4,10 +4,17 @@ kind: Kustomization
 resources:
   - ../mcp-gateway.yaml
   - ../inbound-webhook.yaml
+  - ../slack-poster.yaml
+  - ../tenant-broker.yaml
+  - ../coordination.yaml
   - ../activity-worker.yaml
   - ../review-worker.yaml
   - ../litellm.yaml
   - ../sandbox.yaml
+  - ../sandbox-template-writer.yaml
+  - ../deployment-validate.yaml
+  - ../token-reviewers.yaml
+  - temporal-token-review.yaml
   - ../../../openhands/policies/networkpolicy-default-deny-egress.yaml
   - ../../../openhands/policies/networkpolicy-allow-egress.yaml
 
@@ -35,10 +42,7 @@ configMapGenerator:
   - name: integration-config
     namespace: agentic-dev-platform
     files:
-      - github.yaml=../../../config/local/github.yaml
-      - jira.yaml=../../../config/local/jira.yaml
       - integrations.yaml=../../../config/local/integrations.yaml
-      - repositories.yaml=../../../config/local/repositories.yaml
   - name: aws-credential-process
     namespace: agentic-dev-platform
     files:
@@ -97,6 +101,78 @@ patches:
             containers:
               - name: inbound-webhook
                 imagePullPolicy: IfNotPresent
+                # The webhook reads only the platform settings it names, so it takes the ones
+                # that verify Temporal and Postgres against the local CA here.
+                env:
+                  - name: TEMPORAL_TLS_SERVER_NAME
+                    valueFrom:
+                      secretKeyRef:
+                        name: agentic-platform-env
+                        key: TEMPORAL_TLS_SERVER_NAME
+                  - name: TEMPORAL_TLS_CA
+                    valueFrom:
+                      secretKeyRef:
+                        name: agentic-platform-env
+                        key: TEMPORAL_TLS_CA
+                  - name: PGSSLMODE
+                    valueFrom:
+                      secretKeyRef:
+                        name: agentic-platform-env
+                        key: PGSSLMODE
+                  - name: PLATFORM_CA_PEM
+                    valueFrom:
+                      secretKeyRef:
+                        name: agentic-platform-env
+                        key: PLATFORM_CA_PEM
+  - target:
+      kind: Deployment
+      name: slack-poster
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: slack-poster
+      spec:
+        template:
+          spec:
+            containers:
+              - name: slack-poster
+                imagePullPolicy: IfNotPresent
+  - target:
+      kind: Deployment
+      name: tenant-broker
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: tenant-broker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: tenant-broker
+                imagePullPolicy: IfNotPresent
+  - target:
+      kind: Deployment
+      name: coordination
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordination
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordination
+                imagePullPolicy: IfNotPresent
+  - target:
+      kind: Service
+      name: tenant-broker
+    patch: |
+      - op: add
+        path: /spec/type
+        value: LoadBalancer
   - target:
       kind: Service
       name: inbound-webhook
@@ -146,8 +222,6 @@ patches:
                     value: "true"
                   - name: INTAKE_RUN_POLICY
                     value: "true"
-                  - name: GATE_REGISTRY_TLS_VERIFY
-                    value: "false"
             initContainers:
               - name: opa
                 imagePullPolicy: IfNotPresent
@@ -168,25 +242,6 @@ patches:
                 env:
                   - name: LOG_LEVEL
                     value: DEBUG
-                  - name: AWS_CONFIG_FILE
-                    value: /etc/aws/config
-                  - name: AWS_CREDENTIALS_FILE
-                    value: /var/run/aws-credentials/credentials.json
-                volumeMounts:
-                  - name: aws-credential-process
-                    mountPath: /etc/aws
-                    readOnly: true
-                  - name: aws-credentials
-                    mountPath: /var/run/aws-credentials
-                    readOnly: true
-            volumes:
-              - name: aws-credential-process
-                configMap:
-                  name: aws-credential-process
-              - name: aws-credentials
-                secret:
-                  secretName: aws-credentials
-                  optional: true
   - target:
       kind: Deployment
       name: litellm
@@ -208,6 +263,9 @@ patches:
                       secretKeyRef:
                         name: agentic-platform
                         key: litellm_database_url
+                  # The Langfuse OTLP exporter verifies the Compose Langfuse against the local CA.
+                  - name: OTEL_EXPORTER_OTLP_CERTIFICATE
+                    value: /etc/local-ca/ca.pem
                 volumeMounts:
                   - name: aws-credential-process
                     mountPath: /etc/aws
@@ -215,11 +273,45 @@ patches:
                   - name: aws-credentials
                     mountPath: /var/run/aws-credentials
                     readOnly: true
+                  - name: local-ca
+                    mountPath: /etc/local-ca
+                    readOnly: true
             volumes:
               - name: aws-credential-process
                 configMap:
                   name: aws-credential-process
+              - name: local-ca
+                configMap:
+                  name: local-ca
               - name: aws-credentials
                 secret:
                   secretName: aws-credentials
                   optional: true
+  - target:
+      kind: CronJob
+      name: deployment-validate
+    patch: |
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: deployment-validate
+      spec:
+        jobTemplate:
+          spec:
+            template:
+              spec:
+                containers:
+                  - name: deployment-validate
+                    imagePullPolicy: IfNotPresent
+                    env:
+                      - name: AWS_CREDENTIALS_FILE
+                        value: /var/run/aws-credentials/credentials.json
+                    volumeMounts:
+                      - name: aws-credentials
+                        mountPath: /var/run/aws-credentials
+                        readOnly: true
+                volumes:
+                  - name: aws-credentials
+                    secret:
+                      secretName: aws-credentials
+                      optional: true

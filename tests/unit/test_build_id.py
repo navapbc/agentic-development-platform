@@ -19,12 +19,12 @@ from scripts.build_id import (
     resolve_build_id,
     source_digest,
 )
-from scripts.publish_temporal_images import HARDENED_BASE_FILES
+from scripts.publish_temporal_images import GO_COMPONENTS_FILES, HARDENED_BASE_FILES
 from services.orchestration.suspension import is_newer_build
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_PATH = REPO_ROOT / "compose.yaml"
-ENV_EXAMPLE_PATH = REPO_ROOT / ".env.example"
+ENV_EXAMPLE_PATH = REPO_ROOT / "config" / "local" / "platform.env.example"
 DOCKERFILE_PATH = REPO_ROOT / "docker" / "Dockerfile"
 
 # vendor/bin holds the acli binary the build fetches, and .gitignore keeps its contents out of
@@ -139,7 +139,8 @@ def test_the_digest_covers_every_path_the_image_copies():
     }
 
     assert uncovered == set()
-    assert digested - {"docker/Dockerfile", *HARDENED_BASE_FILES} <= copied
+    built_elsewhere = {"docker/Dockerfile", *HARDENED_BASE_FILES, *GO_COMPONENTS_FILES}
+    assert digested - built_elsewhere <= copied
 
 
 def test_the_image_bakes_the_identifier_and_defaults_to_the_release_version():
@@ -191,6 +192,7 @@ def test_local_up_passes_the_resolved_identifier_as_a_build_argument(monkeypatch
     monkeypatch.setattr(tasks, "_temporal_admin", lambda c, step, **_: None)
     monkeypatch.setattr(tasks, "_use_hardened_base", lambda: None)
     monkeypatch.setattr(tasks, "_report_exceptions_setup", lambda: None)
+    monkeypatch.setattr(tasks, "_require_local_tls", lambda: None)
     monkeypatch.delenv("AGENT_BUILD_ID", raising=False)
 
     from invoke import Context
@@ -199,8 +201,8 @@ def test_local_up_passes_the_resolved_identifier_as_a_build_argument(monkeypatch
     monkeypatch.setattr(Context, "run", lambda self, command, **kwargs: commands.append(command))
     tasks.local_up(Context())
 
-    build = next(command for command in commands if " build " in f"{command} ")
-    assert "--build-arg AGENT_BUILD_ID=0.3.0.20261028093000" in build
+    build = next(command for command in commands if "scripts.image_reuse" in command)
+    assert "--build-id 0.3.0.20261028093000" in build
     assert os.environ["AGENT_BUILD_ID"] == "0.3.0.20261028093000"
 
 
@@ -217,19 +219,30 @@ def _pin_builds(monkeypatch, outgoing: str, incoming: str, stranded: list[str]) 
         worker_deployment_name = "agent-platform"
         temporal_host = "temporal:7233"
         temporal_host_port = 7233
-        temporal_namespace = "default"
+        tenant = ""
         temporal_tls_ca = ""
         temporal_tls_server_name = ""
+        aws_region = "us-east-1"
+        aws_profile = "agentic-platform"
+
+        def model_copy(self, update):
+            copied = _Settings()
+            vars(copied).update(update)
+            return copied
 
     async def _connect(*args, **kwargs):
         return object()
 
-    async def _pinned(client, deployment_name, build_id, limit=20):
-        return list(stranded)
+    async def _no_pinned_runs(client, settings, build_id):
+        return {}
+
+    async def _stranded(client, settings, outgoing, build_id):
+        return [f"{workflow_id} has a step in flight" for workflow_id in stranded]
 
     monkeypatch.setattr(scripts.config, "get_settings", lambda: _Settings())
     monkeypatch.setattr(Client, "connect", _connect)
-    monkeypatch.setattr(versioning, "pinned_executions", _pinned)
+    monkeypatch.setattr(versioning, "stranded_executions", _stranded)
+    monkeypatch.setattr(versioning, "move_pinned_runs", _no_pinned_runs)
     monkeypatch.setattr(tasks, "resolve_build_id", lambda: incoming)
     monkeypatch.setattr(tasks, "recorded_build_id", lambda: outgoing)
     monkeypatch.setattr(tasks, "db_migrate", lambda c: None)
@@ -238,6 +251,7 @@ def _pin_builds(monkeypatch, outgoing: str, incoming: str, stranded: list[str]) 
     monkeypatch.setattr(tasks, "_temporal_admin", lambda c, step, **_: None)
     monkeypatch.setattr(tasks, "_use_hardened_base", lambda: None)
     monkeypatch.setattr(tasks, "_report_exceptions_setup", lambda: None)
+    monkeypatch.setattr(tasks, "_require_local_tls", lambda: None)
 
     commands: list[str] = []
     monkeypatch.setattr(Context, "run", lambda self, command, **kwargs: commands.append(command))
@@ -270,7 +284,7 @@ def test_local_up_replaces_the_workers_when_forced(monkeypatch):
 
     tasks.local_up(Context(), force=True)
 
-    assert any("--build-arg AGENT_BUILD_ID=0.3.0.20261029093000" in c for c in commands)
+    assert any("--build-id 0.3.0.20261029093000" in c for c in commands)
 
 
 def test_local_up_builds_when_the_sources_have_not_changed(monkeypatch):
@@ -283,4 +297,4 @@ def test_local_up_builds_when_the_sources_have_not_changed(monkeypatch):
 
     tasks.local_up(Context())
 
-    assert any("--build-arg AGENT_BUILD_ID=0.3.0.20261029093000" in c for c in commands)
+    assert any("--build-id 0.3.0.20261029093000" in c for c in commands)

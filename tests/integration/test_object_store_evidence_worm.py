@@ -5,11 +5,13 @@ deployed environment. It creates an Object-Lock bucket, writes an evidence objec
 a compliance retention through the sink, and asserts that the locked version cannot be
 deleted or overwritten within the window and that a read returns the original bytes.
 
-Skipped unless MinIO is reachable at the configured endpoint.
+Skipped unless RUN_LIVE_MINIO=1 and MinIO answers at the configured endpoint. The test leaves a
+compliance-locked object that outlives the run, so it never runs without the opt-in.
 """
 
 from __future__ import annotations
 
+import os
 import socket
 import uuid
 from urllib.parse import urlparse
@@ -37,7 +39,10 @@ def _minio_reachable() -> bool:
         return False
 
 
-pytestmark = pytest.mark.skipif(not _minio_reachable(), reason="MinIO must be reachable")
+pytestmark = pytest.mark.skipif(
+    os.environ.get("RUN_LIVE_MINIO") != "1" or not _minio_reachable(),
+    reason="set RUN_LIVE_MINIO=1 with MinIO at localhost:9090 to run the WORM test",
+)
 
 
 class _CapturingIndex:
@@ -59,6 +64,7 @@ def _settings(bucket: str):
         evidence_object_store_secret_key=_SECRET_KEY,
         evidence_object_lock_mode="COMPLIANCE",
         evidence_retention_days=1,
+        tenant="adp",
     )
 
 
@@ -83,7 +89,7 @@ async def test_locked_evidence_object_resists_delete_and_overwrite():
     )
     await sink.persist(record)
 
-    key = evidence_object_key(record)
+    key = evidence_object_key("adp", record)
     head = client.head_object(Bucket=bucket, Key=key)
     version_id = head["VersionId"]
     assert head["ObjectLockMode"] == "COMPLIANCE"
@@ -101,10 +107,10 @@ async def test_locked_evidence_object_resists_delete_and_overwrite():
     from services.review.evidence import persist_audit_object
 
     audit_location = await persist_audit_object(
-        {"event_id": f"e-{uuid.uuid4().hex}", "event_type": "REVIEW_COMPLETED"},
+        {"event_id": f"e-{uuid.uuid4().hex}", "event_type": "REVIEW_COMPLETED", "tenant": "adp"},
         settings=settings,
     )
     assert audit_location is not None
     audit_key = audit_location.removeprefix(f"s3://{bucket}/")
-    assert audit_key.startswith("audit/")
+    assert audit_key.startswith("tenants/adp/audit/")
     assert client.head_object(Bucket=bucket, Key=audit_key)["ObjectLockMode"] == "COMPLIANCE"

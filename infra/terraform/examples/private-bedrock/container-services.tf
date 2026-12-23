@@ -4,11 +4,12 @@ locals {
     var.create_container_services && var.container_internal_acm_certificate_arn != "" && !endswith(var.container_internal_domain, ".internal")
     ? ["*.${var.container_internal_domain}"] : []
   )
-  container_environment_config = var.container_config_dir == "" ? {} : {
-    for name in fileset(var.container_config_dir, "*.yaml") : name => file("${var.container_config_dir}/${name}") if name != "image_exceptions.yaml"
-  }
+  container_environment_config = module.platform_config.files
+  # The config the platform services and the EKS workloads read, so the management plane validates
+  # a tenant bundle against the image policy and registries the workers enforce.
+  platform_environment_config = merge(local.container_environment_config, local.registry_environment_config, local.image_environment_config, local.slack_shared_app_environment_config)
 
-  reader_sets = [var.secret_readers, local.temporal_secret_readers, module.container_services.secret_readers, local.eks_secret_readers, local.tenant_secret_readers, local.tenant_platform_secret_readers, local.off_hours_secret_readers]
+  reader_sets = [var.secret_readers, local.temporal_secret_readers, module.container_services.secret_readers, local.eks_secret_readers, local.off_hours_secret_readers]
   secret_readers = {
     for key in distinct(flatten([for readers in local.reader_sets : keys(readers)])) :
     key => distinct(flatten([for readers in local.reader_sets : try(readers[key], [])]))
@@ -29,15 +30,10 @@ locals {
   }
 }
 
-resource "terraform_data" "container_config_guard" {
-  count = var.container_config_dir != "" ? 1 : 0
+module "platform_config" {
+  source = "../../platform-config"
 
-  lifecycle {
-    precondition {
-      condition     = !contains(fileset(var.container_config_dir, "*"), "image_exceptions.yaml")
-      error_message = "container_config_dir holds image_exceptions.yaml. Platform finding exceptions belong in platform/image_exceptions.yaml in the tenant config bucket, added through the image-exception workflow, and tenant exceptions belong in each tenant's config bundle. Remove the file from container_config_dir."
-    }
-  }
+  directory = var.container_config_dir
 }
 
 module "container_services" {
@@ -45,16 +41,18 @@ module "container_services" {
 
   create_container_services = var.create_container_services
   name_prefix               = var.name_prefix
-  tenant_workspaces         = keys(local.tenants)
+  kms_key_arn               = try(aws_kms_key.platform_images[0].arn, "")
+  create_repository_keys    = !local.platform_image_key
+  image_push_principal_arns = var.image_push_admin_arns == null ? null : concat([for name in module.github_image_publisher.push_role_names : "arn:${data.aws_partition.current.partition}:iam::${data.aws_caller_identity.current.account_id}:role/${name}"], var.image_push_admin_arns)
+  collector_token_issuers   = concat(local.eks_enabled ? [module.eks_cluster.oidc_issuer_url] : [], [local.outbound_identity_issuer])
   tenant_config_bucket_arn  = module.tenant_config_store.bucket_arn == null ? "" : module.tenant_config_store.bucket_arn
   tenant_config_kms_key_arn = module.tenant_config_store.kms_key_arn == null ? "" : module.tenant_config_store.kms_key_arn
-  repo_intelligence_tokens = {
-    for name, tenant in local.tenant_records : name => {
-      secret_arn  = tenant.repo_intelligence_token_arn
-      kms_key_arn = tenant.kms_key_arn
-    }
+  platform_settings         = merge(var.container_platform_settings, local.alert_email_settings)
+  evidence_store = module.evidence_store.bucket_id == null ? null : {
+    bucket         = module.evidence_store.bucket_id
+    retention_days = var.evidence_retention_days
+    kms_key_arn    = var.kms_key_arn
   }
-  platform_settings = var.container_platform_settings
 
   vpc_id                       = local.vpc_id
   application_subnet_ids       = local.subnet_ids
@@ -69,8 +67,7 @@ module "container_services" {
   cluster_arn             = module.ecs_cluster.cluster_arn
   platform_image          = var.container_platform_image
   repo_intelligence_image = var.container_repo_intelligence_image
-  environment             = var.container_environment
-  environment_config      = local.container_environment_config
+  environment_config      = local.platform_environment_config
   platform_ca_pem         = var.container_platform_ca_file == "" ? "" : file(var.container_platform_ca_file)
   service_counts          = var.container_service_counts
   use_fips_endpoints      = var.container_use_fips_endpoints
@@ -85,7 +82,6 @@ module "container_services" {
 
   temporal = local.temporal_deployed ? {
     endpoint                 = module.temporal_control_plane.endpoint
-    namespace                = module.temporal_control_plane.namespace
     server_name              = module.temporal_control_plane.frontend_server_name
     ca_secret_arn            = module.temporal_control_plane.client_ca_secret_arn
     ca_kms_key_arn           = module.temporal_control_plane.tls_kms_key_arn
@@ -127,9 +123,13 @@ module "container_services" {
   workspace_client_security_group_ids  = local.eks_enabled ? [module.eks_cluster.cluster_security_group_id] : []
   secret_recovery_window_days          = var.secret_recovery_window_days
 
-  bedrock_invoke_policy_arns = [module.bedrock_iam.invoke_policy_arn]
-  enable_execute_command     = var.container_enable_execute_command
-  exec_task_policy_arn       = module.ecs_cluster.exec_task_policy_arn
+  tenant_admin = local.tenant_admin
+  service_environment = local.tenant_admin_enabled ? {
+    tenant-admin = merge(local.eks_image_settings, { TENANT_UPLOAD_QUEUE_URL = coalesce(module.tenant_config_store.upload_queue_url, "") })
+  } : {}
+
+  enable_execute_command = var.container_enable_execute_command
+  exec_task_policy_arn   = module.ecs_cluster.exec_task_policy_arn
 
   tags = var.tags
 }

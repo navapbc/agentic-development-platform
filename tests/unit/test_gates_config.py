@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
+import yaml
 from services.integration.credentials import ConfigError
 from services.orchestration.gates.config import (
     SHIPPED_BUNDLES,
@@ -98,6 +101,17 @@ def test_pause_for_human_on_block_parses():
     )
 
     assert config.gate("code-review").on_block == PAUSE_FOR_HUMAN
+
+
+def test_a_tenant_created_from_the_template_pauses_for_a_person_on_a_security_block():
+    template = (
+        Path(__file__).resolve().parents[2]
+        / "config/local/tenants/tenant.example/gates.yaml.example"
+    )
+
+    config = parse_gates_config(yaml.safe_load(template.read_text()))
+
+    assert config.gate("security-review").on_block == PAUSE_FOR_HUMAN
 
 
 def test_invalid_on_block_fails_closed():

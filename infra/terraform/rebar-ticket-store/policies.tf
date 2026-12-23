@@ -1,41 +1,81 @@
 locals {
   s3_via_service = "s3.${local.region}.amazonaws.com"
-  bucket_context = [local.bucket_arn, "${local.bucket_arn}/*"]
 
+  # The key administrators keep every administrative action and none that encrypts or decrypts.
+  # kms:CreateGrant is left out because a grant would let a principal decrypt.
+  key_administration_actions = [
+    "kms:CancelKeyDeletion",
+    "kms:CreateAlias",
+    "kms:DeleteAlias",
+    "kms:DescribeKey",
+    "kms:DisableKey",
+    "kms:DisableKeyRotation",
+    "kms:EnableKey",
+    "kms:EnableKeyRotation",
+    "kms:GetKeyPolicy",
+    "kms:GetKeyRotationStatus",
+    "kms:ListAliases",
+    "kms:ListGrants",
+    "kms:ListKeyPolicies",
+    "kms:ListKeyRotations",
+    "kms:ListResourceTags",
+    "kms:PutKeyPolicy",
+    "kms:RevokeGrant",
+    "kms:RotateKeyOnDemand",
+    "kms:ScheduleKeyDeletion",
+    "kms:TagResource",
+    "kms:UntagResource",
+    "kms:UpdateAlias",
+    "kms:UpdateKeyDescription",
+  ]
+
+  ticket_role_conditions = {
+    "kms:CallerAccount"                      = local.account_id
+    "kms:ViaService"                         = local.s3_via_service
+    "aws:PrincipalTag/${local.role_tag_key}" = local.ticket_role_class
+  }
+
+  # Without a Bucket Key, S3 passes each object's ARN as the encryption context, so a tenant role
+  # decrypts and encrypts only the objects under tenants/<its tenant tag>/.
   key_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
       {
-        Sid       = "EnableAccountKeyAdministration"
+        Sid       = "AdministerTheKey"
         Effect    = "Allow"
         Principal = { AWS = "arn:${local.partition}:iam::${local.account_id}:root" }
-        Action    = "kms:*"
+        Action    = local.key_administration_actions
         Resource  = "*"
       },
       {
-        Sid       = "DecryptThroughTheBucket"
+        Sid       = "DecryptTheOwnTenantFolder"
         Effect    = "Allow"
-        Principal = { AWS = local.object_readers }
+        Principal = { AWS = "*" }
         Action    = "kms:Decrypt"
         Resource  = "*"
         Condition = {
-          StringEquals = { "kms:ViaService" = local.s3_via_service }
-          StringLike   = { "kms:EncryptionContext:aws:s3:arn" = local.bucket_context }
+          StringEquals = local.ticket_role_conditions
+          ArnLike      = { "aws:PrincipalArn" = local.ticket_readers }
+          StringLike   = { "kms:EncryptionContext:aws:s3:arn" = local.own_tenant_objects }
         }
       },
       {
-        Sid       = "EncryptThroughTheBucket"
+        Sid       = "EncryptTheOwnTenantFolder"
         Effect    = "Allow"
-        Principal = { AWS = local.object_writers }
+        Principal = { AWS = "*" }
         Action    = "kms:GenerateDataKey"
         Resource  = "*"
         Condition = {
-          StringEquals = { "kms:ViaService" = local.s3_via_service }
-          StringLike   = { "kms:EncryptionContext:aws:s3:arn" = local.bucket_context }
+          StringEquals = local.ticket_role_conditions
+          ArnLike      = { "aws:PrincipalArn" = local.ticket_writers }
+          StringLike   = { "kms:EncryptionContext:aws:s3:arn" = local.own_tenant_objects }
         }
       },
     ]
   })
+
+  object_reads  = ["s3:GetObject*", "s3:RestoreObject", "s3:ListMultipartUploadParts"]
+  object_writes = ["s3:PutObject*", "s3:AbortMultipartUpload"]
 
   bucket_policy = jsonencode({
     Version = "2012-10-17"
@@ -56,34 +96,57 @@ locals {
         Resource  = [local.bucket_arn, "${local.bucket_arn}/*"]
         Condition = { NumericLessThan = { "s3:TlsVersion" = "1.2" } }
       },
-      # Bucket-level actions stay with IAM. HeadBucket is authorized as s3:ListBucket, and the AWS
-      # provider reads a denied HeadBucket as a deleted bucket and plans a replacement, which orphans
-      # the store. Listing reveals only ref names and bundle hashes.
+      # Administrators and the management plane list the bucket and delete tenant folders, and
+      # read no object.
       {
-        Sid       = "DenyObjectAccessOutsideTheStoreRoles"
+        Sid       = "DenyObjectReadsOutsideTheTicketRoles"
         Effect    = "Deny"
         Principal = "*"
-        Action = [
-          "s3:GetObject*",
-          "s3:PutObject*",
-          "s3:DeleteObject*",
-          "s3:RestoreObject",
-          "s3:ListMultipartUploadParts",
-          "s3:AbortMultipartUpload",
-        ]
+        Action    = local.object_reads
         Resource  = "${local.bucket_arn}/*"
-        Condition = { ArnNotLike = { "aws:PrincipalArn" = local.object_readers } }
+        Condition = { ArnNotLike = { "aws:PrincipalArn" = local.ticket_readers } }
       },
       {
-        Sid       = "DenyWritesByTheReader"
+        Sid       = "DenyObjectWritesOutsideTheTicketWriters"
         Effect    = "Deny"
         Principal = "*"
-        Action    = ["s3:PutObject*", "s3:DeleteObject*", "s3:AbortMultipartUpload"]
+        Action    = local.object_writes
         Resource  = "${local.bucket_arn}/*"
-        Condition = { ArnLike = { "aws:PrincipalArn" = local.reader_role_arn } }
+        Condition = { ArnNotLike = { "aws:PrincipalArn" = local.ticket_writers } }
+      },
+      {
+        Sid       = "DenyDeletesByTheReaders"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:DeleteObject*"
+        Resource  = "${local.bucket_arn}/*"
+        Condition = { ArnLike = { "aws:PrincipalArn" = "${local.tenant_roles}-tickets-reader" } }
+      },
+      # A listing without a prefix, HeadBucket among them, is denied to tenant roles as well.
+      {
+        Sid       = "DenyTenantListingsOutsideTheOwnFolder"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = ["s3:ListBucket", "s3:ListBucketVersions"]
+        Resource  = local.bucket_arn
+        Condition = {
+          ArnLike       = { "aws:PrincipalArn" = local.tenant_roles }
+          StringNotLike = { "s3:prefix" = local.own_tenant_folder }
+        }
+      },
+      # s3:ListBucketMultipartUploads takes no s3:prefix condition and lists the uploads of every
+      # folder, so tenant roles are denied it outright.
+      {
+        Sid       = "DenyTenantMultipartUploadListings"
+        Effect    = "Deny"
+        Principal = "*"
+        Action    = "s3:ListBucketMultipartUploads"
+        Resource  = local.bucket_arn
+        Condition = { ArnLike = { "aws:PrincipalArn" = local.tenant_roles } }
       },
       # An IfExists operator matches when the header is absent, so each deny pairs a Null check
-      # with the comparison to deny only a request that names another encryption.
+      # with the comparison to deny only a request that names another encryption. The helper
+      # sends no encryption header, so the bucket default applies.
       {
         Sid       = "DenyEncryptionOtherThanKms"
         Effect    = "Deny"
@@ -105,94 +168,6 @@ locals {
           Null            = { "s3:x-amz-server-side-encryption-aws-kms-key-id" = "false" }
           StringNotEquals = { "s3:x-amz-server-side-encryption-aws-kms-key-id" = local.kms_key_arn }
         }
-      },
-    ]
-  })
-
-  assume_statements = concat(
-    length(var.trusted_principals) == 0 ? [] : [{
-      Effect    = "Allow"
-      Principal = { AWS = var.trusted_principals }
-      Action    = "sts:AssumeRole"
-    }],
-    length(var.trusted_principals_by_condition) == 0 ? [] : [{
-      Sid       = "TrustedPrincipalsByCondition"
-      Effect    = "Allow"
-      Principal = { AWS = "arn:${local.partition}:iam::${local.account_id}:root" }
-      Action    = "sts:AssumeRole"
-      Condition = { ArnEquals = { "aws:PrincipalArn" = var.trusted_principals_by_condition } }
-    }],
-  )
-
-  oidc_enabled       = var.writer_github_oidc_trust != null
-  oidc_provider_arn  = try(var.writer_github_oidc_trust.provider_arn, "")
-  oidc_subjects      = try(var.writer_github_oidc_trust.subjects, [])
-  oidc_workflow_refs = try(var.writer_github_oidc_trust.job_workflow_refs, [])
-  oidc_audience      = try(var.writer_github_oidc_trust.audience, "")
-  oidc_issuer_host   = try(regex("^arn:[^:]+:iam::[0-9]+:oidc-provider/(.+)$", local.oidc_provider_arn)[0], "")
-
-  writer_oidc_statements = local.oidc_enabled ? [
-    {
-      Sid       = "ReconcileBridgeWorkflow"
-      Effect    = "Allow"
-      Principal = { Federated = local.oidc_provider_arn }
-      Action    = "sts:AssumeRoleWithWebIdentity"
-      Condition = {
-        StringEquals = merge(
-          {
-            "${local.oidc_issuer_host}:aud" = local.oidc_audience
-            "${local.oidc_issuer_host}:sub" = local.oidc_subjects
-          },
-          length(local.oidc_workflow_refs) == 0 ? {} : {
-            "${local.oidc_issuer_host}:job_workflow_ref" = local.oidc_workflow_refs
-          },
-        )
-      }
-    },
-  ] : []
-
-  assume_policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = local.assume_statements
-  })
-
-  writer_assume_policy = jsonencode({
-    Version   = "2012-10-17"
-    Statement = concat(local.assume_statements, local.writer_oidc_statements)
-  })
-
-  list_store_prefix = {
-    Sid       = "ListTheStorePrefix"
-    Effect    = "Allow"
-    Action    = "s3:ListBucket"
-    Resource  = local.bucket_arn
-    Condition = { StringLike = { "s3:prefix" = [var.prefix, "${var.prefix}/*"] } }
-  }
-
-  reader_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      local.list_store_prefix,
-      { Sid = "ReadTheStore", Effect = "Allow", Action = "s3:GetObject", Resource = local.objects_arn },
-      { Sid = "DecryptTheStore", Effect = "Allow", Action = "kms:Decrypt", Resource = local.kms_key_arn },
-    ]
-  })
-
-  writer_policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      local.list_store_prefix,
-      {
-        Sid      = "ReadAndWriteTheStore"
-        Effect   = "Allow"
-        Action   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
-        Resource = local.objects_arn
-      },
-      {
-        Sid      = "EncryptAndDecryptTheStore"
-        Effect   = "Allow"
-        Action   = ["kms:Decrypt", "kms:GenerateDataKey"]
-        Resource = local.kms_key_arn
       },
     ]
   })

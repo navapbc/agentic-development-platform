@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 
 import pytest
-from adapters.interfaces.security_scanner import ScannerUnavailableError, ScanTarget
+from adapters.interfaces.security_scanner import (
+    SUBPROCESS_IMAGE,
+    ScannerUnavailableError,
+    ScanTarget,
+)
 from adapters.real.security_scanner import (
     RealSemgrepScanner,
     ScannerError,
@@ -14,6 +18,7 @@ from adapters.real.security_scanner import (
 from services.orchestration.gates.pod_runner import PodEngineError
 from services.orchestration.gates.scanner_pod import (
     IMAGE_PULL_EXIT,
+    INPUT_PREPARE_EXIT,
     SCRATCH_FILE_EXIT,
     PodCommandRunner,
     remap_paths,
@@ -46,7 +51,7 @@ class FakePodOps:
     async def copy_out(self, pod, namespace, source_dir, dest_dir, manifest_path):
         return None
 
-    async def exec_capture(self, pod, namespace, script):
+    async def exec_capture(self, pod, namespace, script, outputs=()):
         self.script = script
         return self._exit_code, self._stdout, ""
 
@@ -61,6 +66,13 @@ async def test_subprocess_runner_names_the_missing_binary_and_the_pod_alternativ
     message = str(excinfo.value)
     assert "definitely-not-installed is not installed" in message
     assert "scanner_execution" in message
+
+
+def test_a_scanner_error_keeps_the_end_of_stderr_where_the_tool_reports():
+    pull = "Copying blob sha256:" + "a" * 64 + "\n"
+    error = ScannerError("trivy", 1, pull * 20 + "FATAL failed to download vulnerability DB")
+
+    assert str(error).endswith("FATAL failed to download vulnerability DB")
 
 
 def test_scanner_arguments_point_at_the_workspace_mount_not_the_worker_path():
@@ -95,6 +107,12 @@ def test_scan_script_isolates_the_tool_document_from_build_output():
     assert '> "$out"' in script
     assert script.index('cat "$out"') > script.index("buildah run")
     assert script.rstrip().endswith("exit $rc")
+
+
+def test_a_non_root_scanner_can_read_the_copied_workspace_and_inputs():
+    script = scan_script("semgrep@sha256:1", ["semgrep", "scan", "/workspace"], inputs=("/db",))
+
+    assert script.index("chmod -R a+rX /workspace /db\n") < script.index("buildah run")
 
 
 def test_scan_script_pulls_without_tls_verification_only_when_told_to():
@@ -259,10 +277,10 @@ class _FailingPodOps(FakePodOps):
             raise PodEngineError("pod never became ready")
         return None
 
-    async def exec_capture(self, pod, namespace, script):
+    async def exec_capture(self, pod, namespace, script, outputs=()):
         if self._failing_step == "exec_capture":
             raise PodEngineError("kubectl exec lost the connection")
-        return await super().exec_capture(pod, namespace, script)
+        return await super().exec_capture(pod, namespace, script, outputs)
 
 
 @pytest.mark.parametrize("failing_step", ["create", "wait_ready", "exec_capture"])
@@ -337,11 +355,14 @@ class _Settings:
         self.trivy_image = "docker.io/aquasec/trivy:0.74.0"
         self.gate_engine_namespace = "gates"
         self.gate_engine_builder_image = "quay.io/buildah/stable:v1.38.0"
-        self.gate_engine_privileged = True
         self.sandbox_node_pool = ""
         self.gate_registry_tls_verify = False
         self.semgrep_binary = "semgrep"
+        self.semgrep_config = ""
         self.trivy_binary = "trivy"
+        self.execution_workspace_root = "/tenants/acme/workspaces"
+        self.openhands_in_cluster = True
+        self.tenant = "acme"
 
 
 @pytest.mark.parametrize("scanner", ["semgrep", "trivy"])
@@ -353,6 +374,7 @@ def test_subprocess_is_the_default_backend_and_carries_no_pod_runner(scanner):
     built = _scanner_backend(scanner, factory.from_settings, _Settings("subprocess"))
 
     assert not isinstance(built._runner, PodCommandRunner)
+    assert built.image_reference == SUBPROCESS_IMAGE
 
 
 @pytest.mark.parametrize(
@@ -370,8 +392,8 @@ def test_pod_mode_wires_the_scanner_to_its_own_pinned_image(scanner, image):
     assert isinstance(built._runner, PodCommandRunner)
     assert built._runner._image == image
     assert built._runner._scanner == scanner
-    assert built._runner._privileged is True
     assert built._runner._tls_verify is False
+    assert built.image_reference == image
 
 
 def test_an_unrecognised_scanner_execution_mode_is_rejected_rather_than_silently_subprocess():
@@ -436,6 +458,74 @@ async def test_a_trivy_scan_through_the_pod_parses_into_findings():
     assert "trivy fs" in ops.script
 
 
+class _Database:
+    def __init__(self, failure: Exception | None = None) -> None:
+        self._failure = failure
+
+    async def directories(self):
+        if self._failure is not None:
+            raise self._failure
+        return {"/trivy-cache": "/tenants/acme/workspaces/.trivy-db/sha256-abc"}
+
+    def prepare(self) -> str:
+        return "unpack-the-layer"
+
+
+async def test_a_trivy_scan_with_a_delivered_database_reads_it_offline_in_the_pod():
+    from adapters.interfaces.security_scanner import ScanTarget
+    from adapters.real.security_scanner import RealTrivyScanner
+
+    ops = FakePodOps(exit_code=0, stdout=json.dumps({"Results": []}))
+    runner = PodCommandRunner(
+        "docker.io/aquasec/trivy:0.74.0", scanner="trivy", ops=ops, inputs=_Database()
+    )
+    scanner = RealTrivyScanner(runner=runner, cache_dir="/trivy-cache")
+
+    await scanner.scan(ScanTarget(repo="org/app", ref="HEAD", repo_root="/checkout"))
+
+    assert ("/tenants/acme/workspaces/.trivy-db/sha256-abc", "/trivy-cache") in ops.copied_in
+    assert ops.script.index("unpack-the-layer") < ops.script.index("buildah from")
+    assert "-v /trivy-cache:/trivy-cache" in ops.script
+    for flag in ("--cache-dir /trivy-cache", "--skip-db-update", "--offline-scan"):
+        assert flag in ops.script
+
+
+@pytest.mark.parametrize(
+    ("database", "exit_code"),
+    [(_Database(RuntimeError("manifest answered 404")), 0), (_Database(), INPUT_PREPARE_EXIT)],
+)
+async def test_a_database_that_cannot_be_delivered_is_unavailability_not_a_finding(
+    database, exit_code
+):
+    ops = FakePodOps(exit_code=exit_code)
+    runner = PodCommandRunner(
+        "docker.io/aquasec/trivy:0.74.0", scanner="trivy", ops=ops, inputs=database
+    )
+
+    with pytest.raises(ScannerUnavailableError, match="could not prepare its inputs"):
+        await runner(["trivy", "fs", "/checkout"], "/checkout")
+
+
+def test_pod_mode_delivers_the_trivy_database_when_ecr_public_has_a_mirror(monkeypatch):
+    from adapters.real.security_scanner import RealTrivyScanner
+    from services.orchestration.gates import trivy_db
+    from services.orchestration.gates.builtin import _scanner_backend
+    from services.orchestration.gates.registry_mirrors import RegistryConfig
+
+    mirror = RegistryConfig(
+        mode="aws",
+        mirrors={"public.ecr.aws": "123456789012.dkr.ecr.us-east-1.amazonaws.com/p-ecr-public"},
+    )
+    monkeypatch.setattr(trivy_db.registry_mirrors, "current", lambda: mirror)
+
+    built = _scanner_backend("trivy", RealTrivyScanner.from_settings, _Settings("pod"))
+
+    assert built._cache_dir == trivy_db.POD_DIR
+    database = built._runner._inputs
+    assert isinstance(database, trivy_db.TrivyDatabase)
+    assert database._repository == "p-ecr-public/aquasecurity/trivy-db"
+
+
 async def test_a_scanner_that_exits_clean_without_a_document_is_unavailable_not_a_clean_scan():
     """An empty document would otherwise parse to zero findings and pass the gate."""
     ops = FakePodOps(exit_code=0, stdout="   \n")
@@ -446,3 +536,66 @@ async def test_a_scanner_that_exits_clean_without_a_document_is_unavailable_not_
 
     assert "no output" in str(raised.value)
     assert ops.deleted, "the pod must be torn down"
+
+
+async def test_a_scanner_image_that_fails_verification_is_refused():
+    from services.orchestration.gates.image_admission import VERIFY_FAILED_EXIT, ImageRefusedError
+
+    ops = FakePodOps(exit_code=VERIFY_FAILED_EXIT, stdout="")
+    runner = PodCommandRunner("docker.io/semgrep/semgrep:1.2.3", scanner="semgrep", ops=ops)
+
+    with pytest.raises(ImageRefusedError, match="did not verify"):
+        await runner(["semgrep", "scan", "/checkout"], "/checkout")
+
+    assert VERIFY_FAILED_EXIT not in range(0, 14), "semgrep defines 0-13 and trivy emits 0-2"
+    assert ops.deleted
+
+
+async def test_a_scanner_image_whose_verification_could_not_run_is_retried():
+    from services.orchestration.gates.image_admission import VERIFY_UNAVAILABLE_EXIT
+
+    ops = FakePodOps(exit_code=VERIFY_UNAVAILABLE_EXIT, stdout="")
+    runner = PodCommandRunner("docker.io/semgrep/semgrep:1.2.3", scanner="semgrep", ops=ops)
+
+    with pytest.raises(ScannerUnavailableError, match="could not verify"):
+        await runner(["semgrep", "scan", "/checkout"], "/checkout")
+
+    assert VERIFY_UNAVAILABLE_EXIT not in range(0, 14), "semgrep defines 0-13 and trivy emits 0-2"
+
+
+def test_a_verified_scanner_image_still_writes_its_document_to_stdout(tmp_path):
+    """The image verification runs in the scan script's own shell, so it must leave the
+    script's scratch file name alone."""
+    import os
+    import subprocess
+
+    from services.orchestration.gates import image_admission
+    from services.orchestration.gates.registry_auth import RegistrySetup
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stubs = {
+        "notation": "echo 'Successfully verified signature for ecr.example/s@sha256:1'\n",
+        "buildah": 'if [ "$1" = from ]; then echo ctr; else echo \'{"Results": []}\'; fi\n',
+    }
+    for name, body in stubs.items():
+        stub = bin_dir / name
+        stub.write_text(f"#!/bin/sh\n{body}")
+        stub.chmod(0o755)
+    verify = image_admission._VERIFY_FUNCTION + image_admission._verify_lines(
+        "", ["scanner@sha256:1"], "refused", "unavailable"
+    )
+    script = scan_script(
+        "scanner@sha256:1", ["trivy", "fs", "/workspace"], RegistrySetup(verify=verify)
+    )
+
+    result = subprocess.run(
+        ["sh", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        check=False,
+    )
+
+    assert (result.returncode, json.loads(result.stdout)) == (0, {"Results": []}), result.stderr

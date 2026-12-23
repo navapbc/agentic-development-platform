@@ -1,0 +1,2 @@
+# Every orjson release carries unfixed advisories, so meteorjson[orjson] serves its imports.
+orjson

@@ -13,6 +13,8 @@ locals {
 
   cluster_arn    = "arn:${local.partition}:eks:${local.region}:${local.account_id}:cluster/${local.cluster_name}"
   log_group_name = "/aws/eks/${local.cluster_name}/cluster"
+
+  token_reviewers_group = "agentic-dev-platform:token-reviewers"
 }
 
 resource "aws_cloudwatch_log_group" "cluster" {
@@ -123,4 +125,44 @@ resource "aws_eks_access_policy_association" "admin" {
   access_scope {
     type = "cluster"
   }
+}
+
+# A token reviewer, such as the Temporal server's task role, joins only the token reviewers group,
+# which deploy/kubernetes/token-reviewers.yaml binds to a ClusterRole that may only create
+# tokenreviews.
+resource "aws_eks_access_entry" "token_reviewer" {
+  for_each = local.enabled ? var.token_reviewers : {}
+
+  cluster_name      = aws_eks_cluster.this[0].name
+  principal_arn     = each.value.principal_arn
+  type              = "STANDARD"
+  kubernetes_groups = [local.token_reviewers_group]
+
+  tags = var.tags
+}
+
+resource "aws_vpc_security_group_ingress_rule" "token_reviewer" {
+  for_each = local.enabled ? var.token_reviewers : {}
+
+  security_group_id            = aws_eks_cluster.this[0].vpc_config[0].cluster_security_group_id
+  referenced_security_group_id = each.value.security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+  description                  = "Kubernetes API from the ${each.key} token reviewer"
+
+  tags = var.tags
+}
+
+resource "aws_vpc_security_group_egress_rule" "token_reviewer" {
+  for_each = local.enabled ? var.token_reviewers : {}
+
+  security_group_id            = each.value.security_group_id
+  referenced_security_group_id = aws_eks_cluster.this[0].vpc_config[0].cluster_security_group_id
+  ip_protocol                  = "tcp"
+  from_port                    = 443
+  to_port                      = 443
+  description                  = "Kubernetes API of ${local.cluster_name} for TokenReview"
+
+  tags = var.tags
 }

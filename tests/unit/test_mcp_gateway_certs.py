@@ -106,9 +106,7 @@ def test_import_never_targets_the_webhook_certificate(tmp_path, eks) -> None:
     directory = _issued(tmp_path)
     acm = _FakeAcm()
 
-    arn, replaced = mcp_gateway_certs.import_certificate(
-        directory, {**eks, "mcp_gateway_hosts": HOSTS}, acm
-    )
+    arn, replaced = mcp_gateway_certs.import_certificate(directory, eks, acm, HOSTS.values())
 
     assert (arn, replaced) == ("arn:aws:acm:us-east-1:1:new", False)
     [request] = acm.requests
@@ -122,10 +120,9 @@ def test_a_reimport_goes_to_the_tracked_gateway_arn_with_the_ca_as_its_chain(tmp
     eks = {
         "webhook_certificate_arn": WEBHOOK_ARN,
         "mcp_gateway_certificate_arn": GATEWAY_ARN,
-        "mcp_gateway_hosts": HOSTS,
     }
 
-    arn, replaced = mcp_gateway_certs.import_certificate(directory, eks, acm)
+    arn, replaced = mcp_gateway_certs.import_certificate(directory, eks, acm, HOSTS.values())
 
     assert (arn, replaced) == (GATEWAY_ARN, True)
     [request] = acm.requests
@@ -140,7 +137,7 @@ def test_import_refuses_a_certificate_that_misses_a_tenant_host(tmp_path) -> Non
     acm = _FakeAcm()
 
     with pytest.raises(CertificateError, match=f"mcp-alpha.{DOMAIN}, mcp-beta.{DOMAIN}"):
-        mcp_gateway_certs.import_certificate(directory, {"mcp_gateway_hosts": HOSTS}, acm)
+        mcp_gateway_certs.import_certificate(directory, {}, acm, HOSTS.values())
     assert acm.requests == []
 
 

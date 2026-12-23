@@ -271,6 +271,22 @@ def test_local_and_unindexed_repositories_are_not_touched(
     assert [entry.name for entry in local.iterdir()] == ["marker.txt"]
 
 
+def test_a_ci_only_repository_is_never_cloned(remote: Remote, root: Path) -> None:
+    registry = _registry(
+        {
+            "web": {"backend": "github", "index": True},
+            "platform": {"ci_only": True, "owner": "navapbc"},
+        },
+        root,
+    )
+
+    report = _sync(registry, root, {"web": remote.url, "platform": remote.url})
+
+    assert set(report.failed) == set()
+    assert not (root / "platform").exists()
+    assert (root / "web").is_dir()
+
+
 def test_one_failing_repository_leaves_the_others_synced(remote: Remote, root: Path) -> None:
     registry = _registry(
         {

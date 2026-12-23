@@ -104,14 +104,12 @@ class JiraCloudClient:
                 return comments
 
     def add_comment(self, remote_id: str, body: str, /) -> dict[str, Any]:
-        from rebar.reconciler.adapters.jira.rich_text_codec import AdfCodec
-        from rebar.reconciler.adapters.jira_family.rich_text import cutover_clients
-        from rebar.reconciler.outbound_comments import fit_preserving_marker
+        from services.integration.jira.markdown_adf import comment_to_adf
 
-        codec = AdfCodec(rich="cloud" in cutover_clients())
-        document = codec.to_wire(fit_preserving_marker(body, codec.fit_outbound))
         return self._request(
-            "POST", f"/rest/api/3/issue/{remote_id}/comment", json={"body": document}
+            "POST",
+            f"/rest/api/3/issue/{remote_id}/comment",
+            json={"body": comment_to_adf(body)},
         )
 
     def transition_issue_by_name(self, remote_id: str, target_status: str, /) -> None:
@@ -224,11 +222,11 @@ class JiraCloudClient:
         return issues[start_at:end]
 
     def _search_pages(self, jql: str) -> Iterator[dict[str, Any]]:
-        token = ""
+        cursor = ""
         while True:
             body: dict[str, Any] = {"jql": jql, "maxResults": 100, "fields": list(SEARCH_FIELDS)}
-            if token:
-                body["nextPageToken"] = token
+            if cursor:
+                body["nextPageToken"] = cursor
             page = self._request("POST", "/rest/api/3/search/jql", json=body)
             issues = page.get("issues")
             if not isinstance(issues, list) or any(
@@ -236,6 +234,6 @@ class JiraCloudClient:
             ):
                 raise JiraCloudError("Jira Cloud returned a malformed search page")
             yield from issues
-            token = str(page.get("nextPageToken") or "")
-            if page.get("isLast", not token) or not token:
+            cursor = str(page.get("nextPageToken") or "")
+            if page.get("isLast", not cursor) or not cursor:
                 return

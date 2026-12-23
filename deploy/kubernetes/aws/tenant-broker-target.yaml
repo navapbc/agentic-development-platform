@@ -1,0 +1,17 @@
+# Registers the tenant broker's pods in the target group of the broker's internal load balancer,
+# which the container-services module creates and its tenant_broker_target_group_arn output names.
+# The module manages the security group rules, so the controller manages none.
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: tenant-broker
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: tenant-broker
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  serviceRef:
+    name: tenant-broker
+    port: 8170
+  targetGroupARN: arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/agentic-platform-tenant-broker/0000000000000000
+  targetType: ip

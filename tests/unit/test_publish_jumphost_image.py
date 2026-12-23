@@ -10,11 +10,13 @@ from datetime import date
 from pathlib import Path
 
 import pytest
+from scripts import al2023_base, image_signing, publish_platform_images
 from scripts import publish_jumphost_image as jumphost
-from scripts import publish_platform_images
 from scripts.al2023_base import Base
+from scripts.docker_api import Completed
 from scripts.image_scan import ImageScanner
 from services.integration.image_policy import FindingException
+from tests.unit._docker_client_fake import FakeDocker
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = "111111111111.dkr.ecr.us-east-1.amazonaws.com"
@@ -75,27 +77,45 @@ class _Session:
 
 
 class _Docker:
-    """Answer the docker commands a publish runs, holding a pushed image in the fake registry."""
+    """Answer the docker commands and daemon calls a publish makes, pushing to the fake registry."""
 
     def __init__(self, ecr: _FakeEcr, blocking_cis_rules: str = "", signed: tuple = ()) -> None:
         self.ecr = ecr
         self.blocking_cis_rules = blocking_cis_rules
         self.signed = signed
         self.commands: list[list[str]] = []
+        self.daemon = FakeDocker(
+            self.commands,
+            inspect=lambda image: {"Id": LOCAL_DIGEST, "Config": {"Env": ["PATH=/usr/bin:/bin"]}},
+            on_push=self._push,
+            on_run=self._notation,
+        )
+        self.daemon.present = lambda image: (
+            not image.startswith(f"{REGISTRY}/") or self.daemon.built(image)
+        )
+
+    def _push(self, image: str) -> str:
+        repository, _, tag = image.removeprefix(f"{REGISTRY}/").partition(":")
+        self.ecr.pushed[(repository, tag)] = PUSHED_DIGEST
+        return PUSHED_DIGEST
+
+    def _notation(self, command, mounts=(), **_) -> Completed:
+        work = next((Path(m.source) for m in mounts if m.target == "/work"), None)
+        if work is not None:
+            (work / "sbom.json").write_text(json.dumps({"components": [1]}))
+            return Completed(0, "", "")
+        stdout = ""
+        if "inspect" in command:
+            profile_version = {"com.amazonaws.signer.signingProfileVersion": f"{PROFILE}/v1"}
+            signatures = (
+                [{"signedAttributes": profile_version}] if command[-1] in self.signed else []
+            )
+            stdout = json.dumps({"Signatures": signatures})
+        return Completed(0, stdout, "")
 
     def __call__(self, command, **_):
         self.commands.append(list(command))
-        stdout = ""
-        if command[:3] == ["docker", "image", "inspect"]:
-            stdout = '["PATH=/usr/bin:/bin"]' if "{{json .Config.Env}}" in command else LOCAL_DIGEST
-        elif command[:2] == ["docker", "push"]:
-            repository, _, tag = command[2].removeprefix(f"{REGISTRY}/").partition(":")
-            self.ecr.pushed[(repository, tag)] = PUSHED_DIGEST
-        elif "--entrypoint" in command and command[-2] == "list":
-            stdout = (
-                "└── application/vnd.cncf.notary.signature" if command[-1] in self.signed else ""
-            )
-        elif command[:2] == ["docker", "run"] and "--entrypoint" not in command:
+        if command[:2] == ["docker", "run"]:
             work = Path(command[command.index("--volume") + 1].split(":", 1)[0])
             (work / "sbom.json").write_text(json.dumps({"components": [1]}))
         elif command[:3] == ["docker", "buildx", "build"] and "--output" in command:
@@ -103,7 +123,7 @@ class _Docker:
             destination.mkdir(parents=True, exist_ok=True)
             (destination / "results.tsv").write_text("xccdf_rule_1\tpass\n")
             (destination / "blocking.tsv").write_text(self.blocking_cis_rules)
-        return subprocess.CompletedProcess(command, 0, stdout, "")
+        return subprocess.CompletedProcess(command, 0, "", "")
 
     def pushes(self) -> list[list[str]]:
         return [command for command in self.commands if command[:2] == ["docker", "push"]]
@@ -129,6 +149,7 @@ def _offline(monkeypatch) -> None:
 
 
 def _publish(
+    monkeypatch,
     tmp_path: Path,
     vulnerabilities=(),
     exceptions=(),
@@ -142,8 +163,9 @@ def _publish(
     if existing_digest:
         ecr.pushed[("agentic-platform/jumphost-base", "v1")] = existing_digest
     docker = _Docker(ecr, blocking_cis_rules, signed)
+    docker.daemon.install(monkeypatch, publish_platform_images, al2023_base, image_signing)
     session = _Session(_Inspector(list(vulnerabilities)))
-    scanner = ImageScanner(session, arch, exceptions=exceptions, run=docker)
+    scanner = ImageScanner(session, arch, exceptions=exceptions, run=docker, docker=docker.daemon)
     scanner._scanner = "inspector-sbomgen:1"
     name_prefix, spec = jumphost.image_spec(jumphost.DEFAULT_REPOSITORY)
     publisher = publish_platform_images.Publisher(
@@ -175,10 +197,13 @@ HIGH_FINDING = {"id": "CVE-2026-0001", "severity": "high"}
     ids=["high-finding", "critical-finding", "failed-cis-rule"],
 )
 def test_a_blocking_finding_or_a_failed_cis_rule_stops_the_push_and_the_signing(
-    tmp_path, capsys, vulnerabilities, blocking_cis_rules
+    monkeypatch, tmp_path, capsys, vulnerabilities, blocking_cis_rules
 ) -> None:
     status, docker = _publish(
-        tmp_path, vulnerabilities=vulnerabilities, blocking_cis_rules=blocking_cis_rules
+        monkeypatch,
+        tmp_path,
+        vulnerabilities=vulnerabilities,
+        blocking_cis_rules=blocking_cis_rules,
     )
 
     assert status == 1
@@ -187,8 +212,8 @@ def test_a_blocking_finding_or_a_failed_cis_rule_stops_the_push_and_the_signing(
     assert "not pushed" in capsys.readouterr().out
 
 
-def test_a_clean_image_is_pushed_signed_and_its_cis_results_kept(tmp_path) -> None:
-    status, docker = _publish(tmp_path)
+def test_a_clean_image_is_pushed_signed_and_its_cis_results_kept(monkeypatch, tmp_path) -> None:
+    status, docker = _publish(monkeypatch, tmp_path)
 
     assert status == 0
     build = next(command for command in docker.commands if "--load" in command)
@@ -198,8 +223,9 @@ def test_a_clean_image_is_pushed_signed_and_its_cis_results_kept(tmp_path) -> No
     assert docker.notation("sign") == [
         [
             "sign",
+            "--force-referrers-tag=false",
             "--plugin",
-            publish_platform_images.SIGNER_PLUGIN,
+            image_signing.SIGNER_PLUGIN,
             "--id",
             PROFILE,
             f"{IMAGE}@{PUSHED_DIGEST}",
@@ -211,9 +237,10 @@ def test_a_clean_image_is_pushed_signed_and_its_cis_results_kept(tmp_path) -> No
 
 @pytest.mark.parametrize("unsigned", [False, True], ids=["signing", "unsigned"])
 def test_an_existing_tag_without_a_signature_is_refused_unscanned(
-    tmp_path, capsys, unsigned
+    monkeypatch, tmp_path, capsys, unsigned
 ) -> None:
     status, docker = _publish(
+        monkeypatch,
         tmp_path,
         vulnerabilities=[{"id": "CVE-2026-0002", "severity": "critical"}],
         existing_digest=PUSHED_DIGEST,
@@ -227,22 +254,26 @@ def test_an_existing_tag_without_a_signature_is_refused_unscanned(
     assert "Publish under a new --tag" in capsys.readouterr().out
 
 
-def test_an_existing_signed_tag_is_accepted_without_signing_again(tmp_path, capsys) -> None:
+def test_an_existing_signed_tag_is_accepted_without_signing_again(
+    monkeypatch, tmp_path, capsys
+) -> None:
     reference = f"{IMAGE}@{PUSHED_DIGEST}"
 
-    status, docker = _publish(tmp_path, existing_digest=PUSHED_DIGEST, signed=(reference,))
+    status, docker = _publish(
+        monkeypatch, tmp_path, existing_digest=PUSHED_DIGEST, signed=(reference,)
+    )
 
     assert status == 0
     assert docker.pushes() == []
-    assert docker.notation("list") == [["list", reference]]
+    assert docker.notation("inspect") == [["inspect", "--output", "json", reference]]
     assert docker.notation("sign") == []
     output = capsys.readouterr().out
     assert f"{reference} is already pushed and signed" in output
     assert output.rstrip().endswith(reference)
 
 
-def test_the_signer_runs_the_builder_on_its_own_architecture(tmp_path) -> None:
-    status, docker = _publish(tmp_path, arch="amd64")
+def test_the_signer_runs_the_builder_on_its_own_architecture(monkeypatch, tmp_path) -> None:
+    status, docker = _publish(monkeypatch, tmp_path, arch="amd64")
 
     assert status == 0
     build = next(command for command in docker.commands if "--load" in command)
@@ -251,7 +282,9 @@ def test_the_signer_runs_the_builder_on_its_own_architecture(tmp_path) -> None:
     assert notation and {docker.platform(command) for command in notation} == {"linux/arm64"}
 
 
-def test_a_finding_the_image_exceptions_accept_does_not_stop_the_push(tmp_path) -> None:
+def test_a_finding_the_image_exceptions_accept_does_not_stop_the_push(
+    monkeypatch, tmp_path
+) -> None:
     accepted = FindingException(
         f"{REGISTRY}/agentic-platform/jumphost-base@{LOCAL_DIGEST}",
         HIGH_FINDING["id"],
@@ -259,7 +292,9 @@ def test_a_finding_the_image_exceptions_accept_does_not_stop_the_push(tmp_path) 
         date(2099, 1, 1),
     )
 
-    status, docker = _publish(tmp_path, vulnerabilities=[HIGH_FINDING], exceptions=[accepted])
+    status, docker = _publish(
+        monkeypatch, tmp_path, vulnerabilities=[HIGH_FINDING], exceptions=[accepted]
+    )
 
     assert status == 0
     assert docker.pushes() == [["docker", "push", IMAGE]]

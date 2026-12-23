@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from rebar.llm.providers import ProviderSession
 from scripts.config import Settings
 from services.review.llm import REVIEW_TIERS, review_llm_config
@@ -11,18 +12,17 @@ def _settings() -> Settings:
     return Settings(
         rebar_review_native=False,
         rebar_llm_base_url="http://litellm:4000",
-        rebar_llm_api_key="gateway-key",
         rebar_llm_model_provider="openai-chat",
         rebar_llm_max_tokens=8192,
     )
 
 
-def test_review_llm_config_targets_the_litellm_gateway():
-    cfg = review_llm_config("review-model", _settings())
+def test_review_llm_config_targets_the_litellm_gateway_with_the_runs_key():
+    cfg = review_llm_config("review-model", _settings(), api_key="sk-run-exec-1")
 
     assert cfg.runner == "pydantic_ai"
     assert cfg.base_url == "http://litellm:4000"
-    assert cfg.api_key == "gateway-key"
+    assert cfg.api_key == "sk-run-exec-1"
     assert cfg.model_provider == "openai-chat"
     assert cfg.model == "review-model"
     assert cfg.max_tokens == 8192
@@ -84,3 +84,16 @@ def test_review_llm_config_uses_native_bedrock_when_the_flag_is_set():
         assert cfg.base_url is None
         assert cfg.api_key is None
         assert cfg.max_tokens == 8192
+
+
+def test_a_tenant_process_reviews_through_the_gateway_and_refuses_native_bedrock():
+    proxied = Settings(
+        tenant="adp",
+        rebar_review_native=False,
+        rebar_llm_base_url="http://litellm:4000",
+    )
+    native = Settings(tenant="adp", rebar_review_native=True)
+
+    assert review_llm_config("review-model", proxied, api_key="sk-run").api_key == "sk-run"
+    with pytest.raises(ValueError, match="REBAR_REVIEW_NATIVE"):
+        review_llm_config("review-model", native, api_key="sk-run")

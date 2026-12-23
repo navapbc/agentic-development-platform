@@ -8,9 +8,11 @@ locals {
   image_catalog_repositories = [
     "semgrep",
     "trivy",
+    "osv-scanner",
     "gate-engine-security-policy",
     "gate-engine-test-policy",
     "openhands-agent-server",
+    "tls-sidecar",
     "agent-server-jvm",
     "agent-server-go",
     "checks-python",
@@ -23,7 +25,7 @@ locals {
   image_caches  = [for name in keys(local.registry_rules) : "${local.registry_host}/${var.name_prefix}-${name}/"]
 
   image_tenant_prefix = "${local.registry_host}/${var.name_prefix}/tenants/{tenant}/"
-  image_policy = {
+  image_policy = merge(var.image_policy_preset == null ? {} : { preset = var.image_policy_preset }, {
     config_version      = 1
     platform_registries = [local.registry_host]
     catalog             = local.image_catalog
@@ -37,21 +39,20 @@ locals {
     signatures = {
       verification     = var.image_signature_verification
       platform_profile = try(aws_signer_signing_profile.platform[0].arn, "")
-      tenant_profiles  = { for name, tenant in local.tenant_records : name => tenant.signing_profile }
     }
-  }
+    provenance = {
+      catalog_publisher = merge(
+        { repository = var.github_repository },
+        var.github_repository_ids == null ? {} : { repository_id = tostring(var.github_repository_ids.repository_id) },
+        module.github_image_publisher.provenance_signing_profile_arn == null ? {} : { profile_arn = module.github_image_publisher.provenance_signing_profile_arn },
+      )
+    }
+  })
   image_environment_config = local.image_governance ? { "image_policy.yaml" = yamlencode(local.image_policy) } : {}
 
   # The kubelet pulls a sandbox pod's image as written, so each tenant's sandbox namespace admits
-  # the catalog, its own prefix, the caches, and the listed registries.
-  image_prefixes = {
-    for name in keys(local.tenants) : name => concat(
-      local.image_catalog,
-      [replace(local.image_tenant_prefix, "{tenant}", name)],
-      local.image_caches,
-      var.image_policy_registries,
-    )
-  }
+  # these prefixes beside the tenant's own, which its registry record names.
+  image_platform_prefixes = concat(local.image_catalog, local.image_caches, var.image_policy_registries)
 }
 
 resource "aws_signer_signing_profile" "platform" {
@@ -87,13 +88,13 @@ resource "aws_ecr_registry_scanning_configuration" "enhanced" {
   depends_on = [aws_inspector2_enabler.ecr]
 }
 
-# The tenant worker reads the scan of each image before a pod pulls it. Inspector's read actions
-# take no resource, so the worker reads every image's scan, which exposes finding metadata only.
+# Inspector's read actions take no resource and would expose every tenant's findings, so only the
+# tenant broker holds them. A tenant worker asks the broker for the scan of an image it may run.
 resource "aws_iam_policy" "image_scan_read" {
   count = local.image_governance && var.image_scanning_enabled ? 1 : 0
 
   name_prefix = "${var.name_prefix}-image-scan-read-"
-  description = "Lets a tenant worker read the Amazon Inspector coverage and findings of an image before a pod pulls it."
+  description = "Lets the tenant broker read the Amazon Inspector coverage and findings of an image a tenant pod pulls."
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -126,13 +127,4 @@ resource "aws_iam_policy" "image_verifier" {
   })
 
   tags = var.tags
-}
-
-resource "aws_iam_role_policy_attachment" "image_verifier" {
-  for_each = local.image_governance && var.image_signature_verification ? local.tenants : {}
-
-  role       = element(split("/", module.eks_cluster.pod_identity_role_arns["tenant_${each.key}_verifier"]), 1)
-  policy_arn = aws_iam_policy.image_verifier[0].arn
-
-  depends_on = [module.eks_cluster]
 }

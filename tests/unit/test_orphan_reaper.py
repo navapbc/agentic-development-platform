@@ -5,7 +5,6 @@ from __future__ import annotations
 import itertools
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 from adapters.interfaces.git_host import agent_branch_name
@@ -13,9 +12,10 @@ from adapters.mock.git_host import MockGitHost
 from openhands.runtime.provisioner import (
     KubernetesSandboxPods,
     SandboxSpec,
-    build_pod_manifest,
+    claim_request,
     pod_name_for,
 )
+from openhands.runtime.sandbox_tls import SandboxCertificate
 from services.coordination.orphans import (
     ARCHIVED,
     BRANCH,
@@ -44,7 +44,9 @@ from services.coordination.reaper import (
     SandboxSweep,
     reap,
 )
+from services.orchestration.sandbox_claims import SandboxClaims
 from services.orchestration.temporal_activities.persistence import AuditEvent
+from tests.support import TLS_SIDECAR_IMAGE
 
 REPO = "agentic-demo-service"
 ALLOWED = frozenset({REPO})
@@ -263,62 +265,67 @@ async def test_apply_closes_pull_requests_before_deleting_branches() -> None:
 SANDBOX_NAMESPACE = "tenant-alpha-sandbox"
 
 
-class _FakePodCore:
-    """Keeps pods by namespace and name, honouring label selectors and uid preconditions."""
+class _FakeClaimApi:
+    """Keeps claims by namespace and name, honouring label selectors and uid preconditions."""
 
     def __init__(self) -> None:
-        self.pods: dict[tuple[str, str], SimpleNamespace] = {}
+        self.claims: dict[tuple[str, str], dict] = {}
         self.failing_deletes: set[str] = set()
         self._uids = itertools.count(1)
 
-    def create_namespaced_pod(self, namespace: str, manifest: dict) -> None:
-        metadata = manifest["metadata"]
-        self.pods[(namespace, metadata["name"])] = SimpleNamespace(
-            metadata=SimpleNamespace(
-                name=metadata["name"],
-                labels=dict(metadata.get("labels") or {}),
-                uid=f"uid-{next(self._uids)}",
-            )
-        )
+    def create_namespaced_custom_object(self, group, version, namespace, plural, body) -> None:
+        claim = {**body, "metadata": {**body["metadata"], "uid": f"uid-{next(self._uids)}"}}
+        self.claims[(namespace, body["metadata"]["name"])] = claim
 
-    def list_namespaced_pod(self, namespace: str, label_selector: str = "") -> SimpleNamespace:
+    def list_namespaced_custom_object(self, group, version, namespace, plural, label_selector=""):
         key, _, value = label_selector.partition("=")
-        return SimpleNamespace(
-            items=[
-                pod
-                for (pod_namespace, _), pod in self.pods.items()
-                if pod_namespace == namespace and pod.metadata.labels.get(key) == value
+        return {
+            "items": [
+                claim
+                for (claim_namespace, _), claim in self.claims.items()
+                if claim_namespace == namespace and claim["metadata"]["labels"].get(key) == value
             ]
-        )
+        }
 
-    def delete_namespaced_pod(self, name: str, namespace: str, body=None) -> None:
+    def delete_namespaced_custom_object(self, group, version, namespace, plural, name, body=None):
         from kubernetes.client.exceptions import ApiException
 
         if name in self.failing_deletes:
             raise ApiException(status=500)
-        pod = self.pods.get((namespace, name))
-        if pod is None:
+        claim = self.claims.get((namespace, name))
+        if claim is None:
             raise ApiException(status=404)
         expected = body.preconditions.uid if body is not None and body.preconditions else None
-        if expected is not None and expected != pod.metadata.uid:
+        if expected is not None and expected != claim["metadata"]["uid"]:
             raise ApiException(status=409)
-        del self.pods[(namespace, name)]
+        del self.claims[(namespace, name)]
 
     def names(self, namespace: str = SANDBOX_NAMESPACE) -> set[str]:
-        return {name for pod_namespace, name in self.pods if pod_namespace == namespace}
+        return {name for claim_namespace, name in self.claims if claim_namespace == namespace}
 
 
-def _create_sandbox_pod(core: _FakePodCore, execution_id: str, namespace: str = SANDBOX_NAMESPACE):
-    core.create_namespaced_pod(
-        namespace,
-        build_pod_manifest(
-            SandboxSpec(execution_id=execution_id, image="img", namespace=namespace)
+def _create_sandbox_pod(core: _FakeClaimApi, execution_id: str, namespace: str = SANDBOX_NAMESPACE):
+    request = claim_request(
+        SandboxSpec(
+            tls_sidecar_image=TLS_SIDECAR_IMAGE,
+            execution_id=execution_id,
+            image="img",
+            namespace=namespace,
         ),
+        SandboxCertificate("certificate", "key"),
+        now=NOW,
     )
+    core.create_namespaced_custom_object("g", "v", namespace, "sandboxclaims", request.manifest())
+
+
+def _pods(core: _FakeClaimApi) -> KubernetesSandboxPods:
+    claims = SandboxClaims(api_client=object())
+    claims._custom = lambda: core
+    return KubernetesSandboxPods(claims=claims)
 
 
 def _sweep(
-    core: _FakePodCore,
+    core: _FakeClaimApi,
     registry: InMemoryOrphanRegistry,
     audit: list[AuditEvent],
     fails: Callable[[AuditEvent], bool] = lambda event: False,
@@ -329,13 +336,13 @@ def _sweep(
         audit.append(event)
         return event.event_id
 
-    pods = KubernetesSandboxPods(in_cluster=False)
-    pods._core = core
-    return SandboxSweep(pods=pods, namespace=SANDBOX_NAMESPACE, executions=registry, audit=_record)
+    return SandboxSweep(
+        pods=_pods(core), namespace=SANDBOX_NAMESPACE, executions=registry, audit=_record
+    )
 
 
 async def test_one_reaper_run_deletes_the_pod_of_an_execution_that_does_not_exist() -> None:
-    core = _FakePodCore()
+    core = _FakeClaimApi()
     _create_sandbox_pod(core, "exec-missing")
     registry = InMemoryOrphanRegistry()
     audit: list[AuditEvent] = []
@@ -360,19 +367,19 @@ async def test_one_reaper_run_deletes_the_pod_of_an_execution_that_does_not_exis
 
 
 async def test_the_reaper_deletes_only_the_pods_of_its_tenant_without_an_active_execution() -> None:
-    core = _FakePodCore()
+    core = _FakeClaimApi()
     for execution_id in ("exec-active", "exec-done", "exec-missing", "exec-beta"):
         _create_sandbox_pod(core, execution_id)
     _create_sandbox_pod(core, "exec-other-namespace", namespace="tenant-beta-sandbox")
-    core.create_namespaced_pod(
+    core.create_namespaced_custom_object(
+        "g",
+        "v",
         SANDBOX_NAMESPACE,
+        "sandboxclaims",
         {
             "metadata": {
                 "name": "gate-engine-run",
-                "labels": {
-                    "app": "gate-engine",
-                    "app.kubernetes.io/part-of": "agentic-dev-platform",
-                },
+                "labels": {"app.kubernetes.io/part-of": "agentic-dev-platform"},
             }
         },
     )
@@ -414,7 +421,7 @@ async def test_the_reaper_deletes_only_the_pods_of_its_tenant_without_an_active_
 
 
 async def test_a_dry_run_plans_pod_deletions_without_deleting_or_auditing() -> None:
-    core = _FakePodCore()
+    core = _FakeClaimApi()
     _create_sandbox_pod(core, "exec-missing")
     registry = InMemoryOrphanRegistry()
     audit: list[AuditEvent] = []
@@ -435,10 +442,9 @@ async def test_a_dry_run_plans_pod_deletions_without_deleting_or_auditing() -> N
 
 
 async def test_a_pod_recreated_under_the_listed_name_is_not_deleted() -> None:
-    core = _FakePodCore()
+    core = _FakeClaimApi()
     _create_sandbox_pod(core, "exec-1")
-    pods = KubernetesSandboxPods(in_cluster=False)
-    pods._core = core
+    pods = _pods(core)
     [listed] = await pods.list_platform_pods(SANDBOX_NAMESPACE)
     _create_sandbox_pod(core, "exec-1")
 
@@ -459,7 +465,7 @@ async def _apply(sweep: SandboxSweep):
 
 
 async def test_an_audit_failure_keeps_its_pod_and_the_sweep_reaps_the_others() -> None:
-    core = _FakePodCore()
+    core = _FakeClaimApi()
     for execution_id in ("exec-a", "exec-b", "exec-c"):
         _create_sandbox_pod(core, execution_id)
     registry = InMemoryOrphanRegistry()
@@ -479,7 +485,7 @@ async def test_an_audit_failure_keeps_its_pod_and_the_sweep_reaps_the_others() -
 
 
 async def test_a_delete_failure_is_retried_under_the_same_audit_event() -> None:
-    core = _FakePodCore()
+    core = _FakeClaimApi()
     for execution_id in ("exec-a", "exec-b", "exec-c"):
         _create_sandbox_pod(core, execution_id)
     core.failing_deletes.add(pod_name_for("exec-b"))

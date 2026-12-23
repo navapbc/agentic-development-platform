@@ -12,7 +12,7 @@ Reusable module that provisions the one-shot ECS task that deploys the EKS workl
 
 ## The image
 
-`docker/eks-deployer.Dockerfile` builds the image that `inv publish-platform-images` and the `publish-images` workflow push to the `eks-deployer` repository of `container-services`. It holds kubectl, helm, and aws-iam-authenticator, each pinned by version and checksum per architecture, the AWS Load Balancer Controller chart, vendored because DNS Firewall resolves no chart repository, and the AWS overlay with `scripts/eks_render.py` and `scripts/eks_deploy_task.py`. It runs as `nobody`.
+`docker/eks-deployer.Dockerfile` builds the image that `inv publish-platform-images` and the `publish-images` workflow push to the `eks-deployer` repository of `container-services`. It holds kubectl and helm, each pinned by version and checksum per architecture, the `kubernetes` Python client, installed from `docker/eks-deployer/requirements.txt` locked by hash, `scripts/eks_token.py`, which mints the EKS token from the task role with a SigV4-presigned STS `GetCallerIdentity` request, the AWS Load Balancer Controller chart, vendored because DNS Firewall resolves no chart repository, and the AWS overlay with `scripts/eks_render.py` and `scripts/eks_deploy_task.py`. The task applies the manifests and renders the overlay with kubectl and installs charts with helm, and it reads, deletes, scales, restarts, and waits on objects and reads pod logs through the client. It runs as `nobody`.
 
 The task's commands are below.
 

@@ -1,12 +1,13 @@
 """Build the jumphost-base image on the hardened base, scan it, push it, and sign it.
 
-The image goes through the Publisher and the Signer that `scripts.publish_platform_images` uses.
+The image goes through the Publisher of `scripts.publish_platform_images` and the Signer of
+`scripts.image_signing`.
 It builds from the hardened base that `scripts.al2023_base` describes, and is scanned with the
 Amazon Inspector SBOM generator and the Inspector Scan API, as `scripts.image_scan` describes, and
 against the CIS benchmark before it is pushed. The results of each CIS scan are written under
-`--cis-evidence`. An image with a finding at `--block-severity` or above that the platform image
-exceptions do not accept, or a CIS rule that neither passes nor is accepted, is not pushed, and the
-run exits 1.
+`--cis-evidence`. An image with a finding at `--block-severity` or above, or not yet scored, that
+the platform image exceptions do not accept, or a CIS rule that neither passes nor is accepted,
+is not pushed, and the run exits 1.
 
 The pushed image is signed with the platform signing profile through notation and the AWS Signer
 plugin, run from the buildah builder image that `inv publish-platform-images` publishes, on the
@@ -23,6 +24,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+from scripts.image_signing import Signer, signing_profile
 from scripts.publish_platform_images import (
     BUILDAH,
     IMAGES_FILE,
@@ -30,9 +32,7 @@ from scripts.publish_platform_images import (
     TFVARS_KEYS,
     Publisher,
     PublishError,
-    Signer,
     build_context,
-    signing_profile,
 )
 from scripts.publish_temporal_images import PLATFORMS, ImageSpec
 
@@ -57,7 +57,7 @@ def signing_builder(explicit: str, images_file: Path | None = None) -> str:
         return explicit
     try:
         references = json.loads((images_file or IMAGES_FILE).read_text(encoding="utf-8"))
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError, json.JSONDecodeError:
         return ""
     return references.get(TFVARS_KEYS[BUILDAH.name], "")
 
@@ -66,6 +66,35 @@ def builder_arch(builder: str) -> str:
     """Return the architecture that ends the builder's tag, as the platform publish tags images."""
     tag = builder.split("@", 1)[0].rpartition("/")[2].partition(":")[2]
     return next((arch for arch in PLATFORMS if tag.endswith(f"-{arch}")), "")
+
+
+def signing_inputs(profile_flag: str, builder_flag: str, unsigned: bool) -> tuple[str, str, str]:
+    """Return the signing profile, the builder image, and why nothing may be published, if so."""
+    profile = "" if unsigned else signing_profile(profile_flag)
+    builder = signing_builder(builder_flag) if profile else ""
+    if not profile and not unsigned:
+        return (
+            "",
+            "",
+            "no signing profile, so nothing is published. Set IMAGE_SIGNING_PROFILE_ARN or "
+            "--signing-profile to the image_signing_profile_arn output, or pass --unsigned for a "
+            "deployment that has no platform signing profile.",
+        )
+    if profile and not builder:
+        return (
+            profile,
+            "",
+            "no builder image to sign in, so nothing is published. Run inv "
+            "publish-platform-images first, or pass --builder.",
+        )
+    if profile and not builder_arch(builder):
+        return (
+            profile,
+            builder,
+            f"the tag of the builder image {builder} names no architecture, so nothing is "
+            "published. Pass a builder whose tag ends in -arm64 or -amd64.",
+        )
+    return profile, builder, ""
 
 
 def make_signer(session, ecr, registry: str, profile: str, builder: str, run=None) -> Signer:
@@ -177,26 +206,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    profile = "" if args.unsigned else signing_profile(args.signing_profile)
-    builder = signing_builder(args.builder) if profile else ""
-    if not profile and not args.unsigned:
-        print(
-            f"{LOG} no signing profile, so nothing is published. Set IMAGE_SIGNING_PROFILE_ARN or "
-            "--signing-profile to the image_signing_profile_arn output, or pass --unsigned for a "
-            "deployment that has no platform signing profile."
-        )
-        return 1
-    if profile and not builder:
-        print(
-            f"{LOG} no builder image to sign in, so nothing is published. Run inv "
-            "publish-platform-images first, or pass --builder."
-        )
-        return 1
-    if profile and not builder_arch(builder):
-        print(
-            f"{LOG} the tag of the builder image {builder} names no architecture, so nothing is "
-            "published. Pass a builder whose tag ends in -arm64 or -amd64."
-        )
+    profile, builder, refusal = signing_inputs(args.signing_profile, args.builder, args.unsigned)
+    if refusal:
+        print(f"{LOG} {refusal}")
         return 1
 
     from scripts.aws_clients import configure_aws_fips

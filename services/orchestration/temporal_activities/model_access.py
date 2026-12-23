@@ -1,4 +1,5 @@
-"""Temporal activity that deletes a run's LiteLLM virtual key when the run ends."""
+"""Temporal activity that deletes a run's LiteLLM virtual key when the run ends, through the tenant
+broker."""
 
 from __future__ import annotations
 
@@ -20,15 +21,16 @@ class DeleteRunModelKeyResult:
 
 @activity.defn
 async def delete_run_model_key(req: DeleteRunModelKeyRequest) -> DeleteRunModelKeyResult:
-    """Delete the run's key, reporting rather than raising when LiteLLM cannot be reached.
+    """Ask the tenant broker to delete the run's key, reporting rather than raising when it
+    cannot.
 
     A key that is already gone counts as deleted. A key this cannot delete stops working at the
     expiry it was issued with, so a failure here never fails the run.
     """
-    from services.integration.litellm_admin import revoke_run_model_key
+    from services.tenant_broker.client import pod_client
 
     try:
-        await revoke_run_model_key(req.execution_id)
+        await pod_client().revoke_run_key(req.execution_id)
     except Exception as exc:  # noqa: BLE001
         activity.logger.warning(
             "could not delete the LiteLLM key of run %s before its expiry (%s)",

@@ -190,3 +190,23 @@ async def test_the_postgres_gate_reset_deletes_only_the_tenant_s_row():
     ((sql, params),) = engine.statements
     assert sql.startswith("DELETE FROM agent_platform.sequence_gate")
     assert params == {"tenant_1": "alpha", "task_id_1": "AGENTDEV-1"}
+
+
+async def test_the_postgres_gate_audits_a_discard_for_the_action_s_tenant():
+    engine = _StatementCapturingEngine()
+    gate = PostgresSequenceGate(cast(AsyncEngine, engine))
+    ahead = SimpleNamespace(first=lambda: SimpleNamespace(current_sequence=5))
+    executed: list = []
+
+    class _Connection(_StatementCapturingConnection):
+        async def execute(self, statement):
+            executed.append(statement)
+            return ahead
+
+    engine.begin = lambda: _Connection(engine)
+
+    decision = await gate.admit(_action(3, tenant="alpha"))
+
+    assert decision.outcome == DISCARDED
+    receipt = executed[-1].compile(dialect=postgresql.dialect()).params
+    assert (receipt["event_type"], receipt["tenant"]) == ("side_effect_discarded", "alpha")

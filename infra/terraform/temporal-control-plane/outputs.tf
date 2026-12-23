@@ -38,6 +38,11 @@ output "tls_frontend_secret_arn" {
   value       = try(aws_secretsmanager_secret.tls["frontend"].arn, null)
 }
 
+output "tls_ui_secret_arn" {
+  description = "Secret holding the UI server certificate and key. Null without the UI."
+  value       = try(aws_secretsmanager_secret.tls["ui"].arn, null)
+}
+
 output "frontend_acm_certificate_arn" {
   description = "ACM certificate the NLB presents, or empty."
   value       = var.frontend_acm_certificate_arn
@@ -103,9 +108,14 @@ output "execution_role_arns" {
   value       = { for name, role in aws_iam_role.execution : name => role.arn }
 }
 
-output "ui_url" {
-  description = "HTTPS address of the UI load balancer. Null without the UI."
-  value       = try("https://${aws_lb.ui[0].dns_name}", null)
+output "ui" {
+  description = "What inv temporal-ui starts and forwards to: the cluster, the UI service, the port the UI tasks serve HTTPS on, and the name on the UI certificate. Null without the UI."
+  value = local.ui ? {
+    cluster     = var.cluster_arn
+    service     = aws_ecs_service.ui[0].name
+    port        = local.ui_port
+    server_name = var.ui_server_name
+  } : null
 }
 
 output "deploy" {
@@ -115,6 +125,7 @@ output "deploy" {
     server_service              = aws_ecs_service.server[0].name
     server_task_definition      = aws_ecs_task_definition.server[0].arn
     server_count                = var.server_count
+    server_load_balancers       = local.server_load_balancers
     admin_tools_task_definition = aws_ecs_task_definition.admin_tools[0].arn
     admin_tools_subnets         = var.management_subnet_ids
     admin_tools_security_groups = [aws_security_group.admin_tools[0].id, aws_security_group.client[0].id]
@@ -125,4 +136,14 @@ output "deploy" {
 output "service_arns" {
   description = "Server and UI ECS services, for the off-hours schedule. Empty until the images are set."
   value       = concat(aws_ecs_service.server[*].id, aws_ecs_service.ui[*].id)
+}
+
+output "server_task_role_arn" {
+  description = "Task role of the server, which the EKS access entry for TokenReview names. Null until the images are set."
+  value       = try(aws_iam_role.task["server"].arn, null)
+}
+
+output "server_security_group_id" {
+  description = "Security group of the server tasks, which the EKS API admits for TokenReview. Null until the images are set."
+  value       = try(aws_security_group.server[0].id, null)
 }

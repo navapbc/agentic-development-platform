@@ -5,42 +5,47 @@ locals {
   # roles are bound by an aws_eks_pod_identity_association.
   workload_identities = {
     for name, workload in var.workloads : name => {
-      namespace       = coalesce(workload.namespace, var.platform_namespace)
-      service_account = workload.service_account
-      addon           = null
-      policy_arns     = workload.policy_arns
-      tags            = workload.tags
+      namespace            = coalesce(workload.namespace, var.platform_namespace)
+      service_account      = workload.service_account
+      addon                = null
+      policy_arns          = workload.policy_arns
+      tags                 = workload.tags
+      permissions_boundary = workload.permissions_boundary
     }
   }
 
   pod_identities = merge(local.workload_identities, {
     load_balancer_controller = {
-      namespace       = "kube-system"
-      service_account = "aws-load-balancer-controller"
-      addon           = null
-      policy_arns     = []
-      tags            = {}
+      namespace            = "aws-load-balancer-controller"
+      service_account      = "aws-load-balancer-controller"
+      addon                = null
+      policy_arns          = []
+      tags                 = {}
+      permissions_boundary = null
     }
     vpc_cni = {
-      namespace       = "kube-system"
-      service_account = "aws-node"
-      addon           = "vpc-cni"
-      policy_arns     = ["${local.managed_policy_prefix}/AmazonEKS_CNI_Policy"]
-      tags            = {}
+      namespace            = "kube-system"
+      service_account      = "aws-node"
+      addon                = "vpc-cni"
+      policy_arns          = ["${local.managed_policy_prefix}/AmazonEKS_CNI_Policy"]
+      tags                 = {}
+      permissions_boundary = null
     }
     efs_csi_controller = {
-      namespace       = "kube-system"
-      service_account = "efs-csi-controller-sa"
-      addon           = "aws-efs-csi-driver"
-      policy_arns     = ["${local.managed_policy_prefix}/service-role/AmazonEFSCSIDriverPolicy"]
-      tags            = {}
+      namespace            = local.addon_namespaces["aws-efs-csi-driver"]
+      service_account      = "efs-csi-controller-sa"
+      addon                = "aws-efs-csi-driver"
+      policy_arns          = ["${local.managed_policy_prefix}/service-role/AmazonEFSCSIDriverPolicy"]
+      tags                 = {}
+      permissions_boundary = null
     }
     efs_csi_node = {
-      namespace       = "kube-system"
-      service_account = "efs-csi-node-sa"
-      addon           = "aws-efs-csi-driver"
-      policy_arns     = var.efs_csi_node_policy_arns
-      tags            = {}
+      namespace            = local.addon_namespaces["aws-efs-csi-driver"]
+      service_account      = "efs-csi-node-sa"
+      addon                = "aws-efs-csi-driver"
+      policy_arns          = var.efs_csi_node_policy_arns
+      tags                 = {}
+      permissions_boundary = null
     }
   })
 
@@ -117,7 +122,8 @@ resource "aws_iam_role_policy_attachment" "node" {
 resource "aws_iam_role" "pod_identity" {
   for_each = local.enabled ? local.pod_identities : {}
 
-  name = "${local.cluster_name}-${replace(each.key, "_", "-")}"
+  name                 = "${local.cluster_name}-${replace(each.key, "_", "-")}"
+  permissions_boundary = each.value.permissions_boundary
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{

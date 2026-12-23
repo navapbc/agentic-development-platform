@@ -7,6 +7,7 @@ from typing import Protocol
 
 from database.engine import shared_platform_engine
 from database.models.schema import suspended_flows
+from scripts.config import get_settings
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -20,6 +21,8 @@ class SuspensionRecord:
     parked_build_id: str = ""
     stage: str = ""
     detail: str = ""
+    tenant: str = ""
+    """The tenant of the parked run, or empty for the tenant this process serves."""
 
 
 class SuspensionStore(Protocol):
@@ -63,6 +66,7 @@ class PostgresSuspensionStore:
                 parked_build_id=record.parked_build_id,
                 stage=record.stage,
                 detail=record.detail or None,
+                tenant=record.tenant or get_settings().tenant,
             )
             .on_conflict_do_update(
                 index_elements=[suspended_flows.c.workflow_id],

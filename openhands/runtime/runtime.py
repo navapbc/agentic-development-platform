@@ -10,6 +10,7 @@ from openhands.runtime.caps import RuntimeCaps
 from openhands.runtime.conversation import ConversationDriver, ImplementationOutcome
 from openhands.runtime.provisioner import SandboxProvisioner, SandboxSpec, WorkspaceBinding
 from scripts.config import Settings, get_settings
+from services.integration.image_resolution import recorded
 
 
 @dataclass
@@ -24,6 +25,7 @@ class SandboxRuntime:
     litellm_base_url: str
     workspace_mount_path: str = "/workspace"
     node_pool: str = ""
+    tls_sidecar_image: str = ""
 
     @classmethod
     def from_settings(
@@ -41,13 +43,14 @@ class SandboxRuntime:
             provisioner=provisioner,
             driver=driver,
             caps=caps,
-            image=resolved.openhands_agent_server_image,
+            image=recorded(resolved.openhands_agent_server_image),
             runtime_class=resolved.openhands_runtime_class,
             namespace=resolved.openhands_sandbox_namespace,
             server_port=resolved.openhands_server_port,
             litellm_base_url=resolved.litellm_base_url,
             workspace_mount_path=resolved.sandbox_workspace_mount_path,
             node_pool=resolved.sandbox_node_pool,
+            tls_sidecar_image=resolved.sandbox_tls_sidecar_image,
         )
 
     async def run_implementation(
@@ -59,9 +62,8 @@ class SandboxRuntime:
         workspace_source: str = "",
         task_id: str = "",
     ) -> ImplementationOutcome:
-        binding = (
-            WorkspaceBinding(mount_path=self.workspace_mount_path) if workspace_source else None
-        )
+        workspace = WorkspaceBinding(mount_path=self.workspace_mount_path)
+        binding = workspace if workspace_source else None
         spec = SandboxSpec(
             execution_id=execution_id,
             image=self.image,
@@ -69,10 +71,11 @@ class SandboxRuntime:
             namespace=self.namespace,
             server_port=self.server_port,
             litellm_base_url=self.litellm_base_url,
-            workspace=binding,
+            workspace=workspace,
             session_api_key=secrets.token_urlsafe(32),
             node_pool=self.node_pool,
             max_wall_clock_seconds=self.caps.max_wall_clock_seconds,
+            tls_sidecar_image=self.tls_sidecar_image,
         )
         metadata = {"execution_id": execution_id, "stage": "implementing"}
         if task_id:

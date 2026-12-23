@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -32,6 +32,7 @@ class _SideEffectRow:
     status: str
     result: Any = None
     updated_at: int = 0
+    tenant: str = ""
 
 
 class _FakeResult:
@@ -48,7 +49,7 @@ class _FakeResult:
 
 class _FakeEngine:
     def __init__(self, rows: list[_SideEffectRow]) -> None:
-        self.rows = {row.side_effect_key: row for row in rows}
+        self.rows = {(row.tenant, row.side_effect_key): row for row in rows}
 
     def begin(self):
         return _FakeConnection(self)
@@ -72,20 +73,21 @@ class _FakeConnection:
             return _FakeResult(self._select(sql, params))
         if statement.is_insert:
             key = str(params["side_effect_key"])
-            if key in self._engine.rows:
+            if (params["tenant"], key) in self._engine.rows:
                 return _FakeResult([], rowcount=0)
-            self._engine.rows[key] = _SideEffectRow(
+            self._engine.rows[params["tenant"], key] = _SideEffectRow(
                 side_effect_key=key,
                 task_id=str(params["task_id"]),
                 execution_id=str(params["execution_id"]),
                 operation=str(params["operation"]),
                 target=str(params["target"]),
                 status=str(params["status"]),
+                tenant=str(params["tenant"]),
             )
             returned = [SimpleNamespace(side_effect_key=key)] if "RETURNING" in sql else []
             return _FakeResult(returned, rowcount=1)
         if statement.is_update:
-            row = self._engine.rows.get(str(params["side_effect_key_1"]))
+            row = self._engine.rows.get((params["tenant_1"], str(params["side_effect_key_1"])))
             if row is None or ("status_1" in params and row.status != params["status_1"]):
                 return _FakeResult([], rowcount=0)
             if "status" in params:
@@ -107,14 +109,15 @@ class _FakeConnection:
     def _select(self, sql: str, params: dict[str, Any]) -> list[Any]:
         status = params.get("status_1")
         if "side_effect_key = " in sql:
-            row = self._engine.rows.get(str(params["side_effect_key_1"]))
+            row = self._engine.rows.get((params["tenant_1"], str(params["side_effect_key_1"])))
             if row is None or (status is not None and row.status != status):
                 return []
             return [_row_result(row)]
         rows = [
             row
             for row in self._engine.rows.values()
-            if row.task_id == params["task_id_1"]
+            if row.tenant == params["tenant_1"]
+            and row.task_id == params["task_id_1"]
             and row.execution_id == params["execution_id_1"]
             and row.operation == params["operation_1"]
             and (status is None or row.status == status)
@@ -245,8 +248,8 @@ async def test_legacy_pending_intake_start_is_completed_under_the_current_key():
     assert first.replayed is False
     assert second.replayed is True
     assert calls == ["current"]
-    assert engine.rows[side_effect_key(current)].status == "completed"
-    assert engine.rows[side_effect_key(current)].result == {"workflow_id": "wf-current"}
+    assert engine.rows["", side_effect_key(current)].status == "completed"
+    assert engine.rows["", side_effect_key(current)].result == {"workflow_id": "wf-current"}
 
 
 async def test_pending_legacy_intake_start_row_makes_the_current_key_reentrant():
@@ -362,7 +365,7 @@ async def test_legacy_completed_intake_start_replays_with_the_legacy_key():
     assert outcome.key != side_effect_key(current)
     assert outcome.result == {"workflow_id": "wf-legacy"}
     assert calls == []
-    assert side_effect_key(current) not in engine.rows
+    assert ("", side_effect_key(current)) not in engine.rows
 
 
 async def test_legacy_completed_intake_start_for_a_different_repo_does_not_replay():
@@ -393,7 +396,7 @@ async def test_legacy_completed_intake_start_for_a_different_repo_does_not_repla
     assert outcome.replayed is False
     assert outcome.key == side_effect_key(current)
     assert calls == ["current"]
-    assert engine.rows[side_effect_key(current)].result == {"workflow_id": "wf-current"}
+    assert engine.rows["", side_effect_key(current)].result == {"workflow_id": "wf-current"}
 
 
 async def test_legacy_intake_repo_match_treats_underscores_literally():
@@ -423,7 +426,7 @@ async def test_legacy_intake_repo_match_treats_underscores_literally():
 
     assert outcome.replayed is False
     assert calls == ["current"]
-    assert engine.rows[side_effect_key(current)].result == {"workflow_id": "wf-current"}
+    assert engine.rows["", side_effect_key(current)].result == {"workflow_id": "wf-current"}
 
 
 async def test_supports_async_effect_for_evidence_writes():
@@ -536,7 +539,7 @@ async def test_a_stale_reservation_is_taken_over_and_run():
     outcome = await ledger.run_once(ref, start)
 
     assert outcome.in_flight is False
-    assert engine.rows[side_effect_key(ref)].status == "completed"
+    assert engine.rows["", side_effect_key(ref)].status == "completed"
 
 
 async def test_a_failed_effect_releases_its_reservation_for_the_next_caller():
@@ -638,3 +641,35 @@ async def test_a_tenant_does_not_replay_a_start_recorded_without_a_tenant(untena
 
     assert outcome.replayed is False
     assert calls == ["adp"]
+
+
+async def test_two_tenants_keep_their_own_record_of_one_side_effect():
+    engine = _FakeEngine([])
+    ledger = PostgresSideEffectLedger(cast(AsyncEngine, engine))
+    ref = SideEffectRef("ADEV-1", "e1", "jira_comment", "summary")
+    calls: list[str] = []
+
+    def comment(tenant: str):
+        def effect():
+            calls.append(tenant)
+            return {"tenant": tenant}
+
+        return effect
+
+    adp = await ledger.run_once(replace(ref, tenant="adp"), comment("adp"))
+    beta = await ledger.run_once(replace(ref, tenant="beta"), comment("beta"))
+
+    assert (adp.replayed, beta.replayed) == (False, False)
+    assert calls == ["adp", "beta"]
+    assert engine.rows["beta", side_effect_key(ref)].result == {"tenant": "beta"}
+
+
+async def test_a_ref_without_a_tenant_is_recorded_for_the_tenant_the_process_serves(monkeypatch):
+    monkeypatch.setenv("TENANT", "adp")
+    engine = _FakeEngine([])
+    ledger = PostgresSideEffectLedger(cast(AsyncEngine, engine))
+    ref = SideEffectRef("ADEV-1", "e1", "jira_comment", "summary")
+
+    await ledger.run_once(ref, lambda: {"done": True})
+
+    assert set(engine.rows) == {("adp", side_effect_key(ref))}

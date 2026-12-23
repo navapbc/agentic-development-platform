@@ -16,6 +16,7 @@ from scripts.config import (
 )
 
 COMPOSE_PATH = Path(__file__).resolve().parents[2] / "compose.yaml"
+LOOPBACK = "127.0.0.1:"
 
 
 @pytest.fixture(autouse=True)
@@ -107,7 +108,7 @@ def test_every_rewritable_service_publishes_through_a_variable():
         if service not in compose["services"]:
             continue
         published = {
-            entry.rsplit(":", 1)[0]: entry.rsplit(":", 1)[1]
+            entry.removeprefix(LOOPBACK).rsplit(":", 1)[0]: entry.rsplit(":", 1)[1]
             for entry in compose["services"][service]["ports"]
         }
         for internal_port, field in port_map.items():
@@ -116,6 +117,19 @@ def test_every_rewritable_service_publishes_through_a_variable():
             assert published.get(expected) == str(internal_port), (
                 f"{service}:{internal_port} must publish through {expected}"
             )
+
+
+def test_every_published_port_binds_the_loopback_address_alone():
+    compose = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+
+    published = [
+        (name, entry)
+        for name, service in compose["services"].items()
+        for entry in service.get("ports") or []
+    ]
+
+    assert published
+    assert [(name, entry) for name, entry in published if not entry.startswith(LOOPBACK)] == []
 
 
 def test_alembic_database_url_follows_the_published_postgres_port(monkeypatch):

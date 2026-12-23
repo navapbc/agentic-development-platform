@@ -2,12 +2,16 @@
 // never leaves the task. The load balancer re-encrypts to the task and does not verify the
 // certificate, so each certificate is self-signed and issued when the task starts.
 //
-//	tls-sidecar proxy -listen :3443 -upstream http://127.0.0.1:3000 [-cert-dir DIR]
+//	tls-sidecar proxy -listen :3443 -upstream http://127.0.0.1:3000 [-cert-dir DIR] [-cert-env NAME -key-env NAME | -cert-file PATH -key-file PATH]
 //	tls-sidecar issue -out DIR [-owner UID:GID]
 //
 // proxy serves TLS on -listen and forwards to -upstream, writing its certificate to -cert-dir
-// so a health probe can verify it. issue writes cert.pem and key.pem to -out for a container
-// that reads its certificate from files, and exits.
+// so a health probe can verify it. With -cert-env and -key-env it serves the PEM certificate and
+// key those environment variables hold, which a client pins, in place of issuing its own. With
+// -cert-file and -key-file it serves the PEM certificate and key those files hold, which a CA
+// its clients trust issued. issue
+// writes cert.pem and key.pem to -out for a container that reads its certificate from files, and
+// exits.
 package main
 
 import (
@@ -45,7 +49,7 @@ type material struct {
 }
 
 func issue(now time.Time) (material, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return material{}, err
 	}
@@ -161,6 +165,32 @@ func newServer(listen string, upstream *url.URL, issued material) (*http.Server,
 	}, nil
 }
 
+func fromEnv(certificateVariable, keyVariable string) (material, error) {
+	if certificateVariable == "" || keyVariable == "" {
+		return material{}, errors.New("-cert-env and -key-env are set together")
+	}
+	certificatePEM, keyPEM := os.Getenv(certificateVariable), os.Getenv(keyVariable)
+	if certificatePEM == "" || keyPEM == "" {
+		return material{}, fmt.Errorf("%s and %s hold no certificate and key", certificateVariable, keyVariable)
+	}
+	return material{certificatePEM: []byte(certificatePEM), keyPEM: []byte(keyPEM)}, nil
+}
+
+func fromFiles(certificatePath, keyPath string) (material, error) {
+	if certificatePath == "" || keyPath == "" {
+		return material{}, errors.New("-cert-file and -key-file are set together")
+	}
+	certificatePEM, err := os.ReadFile(certificatePath)
+	if err != nil {
+		return material{}, err
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return material{}, err
+	}
+	return material{certificatePEM: certificatePEM, keyPEM: keyPEM}, nil
+}
+
 func run(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: tls-sidecar proxy|issue [flags]")
@@ -190,6 +220,10 @@ func run(args []string) error {
 		listen := flags.String("listen", ":3443", "TLS listen address")
 		rawUpstream := flags.String("upstream", "", "plain HTTP URL to forward to")
 		certDir := flags.String("cert-dir", "", "directory to write cert.pem to for the health probe")
+		certEnv := flags.String("cert-env", "", "environment variable holding the PEM certificate to serve")
+		keyEnv := flags.String("key-env", "", "environment variable holding the PEM key of -cert-env")
+		certFile := flags.String("cert-file", "", "file holding the PEM certificate to serve")
+		keyFile := flags.String("key-file", "", "file holding the PEM key of -cert-file")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -197,7 +231,17 @@ func run(args []string) error {
 		if err != nil || upstream.Scheme != "http" || upstream.Host == "" {
 			return fmt.Errorf("upstream %q is not an http URL", *rawUpstream)
 		}
-		issued, err := issue(time.Now())
+		var issued material
+		switch {
+		case (*certEnv != "" || *keyEnv != "") && (*certFile != "" || *keyFile != ""):
+			err = errors.New("-cert-env and -cert-file are exclusive")
+		case *certEnv != "" || *keyEnv != "":
+			issued, err = fromEnv(*certEnv, *keyEnv)
+		case *certFile != "" || *keyFile != "":
+			issued, err = fromFiles(*certFile, *keyFile)
+		default:
+			issued, err = issue(time.Now())
+		}
 		if err != nil {
 			return err
 		}

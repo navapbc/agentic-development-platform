@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPResponse
 from http.server import ThreadingHTTPServer
 
@@ -14,7 +15,11 @@ from services.coordination import (
     InMemorySideEffectLedger,
     InMemoryWorkClaimStore,
 )
-from services.coordination.auth import CoordinationAuthError
+from services.coordination.auth import (
+    SERVICE_ACCOUNT_AUDIENCE,
+    CallerIdentity,
+    CoordinationAuthError,
+)
 from services.coordination.claims import ClaimOutcome, WorkUnit
 from services.coordination.idempotency import SideEffectRef
 from services.coordination.sequencing import ADMITTED, SequencedAction, SequenceDecision
@@ -26,6 +31,7 @@ from services.http_front_door import (
     bearer_token_accepted,
     declared_body_length,
 )
+from services.identity.kubernetes import POD_UID_EXTRA
 from services.orchestration.coordination_client import CoordinationClient
 from services.orchestration.temporal_activities.implementation import (
     ClaimRequest,
@@ -38,24 +44,40 @@ from temporalio.exceptions import ApplicationError
 from tests.support import hermetic_settings
 
 SHARED_SECRET = "coordination-test-secret"
+TENANT_TOKENS = {
+    "alpha-token": "system:serviceaccount:tenant-alpha:activity-worker",
+    "beta-token": "system:serviceaccount:tenant-beta:activity-worker",
+}
 _RESERVE_BODY = b'{"task_id": "T-1", "execution_id": "e-1", "operation": "op", "target": "t"}'
 
 
-def _names_the_remedy(message: str) -> bool:
-    return all(part in message for part in ("COORDINATION_SHARED_SECRET", ".env", "inv local-up"))
+def _review(token: str) -> dict[str, object]:
+    if token not in TENANT_TOKENS:
+        return {"authenticated": False}
+    return {
+        "authenticated": True,
+        "audiences": [SERVICE_ACCOUNT_AUDIENCE],
+        "user": {"username": TENANT_TOKENS[token], "extra": {POD_UID_EXTRA: ["pod"]}},
+    }
 
 
 @pytest.fixture
 def coordination_address() -> Iterator[tuple[str, int]]:
+    with _coordination_service(InMemorySideEffectLedger()) as address:
+        yield address
+
+
+@contextmanager
+def _coordination_service(ledger: InMemorySideEffectLedger) -> Iterator[tuple[str, int]]:
     loop = asyncio.new_event_loop()
     loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
     loop_thread.start()
     handler = build_handler(
-        InMemorySideEffectLedger(),
+        ledger,
         InMemorySequenceGate(),
         InMemoryWorkClaimStore(),
         loop,
-        shared_secret=SHARED_SECRET,
+        identity=CallerIdentity(review=_review, tenants=lambda: {"alpha", "beta"}),
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -90,7 +112,7 @@ def _post(
 
 
 def _authorized(extra: dict[str, str] | None = None) -> dict[str, str]:
-    headers = {"Authorization": f"Bearer {SHARED_SECRET}"}
+    headers = {"Authorization": "Bearer alpha-token"}
     headers.update(extra or {})
     return headers
 
@@ -113,7 +135,7 @@ def test_non_numeric_content_length_is_rejected(coordination_address):
     assert response.status == 400
 
 
-def test_mutating_request_without_the_shared_secret_is_refused(coordination_address):
+def test_mutating_request_without_a_token_is_refused(coordination_address):
     response = _post(
         coordination_address,
         "/idempotency/reserve",
@@ -123,7 +145,7 @@ def test_mutating_request_without_the_shared_secret_is_refused(coordination_addr
     assert response.status == 401
 
 
-def test_mutating_request_with_a_wrong_shared_secret_is_refused(coordination_address):
+def test_mutating_request_with_an_unauthenticated_token_is_refused(coordination_address):
     response = _post(
         coordination_address,
         "/idempotency/reserve",
@@ -136,7 +158,7 @@ def test_mutating_request_with_a_wrong_shared_secret_is_refused(coordination_add
     assert response.status == 401
 
 
-def test_mutating_request_with_the_shared_secret_is_served(coordination_address):
+def test_mutating_request_with_a_tenant_workers_token_is_served(coordination_address):
     response = _post(
         coordination_address,
         "/idempotency/reserve",
@@ -178,50 +200,56 @@ def test_bearer_token_is_refused_for_another_authorization_scheme():
 
 
 def test_bearer_token_is_accepted_for_the_expected_value():
-    assert bearer_token_accepted(_authorized(), SHARED_SECRET) is True
+    assert (
+        bearer_token_accepted({"Authorization": f"Bearer {SHARED_SECRET}"}, SHARED_SECRET) is True
+    )
 
 
-def test_coordination_service_refuses_to_start_without_a_shared_secret(monkeypatch):
+def test_coordination_service_refuses_to_start_without_a_certificate(monkeypatch):
     monkeypatch.setattr(
         "services.coordination.service.get_settings",
-        lambda: hermetic_settings(coordination_shared_secret=""),
+        lambda: hermetic_settings(server_tls=True, server_tls_certificate_file=""),
     )
     with pytest.raises(SystemExit) as excinfo:
         coordination_main()
-    assert _names_the_remedy(str(excinfo.value))
+    assert "SERVER_TLS_CERTIFICATE_FILE" in str(excinfo.value)
 
 
-def test_coordination_client_refuses_an_empty_token():
+def test_coordination_client_refuses_to_construct_without_a_token_file(monkeypatch):
+    monkeypatch.delenv("COORDINATION_TOKEN_FILE", raising=False)
     with pytest.raises(CoordinationAuthError) as excinfo:
-        CoordinationClient("http://127.0.0.1:1", token="")
-    assert _names_the_remedy(str(excinfo.value))
+        CoordinationClient("http://127.0.0.1:1")
+    assert "COORDINATION_TOKEN_FILE" in str(excinfo.value)
 
 
-def test_coordination_client_names_the_remedy_for_a_refused_token(coordination_address):
+def test_coordination_client_raises_an_auth_error_for_a_refused_token(coordination_address):
     host, port = coordination_address
-    client = CoordinationClient(f"http://{host}:{port}", token="another-secret")
+    client = CoordinationClient(f"http://{host}:{port}", token=lambda: "forged")
     ref = SideEffectRef(task_id="T-1", execution_id="e-1", operation="op", target="t")
-    with pytest.raises(CoordinationAuthError) as excinfo:
+    with pytest.raises(CoordinationAuthError):
         asyncio.run(client.reserve_side_effect(ref))
-    assert _names_the_remedy(str(excinfo.value))
+
+
+def _tenant_client(url: str, tenant: str) -> CoordinationClient:
+    return CoordinationClient(url, token=lambda: f"{tenant}-token")
 
 
 def test_two_tenants_claim_and_sequence_the_same_ticket_through_the_service(
     coordination_address,
 ):
     host, port = coordination_address
-    client = CoordinationClient(f"http://{host}:{port}", token=SHARED_SECRET)
+    url = f"http://{host}:{port}"
 
     async def _both_tenants() -> list[object]:
         claims = [
-            await client.try_claim(
-                WorkUnit("ADEV-1", "unit-1", f"e-{tenant}", "agent", tenant=tenant)
+            await _tenant_client(url, tenant).try_claim(
+                WorkUnit("ADEV-1", "unit-1", f"e-{tenant}", "agent")
             )
             for tenant in ("alpha", "beta")
         ]
         sequenced = [
-            await client.admit_sequence(
-                SequencedAction("ADEV-1", f"e-{tenant}", sequence, tenant=tenant)
+            await _tenant_client(url, tenant).admit_sequence(
+                SequencedAction("ADEV-1", f"e-{tenant}", sequence)
             )
             for tenant, sequence in (("alpha", 5), ("beta", 1))
         ]
@@ -235,12 +263,9 @@ def test_two_tenants_claim_and_sequence_the_same_ticket_through_the_service(
     assert (alpha_write.outcome, beta_write.outcome) == (ADMITTED, ADMITTED)
 
 
-def test_a_missing_shared_secret_fails_the_claim_activity_without_retry(monkeypatch):
+def test_a_missing_token_file_fails_the_claim_activity_without_retry(monkeypatch):
     """Temporal retries a bare RuntimeError forever, which a config error never outgrows."""
-    monkeypatch.setattr(
-        "services.orchestration.coordination_client.get_settings",
-        lambda: hermetic_settings(coordination_shared_secret=""),
-    )
+    monkeypatch.delenv("COORDINATION_TOKEN_FILE", raising=False)
     request = ClaimRequest(
         task_id="T-1",
         execution_id="e-1",
@@ -253,7 +278,7 @@ def test_a_missing_shared_secret_fails_the_claim_activity_without_retry(monkeypa
         asyncio.run(claim_work_unit(request))
 
     assert excinfo.value.non_retryable is True
-    assert _names_the_remedy(str(excinfo.value))
+    assert "COORDINATION_TOKEN_FILE" in str(excinfo.value)
 
 
 def test_github_verification_fails_on_an_empty_secret():
@@ -264,23 +289,17 @@ def test_jira_verification_fails_on_an_empty_secret():
     assert verify_jira_signature("", b"{}", "sha256=deadbeef") is False
 
 
-def test_webhook_mode_without_a_secret_refuses_to_start(monkeypatch):
-    monkeypatch.setattr(
-        "services.orchestration.webhook.server.load_integrations_config",
-        lambda settings: _ModesConfig({"pr_closed": "webhook", "jira_intake": "hybrid"}),
-    )
+def test_webhook_mode_without_a_secret_refuses_to_start():
+    modes = _ModesConfig({"pr_closed": "webhook", "jira_intake": "hybrid"})
     with pytest.raises(SystemExit) as excinfo:
-        require_webhook_secrets(hermetic_settings())
+        require_webhook_secrets(hermetic_settings(tenant="adp"), modes=lambda tenant: modes)
     assert "GITHUB_WEBHOOK_SECRET" in str(excinfo.value)
     assert "JIRA_WEBHOOK_SECRET" in str(excinfo.value)
 
 
-def test_polling_mode_starts_without_a_secret(monkeypatch):
-    monkeypatch.setattr(
-        "services.orchestration.webhook.server.load_integrations_config",
-        lambda settings: _ModesConfig({"pr_closed": "polling", "jira_intake": "polling"}),
-    )
-    require_webhook_secrets(hermetic_settings())
+def test_polling_mode_starts_without_a_secret():
+    modes = _ModesConfig({"pr_closed": "polling", "jira_intake": "polling"})
+    require_webhook_secrets(hermetic_settings(tenant="adp"), modes=lambda tenant: modes)
 
 
 class _ModesConfig:

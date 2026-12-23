@@ -3,10 +3,12 @@
 Terraform registers the task definitions and leaves the server service at its current task
 definition and count. This runs the admin-tools schema task to completion, replaces the server
 tasks with tasks of the task definition Terraform last registered at the configured count, waits
-for them to settle, runs the namespace task, and replaces the UI tasks. A schema task that does
-not exit 0 stops the deploy before the server changes, so a server never starts against a schema
-older than it needs. The server and the UI read the TLS secrets only when a task starts, so the
-replacement also loads certificates that `inv temporal-certs put` wrote.
+for them to settle, runs the namespace task, which registers the platform namespace through the
+server's internal frontend, and replaces a running UI task. A schema task that does not exit 0
+stops the deploy before the server changes, so a server never starts against a schema older than
+it needs. The server and the UI read the TLS secrets only when a task starts, so the replacement
+also loads certificates that `inv temporal-certs put` wrote. The UI runs only while
+`inv temporal-ui` holds it open, so a UI service at zero tasks is left as it is.
 """
 
 from __future__ import annotations
@@ -16,9 +18,7 @@ import json
 import os
 from typing import Any
 
-from services import process
-
-from scripts.temporal_certs import COMPOSITION_ROOT
+from scripts.temporal_certs import terraform_output
 
 TASK_WAIT = {"Delay": 10, "MaxAttempts": 90}
 SERVICE_WAIT = {"Delay": 15, "MaxAttempts": 80}
@@ -63,11 +63,23 @@ def run_admin_tools(ecs: Any, deploy: dict[str, Any], action: str) -> None:
 
 
 def roll_server(ecs: Any, deploy: dict[str, Any]) -> None:
+    """Move the server to the task definition and the load balancers Terraform last set.
+
+    The load balancers name container ports of the task definition, so both change in one update.
+    """
     ecs.update_service(
         cluster=deploy["cluster"],
         service=deploy["server_service"],
         taskDefinition=deploy["server_task_definition"],
         desiredCount=deploy["server_count"],
+        loadBalancers=[
+            {
+                "targetGroupArn": balancer["target_group_arn"],
+                "containerName": balancer["container_name"],
+                "containerPort": balancer["container_port"],
+            }
+            for balancer in deploy["server_load_balancers"]
+        ],
         forceNewDeployment=True,
     )
     print(
@@ -80,6 +92,10 @@ def roll_server(ecs: Any, deploy: dict[str, Any]) -> None:
 
 
 def restart_ui(ecs: Any, deploy: dict[str, Any]) -> None:
+    described = ecs.describe_services(cluster=deploy["cluster"], services=[deploy["ui_service"]])
+    if not described["services"][0]["desiredCount"]:
+        print(f"[temporal-deploy] {deploy['ui_service']} runs no task, so none is replaced")
+        return
     ecs.update_service(
         cluster=deploy["cluster"], service=deploy["ui_service"], forceNewDeployment=True
     )
@@ -103,16 +119,7 @@ def deploy(ecs: Any, settings: dict[str, Any]) -> None:
 
 
 def _terraform_deploy(env: dict[str, str]) -> dict[str, Any]:
-    result = process.run(
-        ["terraform", f"-chdir={COMPOSITION_ROOT}", "output", "-json", "temporal_deploy"],
-        timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if result.returncode != 0:
-        raise DeployError(f"terraform output failed: {result.stderr.strip()}")
-    return json.loads(result.stdout) or {}
+    return json.loads(terraform_output("temporal_deploy", env, DeployError)) or {}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -127,13 +134,31 @@ def main(argv: list[str] | None = None) -> int:
     configure_aws_fips(settings)
     import boto3
 
-    ecs = boto3.Session(region_name=args.region or settings.aws_region).client("ecs")
+    from scripts import deployed_images
+
+    session = boto3.Session(region_name=args.region or settings.aws_region)
+    ecs = session.client("ecs")
+    deploy_output = _terraform_deploy(dict(os.environ))
     try:
-        deploy(ecs, _terraform_deploy(dict(os.environ)))
+        deploy(ecs, deploy_output)
     except DeployError as exc:
         print(f"[temporal-deploy] {exc}")
         return 1
-    print("[temporal-deploy] the server runs the current task definition and the namespace exists")
+    definitions = list(deployed_images.task_definitions_in(deploy_output))
+    if deploy_output.get("ui_service"):
+        ui = ecs.describe_services(
+            cluster=deploy_output["cluster"], services=[deploy_output["ui_service"]]
+        )["services"]
+        definitions += [service["taskDefinition"] for service in ui]
+    deployed_images.protect(
+        session.client("ecr"),
+        deployed_images.task_definition_images(ecs, definitions),
+        "[temporal-deploy]",
+    )
+    print(
+        "[temporal-deploy] the server runs the current task definition and the platform "
+        "namespace exists"
+    )
     return 0
 
 

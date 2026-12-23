@@ -96,6 +96,18 @@ if [[ -z "$task_id" || "$task_id" == "null" ]]; then
   exit 1
 fi
 
+session_pid=""
+cleanup() {
+  trap - EXIT INT TERM
+  if [[ -n "$session_pid" ]]; then
+    kill "$session_pid" 2>/dev/null || true
+    wait "$session_pid" 2>/dev/null || true
+  fi
+  echo "[jumphost] stopping task ${task_id}" >&2
+  aws ecs stop-task --cluster "$cluster" --task "$task_id" --reason "port forward ended" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
 echo "[jumphost] waiting for task ${task_id} to reach RUNNING" >&2
 aws ecs wait tasks-running --cluster "$cluster" --tasks "$task_id"
 
@@ -125,15 +137,6 @@ aws ssm start-session \
   --document-name AWS-StartPortForwardingSessionToRemoteHost \
   --parameters "host=${remote_host},portNumber=${remote_port},localPortNumber=${local_port}" &
 session_pid=$!
-
-cleanup() {
-  trap - EXIT INT TERM
-  if [[ -n "${session_pid:-}" ]]; then
-    kill "$session_pid" 2>/dev/null || true
-    wait "$session_pid" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT INT TERM
 
 if [[ "$keepalive" -gt 0 ]]; then
   echo "[jumphost] keepalive every ${keepalive}s to hold the SSM session open" >&2

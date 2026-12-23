@@ -4,7 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scripts.config import Settings, to_host_hostport, to_host_url
+import pytest
+from scripts.config import (
+    ExampleSecretError,
+    Settings,
+    get_settings,
+    to_host_hostport,
+    to_host_url,
+)
 from services.integration.jira.credentials import acceptance_field, allowed_projects
 from tests.support import hermetic_settings
 
@@ -22,10 +29,8 @@ def test_jira_allowlist_and_acceptance_field_are_read_from_the_config(tmp_path: 
         "config_version: 1\nallowlist:\n  - ' AGENTDEV '\n  - ''\n"
         "acceptance_field: customfield_10\n",
     )
-    settings = hermetic_settings()
-
-    assert allowed_projects(settings, environment="local", root=tmp_path) == {"AGENTDEV"}
-    assert acceptance_field(settings, environment="local", root=tmp_path) == "customfield_10"
+    assert allowed_projects(root=tmp_path) == {"AGENTDEV"}
+    assert acceptance_field(root=tmp_path) == "customfield_10"
 
 
 def test_region_and_profile_defaults_are_fedramp_aligned():
@@ -122,3 +127,64 @@ def test_a_configured_local_artifacts_root_is_used_as_given():
     settings = hermetic_settings(source_control_local_artifacts_root="/srv/artifacts")
 
     assert settings.local_artifacts_root() == "/srv/artifacts"
+
+
+def _platform_env(tmp_path: Path, monkeypatch, body: str) -> None:
+    import scripts.env_file
+
+    directory = tmp_path / "config" / "local"
+    directory.mkdir(parents=True)
+    (directory / "platform.env").write_text(body, encoding="utf-8")
+    monkeypatch.setattr(scripts.env_file, "CHECKOUT_ROOT", tmp_path)
+    monkeypatch.delenv("TENANT", raising=False)
+    monkeypatch.setenv("PLATFORM_IN_CONTAINER", "1")
+
+
+@pytest.mark.parametrize(
+    ("body", "setting"),
+    [
+        ("LITELLM_MASTER_KEY=change-me-locally\n", "LITELLM_MASTER_KEY"),
+        (
+            "DATABASE_URL=postgresql+asyncpg://platform:change-me-locally@postgres:5432/db\n",
+            "DATABASE_URL",
+        ),
+        ("LOCAL_IDENTITY_ISSUER_KEY=change-me-locally\n", "LOCAL_IDENTITY_ISSUER_KEY"),
+    ],
+)
+def test_a_platform_service_refuses_to_start_with_an_example_secret(
+    tmp_path, monkeypatch, body, setting
+):
+    _platform_env(tmp_path, monkeypatch, body)
+
+    with pytest.raises(ExampleSecretError, match=setting):
+        get_settings()
+
+
+def test_a_platform_service_refuses_an_example_secret_from_its_environment(tmp_path, monkeypatch):
+    _platform_env(tmp_path, monkeypatch, "LOG_LEVEL=INFO\n")
+    monkeypatch.setenv("MODEL_KEY_DERIVATION_SECRET", "change-me-locally")
+
+    with pytest.raises(ExampleSecretError, match="MODEL_KEY_DERIVATION_SECRET"):
+        get_settings()
+
+
+def test_a_tenant_process_and_a_host_tool_are_not_refused(tmp_path, monkeypatch):
+    _platform_env(tmp_path, monkeypatch, "LITELLM_MASTER_KEY=change-me-locally\n")
+    monkeypatch.setenv("TENANT", "adp")
+    assert get_settings().litellm_master_key == "change-me-locally"
+
+    get_settings.cache_clear()
+    monkeypatch.delenv("TENANT")
+    monkeypatch.delenv("PLATFORM_IN_CONTAINER")
+    assert get_settings().litellm_master_key == "change-me-locally"
+
+
+def test_a_platform_service_starts_with_generated_secrets(tmp_path, monkeypatch):
+    _platform_env(
+        tmp_path,
+        monkeypatch,
+        "LITELLM_MASTER_KEY=sk-generated\n"
+        "DATABASE_URL=postgresql+asyncpg://platform:generated@postgres:5432/db\n",
+    )
+
+    assert get_settings().litellm_master_key == "sk-generated"

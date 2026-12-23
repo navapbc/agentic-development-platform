@@ -61,6 +61,7 @@ def _receipt_event_id(action: SequencedAction) -> str:
 def _receipt_values(action: SequencedAction, current: int) -> dict[str, Any]:
     return {
         "event_id": _receipt_event_id(action),
+        "tenant": action.tenant,
         "task_id": action.task_id,
         "execution_id": action.execution_id,
         "event_type": "side_effect_discarded",

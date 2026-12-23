@@ -1,0 +1,23 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DelegateToTheAccount",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:${partition}:iam::${account_id}:root"},
+      "Action": ["sns:Publish", "sns:Subscribe", "sns:ListSubscriptionsByTopic", "sns:GetTopicAttributes", "sns:SetTopicAttributes", "sns:DeleteTopic"],
+      "Resource": "arn:${partition}:sns:${region}:${account_id}:${name_prefix}-tenant-${tenant}-alerts"
+    },
+    {
+      "Sid": "DenyOtherTenants",
+      "Effect": "Deny",
+      "Principal": {"AWS": "*"},
+      "Action": ["sns:Publish", "sns:Subscribe", "sns:ListSubscriptionsByTopic"],
+      "Resource": "arn:${partition}:sns:${region}:${account_id}:${name_prefix}-tenant-${tenant}-alerts",
+      "Condition": {
+        "Null": {"aws:PrincipalTag/tenant": "false"},
+        "StringNotEquals": {"aws:PrincipalTag/tenant": "${tenant}"}
+      }
+    }
+  ]
+}

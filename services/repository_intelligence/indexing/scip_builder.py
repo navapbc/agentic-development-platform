@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,8 +14,8 @@ from services import process
 from services.repository_intelligence.indexing.scip_index import ScipIndex
 from services.repository_intelligence.languages import Language
 
-DEFAULT_SCIP_PYTHON_CMD = "npx --yes @sourcegraph/scip-python@0.6.6"
-DEFAULT_SCIP_TYPESCRIPT_CMD = "npx --yes @sourcegraph/scip-typescript@0.3.14"
+DEFAULT_SCIP_PYTHON_CMD = "scip-python"
+DEFAULT_SCIP_TYPESCRIPT_CMD = "scip-typescript"
 DEFAULT_SCIP_JAVA_CMD = "scip-java"
 DEFAULT_SCIP_RUBY_CMD = "scip-ruby"
 DEFAULT_SCIP_CLI = "scip"
@@ -37,6 +39,7 @@ class ScipIndexer:
     inject_python_venv: bool = False
     infer_tsconfig_when_missing: bool = False
     sorbet_style: bool = False
+    builds_in_tree: bool = False
     version: str | None = None
 
     def index_argv(
@@ -83,6 +86,7 @@ SCIP_PYTHON_INDEXER = ScipIndexer(
     uses_project_flags=True,
     extra_args=("--quiet",),
     inject_python_venv=True,
+    version="0.6.8",
 )
 
 SCIP_TYPESCRIPT_INDEXER = ScipIndexer(
@@ -90,12 +94,14 @@ SCIP_TYPESCRIPT_INDEXER = ScipIndexer(
     language_id="typescript",
     source_suffixes=(".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"),
     infer_tsconfig_when_missing=True,
+    version="0.6.2",
 )
 
 SCIP_JAVA_INDEXER = ScipIndexer(
     command=DEFAULT_SCIP_JAVA_CMD,
     language_id="java",
     source_suffixes=(".java",),
+    builds_in_tree=True,
     version="0.13.1",
 )
 
@@ -173,6 +179,20 @@ def build_scip_index(
 
 
 def _generate_scip(
+    repo_root: Path, project: str, version: str, indexer: ScipIndexer, output: Path
+) -> None:
+    if not indexer.builds_in_tree:
+        _run_indexer(repo_root, project, version, indexer, output)
+        return
+    # An indexer that builds the project writes its output into the tree, and the checkout is
+    # mounted read-only, so it runs in a copy without the earlier build output and git data.
+    with tempfile.TemporaryDirectory(prefix="scip-build-") as scratch:
+        copy = Path(scratch) / repo_root.name
+        shutil.copytree(repo_root, copy, ignore=shutil.ignore_patterns("target", "build", ".git"))
+        _run_indexer(copy, project, version, indexer, output)
+
+
+def _run_indexer(
     repo_root: Path, project: str, version: str, indexer: ScipIndexer, output: Path
 ) -> None:
     try:

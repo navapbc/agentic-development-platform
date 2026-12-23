@@ -22,8 +22,13 @@ locals {
       prefix      = "sk-"
       hex         = false
     }
-    review_attestation_secret = {
-      description = "HMAC key for unsigned review verdict attestations, set as REVIEW_ATTESTATION_SECRET."
+    model_key_derivation_secret = {
+      description = "Secret the tenant broker derives every run key and tenant service key from, set as MODEL_KEY_DERIVATION_SECRET."
+      prefix      = ""
+      hex         = false
+    }
+    slack_platform_action_key = {
+      description = "Key that signs the buttons of administrator Slack posts, which only the inbound webhook and the tenant-admin management plane read, set as SLACK_PLATFORM_ACTION_KEY."
       prefix      = ""
       hex         = false
     }
@@ -62,23 +67,22 @@ locals {
       prefix      = ""
       hex         = false
     }
-    coordination_shared_secret = {
-      description = "Bearer token for the coordination RPC, set as COORDINATION_SHARED_SECRET on the coordination service and on every worker."
-      prefix      = ""
-      hex         = false
-    }
   }
 
   external_secrets = {
-    github_token           = "GitHub token for the source control integration, set as GITHUB_TOKEN."
-    github_webhook_secret  = "GitHub webhook signing secret, set as GITHUB_WEBHOOK_SECRET."
-    jira_api_token         = "Jira Cloud API token, set as JIRA_API_TOKEN."
-    jira_pat               = "Jira Data Center personal access token, set as JIRA_PAT."
-    jira_webhook_secret    = "Jira webhook signing secret, set as JIRA_WEBHOOK_SECRET."
-    slack_webhook_url      = "Slack incoming webhook URL for alerts, set as SLACK_WEBHOOK_URL."
-    review_signing_key     = "OpenSSH private key that signs review verdicts, set as REVIEW_SIGNING_KEY."
-    authorship_signing_key = "OpenSSH private key that signs authored artifacts, set as AUTHORSHIP_SIGNING_KEY."
-    registry_token         = "Read-only token of an external registry such as Artifactory, set as REGISTRY_TOKEN."
+    github_token                = "GitHub token for the source control integration, set as GITHUB_TOKEN."
+    jira_api_token              = "Jira Cloud API token, set as JIRA_API_TOKEN."
+    jira_pat                    = "Jira Data Center personal access token, set as JIRA_PAT."
+    slack_webhook_url           = "Slack incoming webhook URL for alerts, set as SLACK_WEBHOOK_URL."
+    slack_shared_bot_token      = "Bot token of the shared Slack app, which only the Slack posting service reads, set as SLACK_SHARED_BOT_TOKEN."
+    slack_shared_signing_secret = "Signing secret of the shared Slack app, which only the inbound webhook reads, set as SLACK_SHARED_SIGNING_SECRET."
+    slack_shared_app_token      = "App-level token of the shared Slack app with connections:write, which only the inbound webhook reads to take clicks over Socket Mode, set as SLACK_SHARED_APP_TOKEN."
+    slack_poster_tls            = "Server certificate and key of the Slack posting service, issued from the platform CA by inv slack-poster-certs and stored as JSON with certificate and private_key."
+    litellm_tls                 = "Server certificate and key of the LiteLLM model gateway, issued from the platform CA by inv litellm-certs and stored as JSON with certificate and private_key."
+    tenant_broker_tls           = "Server certificate and key of the tenant broker, issued from the platform CA and stored as JSON with certificate and private_key."
+    coordination_tls            = "Server certificate and key of the coordination service, issued from the platform CA by inv coordination-certs and stored as JSON with certificate and private_key."
+    authorship_signing_key      = "OpenSSH private key that signs authored artifacts, set as AUTHORSHIP_SIGNING_KEY."
+    registry_token              = "Token of the read-only bot user of an external registry such as Artifactory, which only the tenant broker reads to issue each run's short-lived registry token, set as REGISTRY_BOT_TOKEN."
   }
 
   database_roles = {
@@ -138,69 +142,48 @@ resource "terraform_data" "inputs_guard" {
   }
 }
 
-data "aws_iam_policy_document" "key" {
-  count = local.enabled ? 1 : 0
-
-  statement {
-    sid       = "EnableAccountKeyAdministration"
-    actions   = ["kms:*"]
-    resources = ["*"]
-
-    principals {
-      type        = "AWS"
-      identifiers = ["arn:${local.partition}:iam::${local.account_id}:root"]
-    }
-  }
-
-  dynamic "statement" {
-    for_each = length(local.all_reader_arns) == 0 ? [] : [1]
-    content {
-      sid       = "DecryptForSecretReaders"
-      actions   = ["kms:Decrypt"]
-      resources = ["*"]
-
-      principals {
-        type        = "AWS"
-        identifiers = local.all_reader_arns
-      }
-
-      condition {
-        test     = "StringEquals"
-        variable = "kms:ViaService"
-        values   = ["secretsmanager.${var.region}.amazonaws.com"]
-      }
-    }
-  }
-
-  statement {
-    sid = "EncryptRotationFunctionLogs"
-    actions = [
-      "kms:Encrypt*",
-      "kms:Decrypt*",
-      "kms:ReEncrypt*",
-      "kms:GenerateDataKey*",
-      "kms:Describe*",
-    ]
-    resources = ["*"]
-
-    principals {
-      type        = "Service"
-      identifiers = ["logs.${var.region}.amazonaws.com"]
-    }
-
-    condition {
-      test     = "ArnLike"
-      variable = "kms:EncryptionContext:aws:logs:arn"
-      values   = ["arn:${local.partition}:logs:${var.region}:${local.account_id}:log-group:/aws/lambda/${var.name_prefix}-*-rotation"]
-    }
-  }
+locals {
+  key_policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = concat(
+      [
+        {
+          Sid       = "EnableAccountKeyAdministration"
+          Effect    = "Allow"
+          Principal = { AWS = "arn:${local.partition}:iam::${local.account_id}:root" }
+          Action    = "kms:*"
+          Resource  = "*"
+        },
+      ],
+      length(local.all_reader_arns) == 0 ? [] : [
+        {
+          Sid       = "DecryptForSecretReaders"
+          Effect    = "Allow"
+          Principal = { AWS = local.all_reader_arns }
+          Action    = "kms:Decrypt"
+          Resource  = "*"
+          Condition = { StringEquals = { "kms:ViaService" = "secretsmanager.${var.region}.amazonaws.com" } }
+        },
+      ],
+      [
+        {
+          Sid       = "EncryptRotationFunctionLogs"
+          Effect    = "Allow"
+          Principal = { Service = "logs.${var.region}.amazonaws.com" }
+          Action    = ["kms:Encrypt*", "kms:Decrypt*", "kms:ReEncrypt*", "kms:GenerateDataKey*", "kms:Describe*"]
+          Resource  = "*"
+          Condition = { ArnLike = { "kms:EncryptionContext:aws:logs:arn" = "arn:${local.partition}:logs:${var.region}:${local.account_id}:log-group:/aws/lambda/${var.name_prefix}-*-rotation" } }
+        },
+      ],
+    )
+  })
 }
 
 resource "aws_kms_key" "this" {
   count = local.enabled ? 1 : 0
 
   description             = "Encrypts the ${var.name_prefix} platform secrets and their rotation function logs."
-  policy                  = data.aws_iam_policy_document.key[0].json
+  policy                  = local.key_policy
   enable_key_rotation     = true
   deletion_window_in_days = 30
 
@@ -271,42 +254,38 @@ resource "aws_secretsmanager_secret_version" "database" {
   secret_string_wo_version = 1
 }
 
-data "aws_iam_policy_document" "secret" {
-  for_each = local.enabled ? local.secret_arns : {}
-
-  dynamic "statement" {
-    for_each = length(lookup(var.secret_readers, each.key, [])) == 0 ? [] : [1]
-    content {
-      sid       = "AllowReaders"
-      actions   = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
-      resources = ["*"]
-
-      principals {
-        type        = "AWS"
-        identifiers = var.secret_readers[each.key]
-      }
-    }
-  }
-
-  statement {
-    sid       = "DenyOtherReaders"
-    effect    = "Deny"
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = ["*"]
-
-    principals {
-      type        = "AWS"
-      identifiers = ["*"]
-    }
-
-    dynamic "condition" {
-      for_each = length(concat(lookup(var.secret_readers, each.key, []), local.rotation_role_arns[each.key])) == 0 ? [] : [1]
-      content {
-        test     = "ArnNotEquals"
-        variable = "aws:PrincipalArn"
-        values   = concat(lookup(var.secret_readers, each.key, []), local.rotation_role_arns[each.key])
-      }
-    }
+locals {
+  secret_policies = {
+    for key in keys(local.secret_arns) : key => jsonencode({
+      Version = "2012-10-17"
+      Statement = concat(
+        length(lookup(var.secret_readers, key, [])) == 0 ? [] : [
+          {
+            Sid       = "AllowReaders"
+            Effect    = "Allow"
+            Principal = { AWS = var.secret_readers[key] }
+            Action    = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"]
+            Resource  = "*"
+          },
+        ],
+        [
+          merge(
+            {
+              Sid       = "DenyOtherReaders"
+              Effect    = "Deny"
+              Principal = { AWS = "*" }
+              Action    = "secretsmanager:GetSecretValue"
+              Resource  = "*"
+            },
+            length(concat(lookup(var.secret_readers, key, []), local.rotation_role_arns[key])) == 0 ? {} : {
+              Condition = {
+                ArnNotEquals = { "aws:PrincipalArn" = concat(lookup(var.secret_readers, key, []), local.rotation_role_arns[key]) }
+              }
+            },
+          ),
+        ],
+      )
+    })
   }
 }
 
@@ -314,6 +293,6 @@ resource "aws_secretsmanager_secret_policy" "this" {
   for_each = local.enabled ? local.secret_arns : {}
 
   secret_arn          = each.value
-  policy              = data.aws_iam_policy_document.secret[each.key].json
+  policy              = local.secret_policies[each.key]
   block_public_policy = true
 }

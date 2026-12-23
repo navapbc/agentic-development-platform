@@ -8,11 +8,13 @@ from typing import Any, Protocol
 
 from database.engine import shared_platform_engine
 from database.models.schema import audit_events, executions
+from scripts.config import get_settings
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 MANIFEST_EVENT_TYPE = "determinism_manifest"
+BUNDLE_ADOPTED_EVENT = "CONFIG_BUNDLE_ADOPTED"
 
 
 @dataclass(frozen=True)
@@ -29,12 +31,16 @@ class DeterminismManifest:
     tenant: str = ""
     config_bundle: dict[str, Any] = field(default_factory=dict)
     runtime_profile: str = ""
+    image_digests: dict[str, str] = field(default_factory=dict)
+    """Each tagged image reference the run's config names, mapped to the digest reference it
+    resolved to when the run started."""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "tenant": self.tenant,
             "config_bundle": dict(self.config_bundle),
             "runtime_profile": self.runtime_profile,
+            "image_digests": dict(self.image_digests),
             "snapshot_version": self.snapshot_version,
             "repository_sha": self.repository_sha,
             "policy_bundle_version": self.policy_bundle_version,
@@ -95,28 +101,61 @@ class PostgresManifestStore:
                     event_type=MANIFEST_EVENT_TYPE,
                     policy_version=manifest.policy_bundle_version or None,
                     correlation_ids=manifest.to_dict(),
+                    tenant=manifest.tenant or get_settings().tenant,
                 )
                 .on_conflict_do_nothing(index_elements=[audit_events.c.event_id])
             )
         return ManifestRecord(event_id, manifest)
 
 
-async def recorded_config_bundle(
-    execution_id: str, engine: AsyncEngine | None = None
-) -> tuple[str, dict[str, Any]] | None:
-    """Return the tenant and config bundle identity a run's manifest recorded, or None."""
+def bundle_adopted_event_id(execution_id: str, epoch: int) -> str:
+    return f"{execution_id}:{BUNDLE_ADOPTED_EVENT}:{epoch}"
+
+
+@dataclass(frozen=True)
+class RecordedPin:
+    """What a run pinned for one pin epoch."""
+
+    tenant: str
+    config_bundle: dict[str, Any]
+    image_digests: dict[str, str] = field(default_factory=dict)
+
+
+async def recorded_pin(
+    execution_id: str, engine: AsyncEngine | None = None, *, epoch: int = 0
+) -> RecordedPin | None:
+    """Return the tenant, config bundle identity, and image digests a run pinned, or None.
+
+    Epoch 0 is what the manifest recorded, and each later epoch what a Redo adopted.
+    """
     resolved = engine or shared_platform_engine()
+    event_id = (
+        bundle_adopted_event_id(execution_id, epoch) if epoch else manifest_event_id(execution_id)
+    )
     async with resolved.connect() as conn:
         row = (
             await conn.execute(
-                select(audit_events.c.correlation_ids).where(
-                    audit_events.c.event_id == manifest_event_id(execution_id)
-                )
+                select(audit_events.c.correlation_ids).where(audit_events.c.event_id == event_id)
             )
         ).first()
-    if row is None or not row[0] or not row[0].get("config_bundle"):
+    if row is None or not row[0]:
         return None
-    return str(row[0].get("tenant") or ""), dict(row[0]["config_bundle"])
+    payload = row[0]
+    return RecordedPin(
+        tenant=str(payload.get("tenant") or ""),
+        config_bundle=dict(payload.get("config_bundle") or {}),
+        image_digests=dict(payload.get("image_digests") or {}),
+    )
+
+
+async def recorded_config_bundle(
+    execution_id: str, engine: AsyncEngine | None = None, *, epoch: int = 0
+) -> tuple[str, dict[str, Any]] | None:
+    """Return the tenant and config bundle identity a run pinned for an epoch, or None."""
+    pin = await recorded_pin(execution_id, engine, epoch=epoch)
+    if pin is None or not pin.config_bundle:
+        return None
+    return pin.tenant, pin.config_bundle
 
 
 class InMemoryManifestStore:

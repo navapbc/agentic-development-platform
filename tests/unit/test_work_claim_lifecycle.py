@@ -140,17 +140,17 @@ def _worker(env, task_queue: str, activities) -> Worker:
 
 
 async def _await_park(handle, stage: str) -> dict[str, str]:
-    state: dict[str, str] = {}
-    for _ in range(50):
-        state = await handle.query(DraftPullRequestWorkflow.suspension_state)
-        if state.get("stage") == stage:
-            return state
-        await asyncio.sleep(0.05)
-    return state
+    """Wait until the run is parked at the stage, since a signal sent before the park is dropped."""
+    async with asyncio.timeout(60):
+        while True:
+            state = await handle.query(DraftPullRequestWorkflow.suspension_state)
+            if state.get("stage") == stage:
+                return state
+            await asyncio.sleep(0.05)
 
 
 async def _live_owner_store() -> InMemoryWorkClaimStore:
-    async def owner_active(_workflow_id: str) -> bool:
+    async def owner_active(_tenant: str, _workflow_id: str) -> bool:
         return True
 
     return InMemoryWorkClaimStore(owner_active=owner_active)

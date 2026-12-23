@@ -9,12 +9,6 @@ variable "name_prefix" {
   type        = string
 }
 
-variable "tenants" {
-  description = "Names of the tenants whose bundles the bucket holds, each under tenants/<tenant>/."
-  type        = set(string)
-  default     = []
-}
-
 variable "shared_readers" {
   description = "Principal ARNs that read every tenant's prefix, such as the repository intelligence task roles and the inbound webhook role. They are exempt from the tenant read deny and still denied every tenant write. The ARNs appear only in policy conditions, so a role may be created after the bucket."
   type        = list(string)
@@ -27,10 +21,33 @@ variable "admin_principals" {
   default     = []
 }
 
+variable "administrator_registry_writers" {
+  description = "IAM principal ARNs allowed to write and delete platform/administrators.json, the registry of the administrators who run the tenant lifecycle commands. Empty denies every write of it."
+  type        = list(string)
+  default     = []
+}
+
 variable "exception_reviewers" {
   description = "Principal ARNs of the daily exception review, which reads every tenant's tenants/<tenant>/image_exceptions.yaml and no other object under tenants/. Its write access to platform/image_exceptions.yaml comes from its IAM policy."
   type        = list(string)
   default     = []
+}
+
+variable "enforce_claims_protocol" {
+  description = "Deny a bundle write under tenants/ that lacks the object tag claims-protocol=1, which a publish running the claim protocol sets on every bundle file. The tenant upload roles are exempt. Turn it on after the claims backfill."
+  type        = bool
+  default     = false
+}
+
+variable "claims_backfilled" {
+  description = "Write platform/claims-protocol.json, which every reader of shared Slack app settings on the bucket requires before it serves a tenant on the shared app. Set it with enforce_claims_protocol on a new deployment's first apply, or once inv tenant-config-claims backfill exits 0 on an existing one."
+  type        = bool
+  default     = false
+
+  validation {
+    condition     = !var.claims_backfilled || var.enforce_claims_protocol
+    error_message = "claims_backfilled requires enforce_claims_protocol, because the object states that every bundle upload runs the claim protocol."
+  }
 }
 
 variable "publish_image_policy" {
@@ -64,6 +81,12 @@ variable "access_log_bucket" {
     condition     = length(trim(var.access_log_bucket, " ")) > 0
     error_message = "access_log_bucket must name the bucket that receives S3 server access logs."
   }
+}
+
+variable "tenant_role_name_prefix" {
+  description = "Prefix of the tenant roles the management plane creates, its cluster name, whose upload roles are <prefix>-tenant-<tenant>-upload. Null uses name_prefix."
+  type        = string
+  default     = null
 }
 
 variable "tags" {

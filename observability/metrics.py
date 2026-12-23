@@ -32,7 +32,11 @@ def _build_metric_reader() -> Any | None:
         from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
-        return PeriodicExportingMetricReader(OTLPMetricExporter())
+        from observability.telemetry import collector_credentials
+
+        return PeriodicExportingMetricReader(
+            OTLPMetricExporter(credentials=collector_credentials())
+        )
     except Exception:  # noqa: BLE001
         log.warning("otlp metric exporter unavailable; metrics will not be exported", exc_info=True)
         return None

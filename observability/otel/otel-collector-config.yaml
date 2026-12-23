@@ -7,8 +7,13 @@ receivers:
     protocols:
       grpc:
         endpoint: 0.0.0.0:4317
+        tls: &server-tls
+          cert_file: /etc/otel-tls/otel-collector.pem
+          key_file: /etc/otel-tls/otel-collector-key.pem
+          min_version: "1.2"
       http:
         endpoint: 0.0.0.0:4318
+        tls: *server-tls
 
 processors:
   batch:
@@ -65,9 +70,10 @@ exporters:
   otlp/tempo:
     endpoint: tempo:4317
     tls:
-      insecure: true
+      ca_file: /etc/otel-tls/ca.pem
   prometheus:
     endpoint: 0.0.0.0:8889
+    tls: *server-tls
 
 service:
   extensions: [health_check]

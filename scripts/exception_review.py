@@ -1,16 +1,17 @@
 """Re-check the platform's and every tenant's image exceptions against the newest scans.
 
 The review flags an entry that has expired, an entry that expires within the warning window, and
-an entry whose finding a completed scan no longer reports, either the scan of the image's rebuild
+an entry with a finding a completed scan no longer reports, either the scan of the image's rebuild
 or the scan of the component's newest upstream image. `targets` lists the images the daily
 `publish-images` run scans with `inv image-scan` for the entries, and `report` renders the review
 as markdown.
 
 The files come from the source TENANT_CONFIG_BUCKET selects, platform/image_exceptions.yaml and
-tenants/<tenant>/image_exceptions.yaml in the bucket, or config/<environment>/ without it.
-`report --prune` removes the platform entries that expired or whose finding the rebuild or the
-excepted image no longer reports, through a conditional write, and lists each removal and the
-file's new version. Tenant entries are only reported, since each tenant publishes its own file.
+tenants/<tenant>/image_exceptions.yaml in the bucket, or config/local/ without it.
+`report --prune` removes the platform entries that expired, and each finding the rebuild or the
+excepted image no longer reports, dropping an entry once it lists no finding, through a
+conditional write, and lists each removal and the file's new version. Tenant entries are only
+reported, since each tenant publishes its own file.
 A missing or unreadable file is a problem, which `report` prints as a GitHub error annotation,
 writes to the --warnings file, and signals with exit code 1.
 """
@@ -58,14 +59,20 @@ class Review:
             sentences.append(f"Expired on {expires}, so the scan gate refuses the finding again.")
         elif EXPIRING in self.flags:
             sentences.append(f"Expires in {self.days_left} day(s).")
-        finding = self.exception.finding
-        clearing = [target for target, scan in self.evidence if _clears(finding, scan)]
-        if clearing:
-            named = " and the ".join(f"{t.label} `{t.image}`" for t in clearing)
-            verb = "reports" if len(clearing) == 1 else "report"
-            sentences.append(f"The {named} no longer {verb} it. Remove the entry.")
+        findings = self.exception.findings
+        by_cleared: dict[tuple[str, ...], list[Target]] = {}
+        for target, scan in self.evidence:
+            if cleared := _cleared(findings, scan):
+                by_cleared.setdefault(cleared, []).append(target)
+        for cleared, targets in by_cleared.items():
+            named = " and the ".join(f"{t.label} `{t.image}`" for t in targets)
+            verb = "reports" if len(targets) == 1 else "report"
+            sentences.append(f"The {named} no longer {verb} {_them(cleared, findings)}.")
+        if by_cleared:
+            whole = any(len(cleared) == len(findings) for cleared in by_cleared)
+            sentences.append("Remove the entry." if whole else "Remove them from the entry.")
         elif any(scan is not None and scan.completed for _, scan in self.evidence):
-            sentences.append("Every completed scan still reports it.")
+            sentences.append(f"Every completed scan still reports {_them(findings, findings)}.")
         else:
             sentences.append("No scan completed, so the finding was not re-checked.")
         return " ".join(sentences)
@@ -73,19 +80,33 @@ class Review:
     def scans(self) -> str:
         states = []
         for target, scan in self.evidence:
+            findings = self.exception.findings
+            cleared = _cleared(findings, scan)
             if scan is None or not scan.completed:
                 state = "not scanned"
-            elif _clears(self.exception.finding, scan):
-                state = "does not report it"
+            elif not cleared:
+                state = f"reports {_them(findings, findings)}"
+            elif len(cleared) == len(findings):
+                state = f"does not report {_them(findings, findings)}"
             else:
-                state = "reports it"
+                state = f"no longer reports {', '.join(cleared)}"
             states.append(f"{target.label} {state}")
         text = ", ".join(states)
         return f"{text[:1].upper()}{text[1:]}." if text else ""
 
 
-def _clears(finding: str, scan: Scan | None) -> bool:
-    return scan is not None and scan.completed and finding not in scan.findings
+def _cleared(findings: Sequence[str], scan: Scan | None) -> tuple[str, ...]:
+    """Return the findings a completed scan no longer reports."""
+    if scan is None or not scan.completed:
+        return ()
+    return tuple(finding for finding in findings if finding not in scan.findings)
+
+
+def _them(named: Sequence[str], findings: Sequence[str]) -> str:
+    """Name findings as `it` or `them` when they are all of the entry's, else by their IDs."""
+    if len(named) == len(findings):
+        return "it" if len(findings) == 1 else "them"
+    return ", ".join(named)
 
 
 @dataclass(frozen=True)
@@ -105,10 +126,18 @@ class Loaded:
 
 
 @dataclass(frozen=True)
+class Removal:
+    """The findings the review removes from one entry, every one of them for the whole entry."""
+
+    findings: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True)
 class Pruned:
     location: str
     version: str
-    removed: tuple[tuple[Any, str], ...]
+    removed: tuple[tuple[Any, Removal], ...]
 
 
 def _settings() -> Any:
@@ -150,28 +179,35 @@ def load_tenants(settings: Any) -> list[Loaded]:
     return loaded
 
 
-def removal_reason(entry: Review) -> str:
-    """Return why the review removes a platform entry, or an empty string to keep it."""
+def removal(entry: Review) -> Removal | None:
+    """Return the findings the review removes from a platform entry and why, or None."""
+    findings = entry.exception.findings
     if EXPIRED in entry.flags:
-        return f"expired on {entry.exception.expires.isoformat()}"
+        return Removal(findings, f"expired on {entry.exception.expires.isoformat()}")
     for target, scan in entry.evidence:
-        if target.label in (REBUILD, EXCEPTED) and _clears(entry.exception.finding, scan):
-            return f"the {target.label} `{target.image}` no longer reports it"
-    return ""
+        if target.label in (REBUILD, EXCEPTED) and (cleared := _cleared(findings, scan)):
+            return Removal(
+                cleared,
+                f"the {target.label} `{target.image}` no longer reports {_them(cleared, findings)}",
+            )
+    return None
 
 
 def prune(file: Any, reviews: Sequence[Review]) -> Pruned:
-    """Remove the platform entries `removal_reason` names, keeping any entry written since."""
+    """Remove what `removal` names from the platform entries, keeping any entry written since."""
     from services.integration.image_exceptions import update
     from services.integration.image_policy import PLATFORM_SCOPE
 
-    reasons = {entry.exception: reason for entry in reviews if (reason := removal_reason(entry))}
-    if not reasons:
+    plans = {entry.exception: plan for entry in reviews if (plan := removal(entry))}
+    if not plans:
         return Pruned(file.location, "", ())
-    result = update(
-        file, lambda current: tuple(e for e in current if e not in reasons), scope=PLATFORM_SCOPE
-    )
-    removed = tuple((e, reasons[e]) for e in result.before if e not in result.after)
+
+    def apply(current: tuple[Any, ...]) -> tuple[Any, ...]:
+        kept = [e.without(plans[e].findings) if e in plans else e for e in current]
+        return tuple(e for e in kept if e is not None)
+
+    result = update(file, apply, scope=PLATFORM_SCOPE)
+    removed = tuple((e, plans[e]) for e in result.before if e in plans and e not in result.after)
     return Pruned(result.location, result.version if result.written else "", removed)
 
 
@@ -238,7 +274,7 @@ def review(
             (target, scans.get(target.image))
             for target in targets_for(exception, manifest, releases)
         )
-        if any(_clears(exception.finding, scan) for _, scan in evidence):
+        if any(_cleared(exception.findings, scan) for _, scan in evidence):
             flags.append(CLEARED)
         reviews.append(Review(exception, days_left, tuple(flags), evidence))
     return reviews
@@ -266,7 +302,7 @@ def section(
     lines += [
         f"{source} {len(reviews)} exception(s) reviewed on {today.isoformat()}, "
         f"{counts[EXPIRED]} expired, {counts[EXPIRING]} expiring within {warn_days} days, and "
-        f"{counts[CLEARED]} whose finding a completed scan no longer reports.",
+        f"{counts[CLEARED]} with a finding a completed scan no longer reports.",
         "",
         "| Image | Finding | Expires | Review | Scans |",
         "| --- | --- | --- | --- | --- |",
@@ -274,15 +310,16 @@ def section(
     for entry in sorted(reviews, key=lambda r: (not r.flags, r.days_left)):
         exception = entry.exception
         lines.append(
-            f"| `{exception.image}` | {cell(exception.finding)} | {exception.expires.isoformat()} "
+            f"| `{exception.image}` | {cell(', '.join(exception.findings))} "
+            f"| {exception.expires.isoformat()} "
             f"| {cell(entry.describe())} | {cell(entry.scans())} |"
         )
     lines.append("")
     if pruned is not None and pruned.removed:
         lines += [f"Removed from `{pruned.location}`, now at version `{pruned.version}`:", ""]
         lines += [
-            f"- {cell(exception.finding)} in `{exception.image}`, {reason}"
-            for exception, reason in pruned.removed
+            f"- {cell(', '.join(plan.findings))} in `{exception.image}`, {plan.reason}"
+            for exception, plan in pruned.removed
         ]
         lines.append("")
     if not loaded.platform:
@@ -333,7 +370,10 @@ def main(argv: list[str] | None = None) -> int:
             if loaded.problem:
                 print(f"{loaded.location}: {loaded.problem}", file=sys.stderr)
         found = {
-            target.image: {"name": f"{exception.finding} {target.label}", "image": target.image}
+            target.image: {
+                "name": f"{', '.join(exception.findings)} {target.label}",
+                "image": target.image,
+            }
             for loaded in files
             for exception in loaded.exceptions
             for target in targets_for(exception, manifest, releases)

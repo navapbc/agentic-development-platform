@@ -54,6 +54,9 @@ from services.coordination.sequencing import (
     SequenceGate,
 )
 
+SERVICE = "coordination"
+PORT = 8130
+
 __all__ = [
     "ACTIVE",
     "ADMITTED",

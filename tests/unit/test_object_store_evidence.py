@@ -20,21 +20,40 @@ from services.review.evidence import (
 )
 from tests.support import hermetic_settings
 
+TENANT_KEY = "arn:aws:kms:us-east-1:111111111111:key/tenant-adp"
+
 
 class _FakeS3:
+    """Honours If-None-Match as S3 does, answering 412 for a key that exists."""
+
     def __init__(self) -> None:
         self.objects: dict[tuple[str, str], bytes] = {}
         self.puts: list[dict] = []
-
-    def head_object(self, *, Bucket: str, Key: str) -> dict:
-        if (Bucket, Key) not in self.objects:
-            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
-        return {}
+        self.refused: list[dict] = []
+        self.calls: list[str] = []
 
     def put_object(self, **kwargs: object) -> dict:
+        key = (str(kwargs["Bucket"]), str(kwargs["Key"]))
+        if kwargs.get("IfNoneMatch") == "*" and key in self.objects:
+            self.refused.append(kwargs)
+            raise ClientError(
+                {
+                    "Error": {"Code": "PreconditionFailed"},
+                    "ResponseMetadata": {"HTTPStatusCode": 412},
+                },
+                "PutObject",
+            )
         self.puts.append(kwargs)
-        self.objects[(str(kwargs["Bucket"]), str(kwargs["Key"]))] = bytes(kwargs["Body"])  # type: ignore[arg-type]
+        self.objects[key] = bytes(kwargs["Body"])  # type: ignore[arg-type]
         return {}
+
+    def head_bucket(self, **kwargs: object) -> dict:
+        self.calls.append("head_bucket")
+        return {}
+
+    def get_object_lock_configuration(self, **kwargs: object) -> dict:
+        self.calls.append("get_object_lock_configuration")
+        return {"ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"}}
 
 
 class _CapturingIndex:
@@ -63,12 +82,13 @@ def _settings(**overrides):
         evidence_object_store_bucket="evidence",
         evidence_object_lock_mode="COMPLIANCE",
         evidence_retention_days=30,
+        tenant="adp",
         **overrides,
     )
 
 
-def _writer(client: _FakeS3) -> ObjectStoreWriter:
-    writer = ObjectStoreWriter(_settings())
+def _writer(client: _FakeS3, settings=None) -> ObjectStoreWriter:
+    writer = ObjectStoreWriter(settings or _settings())
     writer._client = client
     return writer
 
@@ -84,7 +104,7 @@ async def test_write_puts_content_addressed_object_under_object_lock():
     assert len(client.puts) == 1
     put = client.puts[0]
     assert put["Bucket"] == "evidence"
-    assert put["Key"] == "evidence/exec-1/sha256:deadbeef"
+    assert put["Key"] == "tenants/adp/evidence/exec-1/sha256:deadbeef"
     assert put["ObjectLockMode"] == "COMPLIANCE"
     assert isinstance(put["ObjectLockRetainUntilDate"], datetime)
 
@@ -93,7 +113,7 @@ async def test_index_record_carries_the_object_location():
     index, client = _CapturingIndex(), _FakeS3()
     await _sink(index, client).persist(_record())
 
-    assert index.records[-1].location == "s3://evidence/evidence/exec-1/sha256:deadbeef"
+    assert index.records[-1].location == "s3://evidence/tenants/adp/evidence/exec-1/sha256:deadbeef"
 
 
 async def test_repeated_write_of_same_content_is_idempotent():
@@ -103,7 +123,35 @@ async def test_repeated_write_of_same_content_is_idempotent():
     await sink.persist(_record())
 
     assert len(client.puts) == 1
+    assert len(client.refused) == 1
     assert len(index.records) == 2
+    assert index.records[-1].location == "s3://evidence/tenants/adp/evidence/exec-1/sha256:deadbeef"
+
+
+async def test_every_write_is_conditional_on_the_key_being_absent():
+    index, client = _CapturingIndex(), _FakeS3()
+    await _sink(index, client).persist(_record())
+
+    assert client.puts[0]["IfNoneMatch"] == "*"
+
+
+async def test_a_write_encrypts_with_the_tenant_key_when_the_tenant_has_one():
+    client = _FakeS3()
+    settings = _settings().model_copy(update={"tenant_kms_key_arn": TENANT_KEY})
+    await ObjectStoreEvidenceSink(
+        index=_CapturingIndex(), settings=settings, writer=_writer(client, settings)
+    ).persist(_record())
+
+    put = client.puts[0]
+    assert (put["ServerSideEncryption"], put["SSEKMSKeyId"]) == ("aws:kms", TENANT_KEY)
+
+
+async def test_a_write_without_a_tenant_key_leaves_encryption_to_the_bucket():
+    client = _FakeS3()
+    await _sink(_CapturingIndex(), client).persist(_record())
+
+    assert "ServerSideEncryption" not in client.puts[0]
+    assert "SSEKMSKeyId" not in client.puts[0]
 
 
 async def test_record_retention_days_override_the_configured_window():
@@ -175,15 +223,39 @@ def test_evidence_record_rejects_unknown_classification():
         _record(classification="final")
 
 
-async def test_head_object_non_404_error_propagates():
+async def test_a_refused_write_other_than_a_precondition_propagates():
     index, client = _CapturingIndex(), _FakeS3()
 
-    def _raise(*, Bucket: str, Key: str) -> dict:
-        raise ClientError({"Error": {"Code": "AccessDenied"}}, "HeadObject")
+    def _raise(**kwargs: object) -> dict:
+        raise ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
 
-    client.head_object = _raise  # type: ignore[method-assign]
+    client.put_object = _raise  # type: ignore[method-assign]
     with pytest.raises(ClientError):
         await _sink(index, client).persist(_record())
+    assert index.records == []
+
+
+def test_the_startup_check_reads_only_the_lock_configuration():
+    client = _FakeS3()
+    _writer(client).check_reachable_and_locked()
+
+    assert client.calls == ["get_object_lock_configuration"]
+
+
+def test_the_startup_check_refuses_a_bucket_without_object_lock():
+    from services.review.evidence import EvidenceObjectStoreConfigError
+
+    client = _FakeS3()
+
+    def _unlocked(**kwargs: object) -> dict:
+        raise ClientError(
+            {"Error": {"Code": "ObjectLockConfigurationNotFoundError"}},
+            "GetObjectLockConfiguration",
+        )
+
+    client.get_object_lock_configuration = _unlocked  # type: ignore[method-assign]
+    with pytest.raises(EvidenceObjectStoreConfigError):
+        _writer(client).check_reachable_and_locked()
 
 
 def test_preflight_is_a_noop_when_disabled():
@@ -216,16 +288,26 @@ async def test_audit_object_is_a_noop_when_disabled():
     assert client.puts == []
 
 
-async def test_audit_object_writes_under_the_audit_prefix():
+async def test_audit_object_writes_under_its_tenants_audit_prefix():
     client = _FakeS3()
     location = await persist_audit_object(
-        {"event_id": "e1", "event_type": "REVIEW_COMPLETED"},
+        {"event_id": "e1", "event_type": "REVIEW_COMPLETED", "tenant": "adp"},
         settings=_settings(),
         writer=_writer(client),
     )
-    assert location == "s3://evidence/audit/e1"
-    assert client.puts[0]["Key"] == "audit/e1"
+    assert location == "s3://evidence/tenants/adp/audit/e1"
+    assert client.puts[0]["Key"] == "tenants/adp/audit/e1"
     assert client.puts[0]["ObjectLockMode"] == "COMPLIANCE"
+
+
+async def test_an_audit_object_of_no_tenant_writes_under_the_platform_prefix():
+    client = _FakeS3()
+    location = await persist_audit_object(
+        {"event_id": "e1", "event_type": "tenant_onboarded", "tenant": ""},
+        settings=_settings(),
+        writer=_writer(client),
+    )
+    assert location == "s3://evidence/platform/audit/e1"
 
 
 async def test_audit_object_repeated_write_is_idempotent():

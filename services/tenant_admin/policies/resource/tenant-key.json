@@ -1,0 +1,19 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "EnableAccountKeyAdministration",
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:${partition}:iam::${account_id}:root"},
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "LetTheManagementPlaneUpdateThePolicy",
+      "Effect": "Allow",
+      "Principal": {"AWS": "${management_role_arn}"},
+      "Action": "kms:PutKeyPolicy",
+      "Resource": "*"
+    }
+  ]
+}

@@ -26,7 +26,7 @@ from services.orchestration.intake_cursor import (
 )
 
 _INTAKE_START = "intake_start"
-_TERMINAL_STATES = ("COMPLETED", "FAILED", "CANCELLED")
+TERMINAL_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TENANT_REMOVED")
 
 
 class WorkflowLiveness(StrEnum):
@@ -106,6 +106,8 @@ class IntakeRetryStore(Protocol):
 
     async def clear_work_claims(self, issue_key: str) -> int: ...
 
+    async def mark_execution_cancelled(self, execution_id: str) -> int: ...
+
 
 async def retry_intake(
     issue_key: str,
@@ -155,19 +157,14 @@ async def retry_intake(
 
 
 class PostgresIntakeRetryStore:
-    """Read and clear the intake state one tenant recorded for an issue.
-
-    An execution without a tenant belongs to the store of the empty tenant only.
-    """
+    """Read and clear the intake state one tenant recorded for an issue."""
 
     def __init__(self, engine: AsyncEngine, *, tenant: str) -> None:
         self._engine = engine
         self._tenant = tenant
 
     def _tenant_executions(self) -> ColumnElement[bool]:
-        if self._tenant:
-            return executions.c.tenant == self._tenant
-        return executions.c.tenant.is_(None)
+        return executions.c.tenant == self._tenant
 
     def _in_scope(self, target: str, repo: str | None) -> bool:
         if intake_start_target_tenant(target) != self._tenant:
@@ -198,6 +195,7 @@ class PostgresIntakeRetryStore:
                         side_effects.c.status,
                         side_effects.c.result,
                     )
+                    .where(side_effects.c.tenant == self._tenant)
                     .where(side_effects.c.task_id == issue_key)
                     .where(side_effects.c.operation == _INTAKE_START)
                 )
@@ -214,7 +212,7 @@ class PostgresIntakeRetryStore:
                     select(executions.c.execution_id, executions.c.state, executions.c.workflow_id)
                     .where(executions.c.task_id == issue_key)
                     .where(self._tenant_executions())
-                    .where(executions.c.state.not_in(_TERMINAL_STATES))
+                    .where(executions.c.state.not_in(TERMINAL_STATES))
                 )
             ).all()
         return {
@@ -230,7 +228,11 @@ class PostgresIntakeRetryStore:
         }
 
     async def clear_intake_dedup(self, issue_key: str, repo: str | None) -> int:
-        clause = (side_effects.c.task_id == issue_key) & (side_effects.c.operation == _INTAKE_START)
+        clause = (
+            (side_effects.c.tenant == self._tenant)
+            & (side_effects.c.task_id == issue_key)
+            & (side_effects.c.operation == _INTAKE_START)
+        )
         async with self._engine.begin() as conn:
             candidates = (
                 await conn.execute(
@@ -244,7 +246,9 @@ class PostgresIntakeRetryStore:
                 return 0
             return (
                 await conn.execute(
-                    delete(side_effects).where(side_effects.c.side_effect_key.in_(keys))
+                    delete(side_effects)
+                    .where(side_effects.c.tenant == self._tenant)
+                    .where(side_effects.c.side_effect_key.in_(keys))
                 )
             ).rowcount or 0
 
@@ -255,8 +259,19 @@ class PostgresIntakeRetryStore:
                     update(executions)
                     .where(executions.c.task_id == issue_key)
                     .where(self._tenant_executions())
-                    .where(executions.c.state.not_in(_TERMINAL_STATES))
+                    .where(executions.c.state.not_in(TERMINAL_STATES))
                     .values(state="FAILED")
+                )
+            ).rowcount or 0
+
+    async def mark_execution_cancelled(self, execution_id: str) -> int:
+        async with self._engine.begin() as conn:
+            return (
+                await conn.execute(
+                    update(executions)
+                    .where(executions.c.execution_id == execution_id)
+                    .where(self._tenant_executions())
+                    .values(state="CANCELLED")
                 )
             ).rowcount or 0
 
@@ -319,6 +334,7 @@ def audit_retry(engine: AsyncEngine, settings: Settings) -> RetryAudit:
 
         event = {
             "event_id": uuid.uuid4().hex,
+            "tenant": settings.tenant,
             "task_id": issue_key,
             "execution_id": "",
             "event_type": "intake_retry",
@@ -327,9 +343,9 @@ def audit_retry(engine: AsyncEngine, settings: Settings) -> RetryAudit:
             "reason": "operator retriggered intake",
             "correlation_ids": removed,
         }
+        location = await persist_audit_object(event, settings)
         async with engine.begin() as conn:
-            await conn.execute(audit_events.insert().values(**event))
-        await persist_audit_object(event, settings)
+            await conn.execute(audit_events.insert().values(**event, location=location))
         structlog.get_logger("intake").info("intake_retry_audited", **event)
 
     return _record

@@ -1,0 +1,4 @@
+tls_server_config:
+  cert_file: /etc/prometheus-tls/prometheus.pem
+  key_file: /etc/prometheus-tls/prometheus-key.pem
+  min_version: TLS12

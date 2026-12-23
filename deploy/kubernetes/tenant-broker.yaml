@@ -1,0 +1,151 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: tenant-broker
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: tenant-broker
+    app.kubernetes.io/part-of: agentic-dev-platform
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentic-dev-platform-tenant-broker-tokenreview
+  labels:
+    app.kubernetes.io/name: tenant-broker
+    app.kubernetes.io/part-of: agentic-dev-platform
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentic-dev-platform-tenant-broker-tokenreview
+  labels:
+    app.kubernetes.io/name: tenant-broker
+    app.kubernetes.io/part-of: agentic-dev-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentic-dev-platform-tenant-broker-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: tenant-broker
+    namespace: agentic-dev-platform
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tenant-broker
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: tenant-broker
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tenant-broker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tenant-broker
+        app.kubernetes.io/part-of: agentic-dev-platform
+    spec:
+      serviceAccountName: tenant-broker
+      securityContext:
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tenant-broker
+          image: 123456789012.dkr.ecr.us-east-1.amazonaws.com/agentic-dev-platform/platform:0.3.0
+          args:
+            - python
+            - -m
+            - services.tenant_broker.server
+          ports:
+            - name: https
+              containerPort: 8170
+          envFrom:
+            - secretRef:
+                name: agentic-platform-env
+            - secretRef:
+                name: tenant-broker
+          env:
+            - name: SERVER_TLS
+              value: "true"
+            - name: SERVER_TLS_CERTIFICATE_FILE
+              value: /etc/tenant-broker-tls/tls.crt
+            - name: SERVER_TLS_KEY_FILE
+              value: /etc/tenant-broker-tls/tls.key
+            - name: SERVER_TLS_CA_FILE
+              value: /tmp/platform-ca-bundle.pem
+            - name: LITELLM_BASE_URL
+              value: https://litellm:4443
+          volumeMounts:
+            - name: platform-config
+              mountPath: /app/config/local
+              readOnly: true
+            - name: tenant-broker-tls
+              mountPath: /etc/tenant-broker-tls
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            exec:
+              command: [python, -m, services.healthcheck, http, "8170", /ready, --tls]
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: [python, -m, services.healthcheck, http, "8170", /health, --tls]
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 5
+      volumes:
+        - name: platform-config
+          configMap:
+            name: tenant-broker-config
+        - name: tenant-broker-tls
+          secret:
+            secretName: tenant-broker-tls
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tenant-broker
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: tenant-broker
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  selector:
+    app.kubernetes.io/name: tenant-broker
+  ports:
+    - name: https
+      port: 8170
+      targetPort: https

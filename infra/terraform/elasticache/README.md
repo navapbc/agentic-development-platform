@@ -30,7 +30,7 @@ Incrementing `password_version` has Terraform write a new password and reset the
 | `REDIS_AUTH` | The `password` key of `user_secret_arn`, injected as an ECS task secret |
 | `REDIS_TLS_ENABLED` | `true` |
 
-Local development runs the same engine and RBAC user without TLS. See the README section on the local cache.
+Local development runs the same engine and RBAC user over TLS with a certificate of the local CA. See [Langfuse backing services](../../../docs/operations/services.md#langfuse-backing-services).
 
 ## Usage
 

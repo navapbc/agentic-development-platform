@@ -6,15 +6,15 @@ metadata:
   labels:
     app.kubernetes.io/part-of: agentic-dev-platform
 rules:
+  - resources: [sandboxclaims]
+    apiGroups: [extensions.agents.x-k8s.io]
+    verbs: [get, list, watch, create, delete]
+  - resources: [sandboxwarmpools]
+    apiGroups: [extensions.agents.x-k8s.io]
+    verbs: [get]
   - resources: [pods]
     apiGroups: [""]
-    verbs: [get, list, watch, create, patch, delete]
-  - resources: [pods/exec]
-    apiGroups: [""]
-    verbs: [get, create]
-  - resources: [pods/log]
-    apiGroups: [""]
-    verbs: [get]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -30,6 +30,37 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: activity-worker
+    namespace: agentic-dev-platform
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-template-writer
+  namespace: agent-sandbox
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+rules:
+  - resources: [sandboxtemplates, sandboxwarmpools]
+    apiGroups: [extensions.agents.x-k8s.io]
+    verbs: [get, list, create, delete]
+  - resources: [sandboxclaims]
+    apiGroups: [extensions.agents.x-k8s.io]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-template-writer
+  namespace: agent-sandbox
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandbox-template-writer
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-template-writer
     namespace: agentic-dev-platform
 ---
 # The gate, checks, scanner, and image verification pods run as this account while image
@@ -79,9 +110,33 @@ spec:
               app.kubernetes.io/name: litellm
       ports:
         - protocol: TCP
-          port: 4000
+          port: 4443
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
               - 10.0.0.0/8
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openhands-sandbox-ingress
+  namespace: agent-sandbox
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+spec:
+  podSelector:
+    matchLabels:
+      app: openhands-sandbox
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agentic-dev-platform
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: activity-worker
+      ports:
+        - protocol: TCP
+          port: 8443

@@ -1,11 +1,14 @@
 """Report the newest upstream release of each component `docker/al2023/versions.env` pins.
 
-A component built from source, or an image the platform builds instead of copying, returns to
-the upstream release once that release scans clean. `check` reads the newest release of each
-pinned component from the GitHub releases API, or from go.dev for Go, and writes the result with
-the upstream images the daily `publish-images` run scans with `inv image-scan`. `report` renders
-the result and those scans as markdown. A release the check cannot read is recorded with its
-error and never fails the run.
+A Go command built from source, or an image component in build mode, returns to the upstream
+release once that release scans clean. `check` reads the newest release of each pinned component
+from the GitHub releases API, from go.dev for Go, or from the Go module proxy for a module pinned
+by its pseudo-version, and writes the result with the release binaries and the upstream images
+the daily `publish-images` run scans with `inv image-scan`. An image component whose Dockerfile
+has a release stage is scanned through the artifacts that stage copies onto the hardened base,
+the way a Go command is scanned through its release binary, so the upstream image's own operating
+system packages do not count. `report` renders the result and those scans as markdown. A release
+the check cannot read is recorded with its error and never fails the run.
 """
 
 from __future__ import annotations
@@ -23,19 +26,24 @@ from typing import Any
 
 from scripts import base_versions
 
+REPO_ROOT = base_versions.REPO_ROOT
 GO_FEED = "go.dev"
 GITHUB_API = "https://api.github.com"
 GO_DOWNLOADS = "https://go.dev/dl/?mode=json"
+GO_MODULE_PROXY = "proxy.golang.org"
+NPM_REGISTRY = "registry.npmjs.org"
 # Amazon Linux 2023 publishes no GitHub release. Each release is an image tag in ECR Public, which
 # answers a tag list with an anonymous pull token.
 AL2023_FEED = "public.ecr.aws/amazonlinux/amazonlinux"
-AL2023_TOKEN = "https://public.ecr.aws/token/?scope=repository:amazonlinux/amazonlinux:pull"
+AL2023_PULL_AUTH = "https://public.ecr.aws/token/?scope=repository:amazonlinux/amazonlinux:pull"
 AL2023_TAGS = "https://public.ecr.aws/v2/amazonlinux/amazonlinux/tags/list?n=1000"
 _AL2023_RELEASE_TAG = re.compile(r"(2023\.\d+\.\d{8})\.\d+")
 _STABLE_TAG = re.compile(r"v?\d+(?:\.\d+)+")
+_NPM_STABLE = re.compile(r"\d+\.\d+\.\d+")
 _RATE_LIMITED = (403, 429)
 _FETCH_ATTEMPTS = 4
 BUILD = "build"
+RELEASE = "release"
 SOURCE = "source"
 CLEAN = "clean"
 FINDINGS = "findings"
@@ -43,7 +51,11 @@ UNAVAILABLE = "unavailable"
 ERROR = "error"
 _FETCH_TIMEOUT_SECONDS = 20.0
 _VERSION = re.compile(r"\d+(?:\.\d+)+")
-_FINDING_LINE = re.compile(r"^\[image-scan\] {3}(?P<id>\S+) \((?:low|medium|high|critical)\)", re.M)
+_MODULE_RELEASE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+_PSEUDO_VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)-(?:[0-9A-Za-z.-]*\.)?(\d{14})-[0-9a-f]{12}")
+_FINDING_LINE = re.compile(
+    r"^\[image-scan\] {3}(?P<id>\S+) \((?!info\)|informational\))\w*\)", re.M
+)
 
 Fetch = Callable[[str], Any]
 
@@ -69,23 +81,19 @@ COMPONENTS = (
     Component("uv", "astral-sh/uv", "UV_IMAGE"),
     Component("kubectl", "kubernetes/kubernetes", "KUBECTL_VERSION", "KUBECTL"),
     Component("helm", "helm/helm", "HELM_VERSION", "HELM"),
-    Component(
-        "aws-iam-authenticator",
-        "kubernetes-sigs/aws-iam-authenticator",
-        "AWS_IAM_AUTHENTICATOR_VERSION",
-        "AWS_IAM_AUTHENTICATOR",
-    ),
     Component("opa", "open-policy-agent/opa", "OPA_VERSION", "OPA"),
     Component(
         "otel-collector", "open-telemetry/opentelemetry-collector-releases", "OTEL_COLLECTOR_IMAGE"
     ),
     Component("notation", "notaryproject/notation", "NOTATION_VERSION", "NOTATION"),
-    Component("scip", "sourcegraph/scip", "SCIP_VERSION", "SCIP"),
+    Component("scip", f"{GO_MODULE_PROXY}/github.com/scip-code/scip", "SCIP_VERSION", "SCIP"),
     Component("terraform-ls", "hashicorp/terraform-ls", "TERRAFORM_LS_VERSION", "TERRAFORM_LS"),
+    Component("zoekt", f"{GO_MODULE_PROXY}/github.com/sourcegraph/zoekt", "ZOEKT_VERSION"),
     Component("scip-java", "sourcegraph/scip-java", "SCIP_JAVA_VERSION"),
     Component("scip-ruby", "sourcegraph/scip-ruby", "SCIP_RUBY_VERSION"),
     Component("scip-python", "sourcegraph/scip-python", "SCIP_PYTHON_VERSION"),
     Component("scip-typescript", "sourcegraph/scip-typescript", "SCIP_TYPESCRIPT_VERSION"),
+    Component("typescript", f"{NPM_REGISTRY}/typescript", "TYPESCRIPT_VERSION"),
     Component("phpactor", "phpactor/phpactor", "PHPACTOR_VERSION"),
     Component("ast-grep", "ast-grep/ast-grep", "AST_GREP_VERSION"),
     Component("tini", "krallin/tini", "TINI_VERSION"),
@@ -97,6 +105,7 @@ COMPONENTS = (
     Component("openscap", "OpenSCAP/openscap", "OPENSCAP_VERSION"),
     Component("scap-security-guide", "ComplianceAsCode/content", "SSG_VERSION"),
     Component("trivy", "aquasecurity/trivy", "TRIVY_VERSION", "TRIVY"),
+    Component("osv-scanner", "google/osv-scanner", "OSV_SCANNER_VERSION", "OSV_SCANNER"),
     Component("semgrep", "semgrep/semgrep", "SEMGREP_UPSTREAM_IMAGE", "SEMGREP"),
     Component(
         "clickhouse", "ClickHouse/ClickHouse", "CLICKHOUSE_IMAGE", "CLICKHOUSE", "CLICKHOUSE_IMAGE"
@@ -104,6 +113,8 @@ COMPONENTS = (
     Component("litellm", "BerriAI/litellm", "LITELLM_VERSION", "LITELLM"),
     Component("langfuse-web", "langfuse/langfuse", "LANGFUSE_VERSION", "LANGFUSE_WEB"),
     Component("langfuse-worker", "langfuse/langfuse", "LANGFUSE_VERSION", "LANGFUSE_WORKER"),
+    Component("prisma", f"{NPM_REGISTRY}/prisma", "LANGFUSE_PRISMA_VERSION"),
+    Component("agent-sandbox", "kubernetes-sigs/agent-sandbox", "AGENT_SANDBOX_VERSION"),
     Component("temporal", "temporalio/temporal", "TEMPORAL_VERSION"),
     Component("temporal-cli", "temporalio/cli", "TEMPORAL_CLI_VERSION"),
     Component("temporal-ui", "temporalio/ui", "TEMPORAL_UI_VERSION"),
@@ -128,6 +139,12 @@ class Release:
     image_pin: str = ""
     # The upstream image the run scans, at the newest release when one is known.
     scan_image: str = ""
+    # The newest release binary of a Go command the run scans, and its path inside the archive.
+    scan_binary: str = ""
+    scan_member: str = ""
+    # The paths an image component's release stage copies from the upstream image, which the run
+    # scans in place of the whole image. Empty for a component with no release stage.
+    scan_paths: tuple[str, ...] = ()
     error: str = ""
 
     def advice(self) -> str:
@@ -153,12 +170,22 @@ class Release:
         if self.mode == SOURCE:
             steps.append(
                 f"Try {self.prefix}_MODE=release with {self.pin}={self.target}, which installs "
-                "the upstream binary, and keep it if the image scans clean."
+                "the upstream binary, if the scan of the release binary below is clean."
             )
-        if self.image_mode == BUILD:
+        if self.image_mode == BUILD and self.scan_paths:
             steps.append(
-                f"Try {self.prefix}_IMAGE_MODE=release if the scan of the upstream image below "
-                "is clean."
+                f"Try {self.prefix}_IMAGE_MODE=release if the scan of the upstream image's "
+                "artifacts below is clean."
+            )
+        if self.image_mode == RELEASE:
+            raise_pins = (
+                self.image_pin
+                if self.pin == self.image_pin
+                else f"{self.pin} to {self.target or self.newest} and {self.image_pin}"
+            )
+            steps.append(
+                f"Raise {raise_pins} to the newest upstream image if the scan of its artifacts "
+                "below is clean."
             )
         if not steps:
             steps.append(
@@ -210,6 +237,33 @@ def is_newer(newest: str, pinned: str) -> bool:
     return newest_key is not None and pinned_key is not None and newest_key > pinned_key
 
 
+def module_key(version: str) -> tuple[int, ...] | None:
+    """Return a sort key that orders a pseudo-version by commit time, below its base release."""
+    if match := _PSEUDO_VERSION.fullmatch(version):
+        major, minor, patch, stamp = (int(part) for part in match.groups())
+        return (major, minor, patch, 0, stamp)
+    if match := _MODULE_RELEASE.fullmatch(version):
+        return (*(int(part) for part in match.groups()), 1, 0)
+    return None
+
+
+def is_newer_module(newest: str, pinned: str) -> bool:
+    newest_key, pinned_key = module_key(newest), module_key(pinned)
+    return newest_key is not None and pinned_key is not None and newest_key > pinned_key
+
+
+def npm_package(component: Component) -> str:
+    """Return the name of a component the npm registry serves, or an empty string."""
+    feed, _, package = component.repository.partition("/")
+    return package if feed == NPM_REGISTRY else ""
+
+
+def go_module(component: Component) -> str:
+    """Return the module path of a component the Go module proxy serves, or an empty string."""
+    feed, _, module = component.repository.partition("/")
+    return module if feed == GO_MODULE_PROXY else ""
+
+
 def _image_parts(reference: str) -> tuple[str, str]:
     """Return the name and tag of an image reference, dropping any digest."""
     remainder = reference.partition("@")[0]
@@ -240,16 +294,33 @@ def retarget(value: str, newest: str) -> str:
     return value.replace(current, latest, 1) if current and latest else ""
 
 
-def newest_release(component: Component, fetch: Fetch) -> tuple[str, str]:
-    """Return the newest stable release tag of a component and the page that describes it."""
+def newest_release(component: Component, fetch: Fetch, pinned: str = "") -> tuple[str, str]:
+    """Return the newest stable release tag of a component and the page that describes it.
+
+    An npm package stays on the major line of its pin, which a dependent project selects.
+    """
     if component.repository == GO_FEED:
         for release in fetch(GO_DOWNLOADS):
             if release.get("stable"):
                 version = str(release["version"])
                 return version, f"https://go.dev/doc/devel/release#{version}"
         raise ValueError("go.dev lists no stable release")
+    if module := go_module(component):
+        version = str(fetch(f"https://{GO_MODULE_PROXY}/{module}/@latest")["Version"])
+        return version, f"https://pkg.go.dev/{module}@{version}"
+    if package := npm_package(component):
+        major = version_of(pinned).partition(".")[0]
+        versions = [
+            version
+            for version in fetch(f"https://{NPM_REGISTRY}/{package}").get("versions") or {}
+            if _NPM_STABLE.fullmatch(version) and (not major or version.partition(".")[0] == major)
+        ]
+        if not versions:
+            raise ValueError(f"npm lists no stable {package} release on the {major} line")
+        newest = max(versions, key=lambda version: _key(version) or ())
+        return newest, f"https://www.npmjs.com/package/{package}/v/{newest}"
     if component.repository == AL2023_FEED:
-        token = fetch(AL2023_TOKEN)["token"]
+        token = fetch(AL2023_PULL_AUTH)["token"]
         tags = fetch(f"{AL2023_TAGS}#{token}")["tags"]
         releases = {match.group(1) for tag in tags if (match := _AL2023_RELEASE_TAG.fullmatch(tag))}
         if not releases:
@@ -277,9 +348,21 @@ def newest_tag(repository: str, fetch: Fetch) -> tuple[str, str]:
 
 
 def check(
-    pins: Mapping[str, str], fetch: Fetch, components: Iterable[Component] = COMPONENTS
+    pins: Mapping[str, str],
+    fetch: Fetch,
+    components: Iterable[Component] = COMPONENTS,
+    arch: str = "arm64",
+    root: Path = REPO_ROOT,
 ) -> list[Release]:
-    """Compare each pinned component with its newest upstream release."""
+    """Compare each pinned component with its newest upstream release.
+
+    A Go command `docker/go-components.Dockerfile` installs also names its newest release binary
+    for the architecture, and an image component its newest upstream image and the paths its
+    release stage copies, which the run scans.
+    """
+    from scripts.go_components import load
+
+    go_commands = load()
     releases = []
     for component in components:
         if component.pin not in pins:
@@ -288,7 +371,7 @@ def check(
         prefix = component.prefix
         image_mode = pins.get(f"{prefix}_IMAGE_MODE", "") if prefix else ""
         upstream = pins.get(component.upstream_image_pin, "") if image_mode else ""
-        common = {
+        common: dict[str, Any] = {
             "component": component.name,
             "repository": component.repository,
             "pin": component.pin,
@@ -298,24 +381,44 @@ def check(
             "image_mode": image_mode,
             "upstream_image": upstream,
             "image_pin": component.upstream_image_pin if image_mode else "",
+            "scan_paths": release_artifacts(component.name, root) if image_mode else (),
         }
         try:
-            newest, url = newest_release(component, fetch)
+            newest, url = newest_release(component, fetch, pinned)
         except Exception as exc:
-            scan_image = upstream if image_mode == BUILD else ""
-            releases.append(Release(**common, scan_image=scan_image, error=_one_line(exc)))
+            releases.append(Release(**common, scan_image=upstream, error=_one_line(exc)))
             continue
-        newer = is_newer(newest, pinned)
-        target = retarget(pins[component.pin], newest)
+        if go_module(component) or _PSEUDO_VERSION.fullmatch(pinned):
+            newer, target = is_newer_module(newest, pinned), newest
+        else:
+            newer, target = is_newer(newest, pinned), retarget(pins[component.pin], newest)
         scan_image = ""
-        if image_mode == BUILD and upstream:
+        if upstream:
             scan_image = (newer and newer_image(upstream, newest)) or upstream
+        command = go_commands.get(prefix) if common["mode"] else None
         releases.append(
             Release(
-                **common, newest=newest, target=target, url=url, newer=newer, scan_image=scan_image
+                **common,
+                newest=newest,
+                target=target,
+                url=url,
+                newer=newer,
+                scan_image=scan_image,
+                scan_binary=command.url(newest, arch) if command else "",
+                scan_member=command.member_path(newest, arch) if command else "",
             )
         )
     return releases
+
+
+def release_artifacts(name: str, root: Path = REPO_ROOT) -> tuple[str, ...]:
+    """Return the paths an image component's release stage copies from its upstream image."""
+    from scripts.publish_platform_images import IMAGE_COMPONENTS, release_stage, upstream_artifacts
+
+    if name not in IMAGE_COMPONENTS:
+        return ()
+    dockerfile = (root / IMAGE_COMPONENTS[name][0].dockerfile).read_text(encoding="utf-8")
+    return upstream_artifacts(dockerfile, name) if release_stage(dockerfile, name) else ()
 
 
 def _one_line(exc: BaseException) -> str:
@@ -364,8 +467,23 @@ def retry_delay(headers: Mapping[str, str], attempt: int) -> float:
     return float(min(2 ** (attempt + 2), 60))
 
 
-def scan_targets(releases: Iterable[Release]) -> list[dict[str, str]]:
-    return [{"name": r.component, "image": r.scan_image} for r in releases if r.scan_image]
+def scan_targets(releases: Iterable[Release]) -> list[dict[str, Any]]:
+    """Return the upstream images, with the artifact paths to scan, and the Go release binaries."""
+    images = [
+        {
+            "name": r.component,
+            "image": r.scan_image,
+            **({"paths": list(r.scan_paths)} if r.scan_paths else {}),
+        }
+        for r in releases
+        if r.scan_image
+    ]
+    binaries = [
+        {"name": r.component, "binary": r.scan_binary, "member": r.scan_member}
+        for r in releases
+        if r.scan_binary
+    ]
+    return images + binaries
 
 
 def write_releases(path: Path, releases: Iterable[Release]) -> None:
@@ -376,7 +494,10 @@ def write_releases(path: Path, releases: Iterable[Release]) -> None:
 def read_releases(path: Path) -> list[Release]:
     if not path.is_file():
         return []
-    return [Release(**entry) for entry in json.loads(path.read_text(encoding="utf-8"))]
+    return [
+        Release(**{**entry, "scan_paths": tuple(entry.get("scan_paths") or ())})
+        for entry in json.loads(path.read_text(encoding="utf-8"))
+    ]
 
 
 def parse_findings(text: str) -> tuple[str, ...]:
@@ -460,29 +581,94 @@ def markdown(releases: list[Release], scans: Mapping[str, Scan]) -> str:
             "",
             "### Upstream image scans",
             "",
-            "Each image the platform builds instead of copying is compared with its newest "
-            "upstream image. A clean upstream image can return the component to release mode.",
+            "Each image component is compared with its newest upstream image. A component with a "
+            "release stage is scanned through the artifacts that stage copies onto the hardened "
+            "base, and a clean scan allows release mode. A component without one is scanned "
+            "whole.",
             "",
-            "| Component | Image | Result |",
-            "| --- | --- | --- |",
+            "| Component | Mode | Image | Result |",
+            "| --- | --- | --- | --- |",
         ]
         for release in scanned:
-            scan = scans.get(release.scan_image)
-            if scan is None:
-                result = "Not scanned, because the scan step did not run."
-            elif scan.status == CLEAN and scan.resolved:
-                result = (
-                    f"{scan.describe()} Set {release.prefix}_IMAGE_MODE=release and "
-                    f"{release.image_pin}={scan.resolved}."
-                )
-            else:
-                result = scan.describe()
-            lines.append(f"| {cell(release.component)} | `{release.scan_image}` | {cell(result)} |")
+            result = _image_advice(release, scans.get(release.scan_image))
+            lines.append(
+                f"| {cell(release.component)} | {release.image_mode} | `{release.scan_image}` | "
+                f"{cell(result)} |"
+            )
+    binaries = [r for r in releases if r.scan_binary]
+    if binaries:
+        lines += [
+            "",
+            "### Release binary scans",
+            "",
+            "Each Go command is built from source only while its newest release binary carries a "
+            "finding that the source build fixes.",
+            "",
+            "| Component | Mode | Release binary | Result |",
+            "| --- | --- | --- | --- |",
+        ]
+        for release in binaries:
+            result = _binary_advice(release, scans.get(release.scan_binary))
+            lines.append(
+                f"| {cell(release.component)} | {release.mode} | `{release.scan_binary}` | "
+                f"{cell(result)} |"
+            )
     if failed:
         lines += ["", "### Release checks that failed", ""]
         lines += [f"- {r.component} ({r.repository}). {cell(r.error)}" for r in failed]
     lines.append("")
     return "\n".join(lines)
+
+
+def _image_advice(release: Release, scan: Scan | None) -> str:
+    """Return what an image component's upstream scan means for its image mode."""
+    if scan is None:
+        return "Not scanned, because the scan step did not run."
+    if not scan.completed:
+        return scan.describe()
+    if not release.scan_paths:
+        return (
+            f"{scan.describe()} The Dockerfile has no release stage, so the component keeps "
+            "build mode."
+        )
+    resolved = scan.resolved or release.scan_image
+    if scan.status == CLEAN and release.image_mode == BUILD:
+        return (
+            f"{scan.describe()} Set {release.prefix}_IMAGE_MODE=release and "
+            f"{release.image_pin}={resolved}."
+        )
+    if scan.status == CLEAN and release.newer:
+        return f"{scan.describe()} Raise {release.image_pin} to {resolved}."
+    if scan.status == CLEAN:
+        return scan.describe()
+    if release.image_mode == BUILD:
+        return f"{scan.describe()} Keep build mode."
+    return (
+        f"{scan.describe()} Keep {release.image_pin} at its pinned digest, or set "
+        f"{release.prefix}_IMAGE_MODE=build when the build fixes the findings."
+    )
+
+
+def _binary_advice(release: Release, scan: Scan | None) -> str:
+    """Return what a Go command's release binary scan means for its mode."""
+    if scan is None:
+        return "Not scanned, because the scan step did not run."
+    if not scan.completed:
+        return scan.describe()
+    version = release.newest
+    if scan.status == CLEAN and release.mode == SOURCE:
+        return (
+            f"Clean. Set {release.prefix}_MODE=release with {release.pin}={version} and the "
+            "release checksums."
+        )
+    if scan.status == CLEAN:
+        return "Clean." if not release.newer else f"Clean. Raise {release.pin} to {version}."
+    if release.mode == SOURCE:
+        return f"{scan.describe()} Keep source mode."
+    return (
+        f"{scan.describe()} Keep {release.pin} at {release.pinned}, or set "
+        f"{release.prefix}_MODE=source when upstream source fixes the findings."
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -494,6 +680,7 @@ def main(argv: list[str] | None = None) -> int:
         "--targets", type=Path, default=None, help="Where to write the upstream images to scan."
     )
     checking.add_argument("--versions", type=Path, default=base_versions.VERSIONS_FILE)
+    checking.add_argument("--arch", default="arm64", help="Architecture of the binaries to scan.")
     reporting = commands.add_parser("report", help="Render the result and the scans as markdown.")
     reporting.add_argument("--releases", type=Path, required=True)
     reporting.add_argument("--scans", type=Path, default=Path("image-report/scans.jsonl"))
@@ -501,7 +688,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "check":
-        releases = check(base_versions.load(args.versions), fetch_json)
+        releases = check(base_versions.load(args.versions), fetch_json, arch=args.arch)
         write_releases(args.output, releases)
         if args.targets is not None:
             args.targets.parent.mkdir(parents=True, exist_ok=True)

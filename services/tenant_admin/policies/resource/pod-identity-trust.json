@@ -1,0 +1,18 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"Service": "pods.eks.amazonaws.com"},
+      "Action": ["sts:AssumeRole", "sts:TagSession"],
+      "Condition": {
+        "StringEquals": {
+          "aws:SourceAccount": "${account_id}",
+          "aws:RequestTag/kubernetes-namespace": "${namespace}",
+          "aws:RequestTag/kubernetes-service-account": "${service_account}"
+        },
+        "ArnEquals": {"aws:SourceArn": "${cluster_arn}"}
+      }
+    }
+  ]
+}

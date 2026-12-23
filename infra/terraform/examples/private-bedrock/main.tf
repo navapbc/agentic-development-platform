@@ -26,7 +26,17 @@ locals {
   ecr_repository_arn          = var.create_ecr_repository ? module.jumphost_ecr.repository_arn : var.existing_ecr_repository_arn
   endpoints_security_group_id = var.create_endpoints ? module.vpc_endpoints.security_group_id : var.existing_endpoints_security_group_id
   attach_endpoints_egress     = var.create_endpoints || var.existing_endpoints_security_group_id != ""
+
+  outbound_identity_issuer      = aws_iam_outbound_web_identity_federation.this.issuer_identifier
+  outbound_identity_issuer_host = trimsuffix(trimprefix(local.outbound_identity_issuer, "https://"), "/")
+
+  # The GitHub OIDC provider the tenant CI roles trust, "none" when the deployment has none.
+  github_oidc_provider_arn = coalesce(var.github_oidc_provider_arn, module.github_image_publisher.oidc_provider_arn, "none")
 }
+
+# ECS tasks and Lambda functions of the platform present tokens from sts:GetWebIdentityToken to
+# platform services, which verify them against this issuer's published keys.
+resource "aws_iam_outbound_web_identity_federation" "this" {}
 
 resource "terraform_data" "inputs_guard" {
   lifecycle {
@@ -96,11 +106,12 @@ module "cloudtrail" {
   region            = var.region
   access_log_bucket = var.access_log_bucket
   data_event_bucket_arns = concat(
-    local.tenants_enabled && length(var.tenants) > 0 ? [module.tenant_config_store.bucket_arn] : [],
-    [for tenant in values(local.tenant_records) : tenant.ticket_store.bucket_arn],
+    local.tenants_enabled ? [module.tenant_config_store.bucket_arn] : [],
+    compact([module.evidence_store.bucket_arn, module.ticket_store.bucket_arn]),
   )
-  name_prefix = var.name_prefix
-  tags        = var.tags
+  data_event_function_arns = module.off_hours.function_arn == null ? [] : [module.off_hours.function_arn]
+  name_prefix              = var.name_prefix
+  tags                     = var.tags
 }
 
 module "vpc_endpoints" {
@@ -120,15 +131,18 @@ module "vpc_endpoints" {
       "ecr.api",
       "ecr.dkr",
       "logs",
-      "kms",
     ],
     var.create_secret_store ? ["secretsmanager"] : [],
     local.secret_store_database ? ["rds-data"] : [],
     local.secret_store_cache ? ["elasticache"] : [],
     var.create_container_services && var.container_use_fips_endpoints ? ["bedrock-runtime-fips"] : [],
-    local.container_telemetry_exports ? [var.container_use_fips_endpoints ? "xray-fips" : "xray", "aps-workspaces"] : [],
+    var.create_secret_store && var.create_container_services && var.container_use_fips_endpoints ? ["secretsmanager-fips"] : [],
+    # The platform tasks and functions authenticate to platform services with tokens from
+    # sts:GetWebIdentityToken, and the DNS firewall admits no STS host. With FIPS endpoints every
+    # task calls sts-fips, and EKS itself sends the presigned sts calls of its tokens.
+    var.create_container_services ? [var.container_use_fips_endpoints ? "sts-fips" : "sts"] : [],
+    local.alert_email_enabled ? [var.container_use_fips_endpoints ? "sns-fips" : "sns"] : [],
     module.managed_grafana.interface_services,
-    var.create_eks ? ["eks-auth"] : [],
   )
 
   name_prefix = var.name_prefix
@@ -148,6 +162,8 @@ module "jumphost_ecr" {
 
   create_repository = var.create_ecr_repository
   repository_name   = var.jumphost_repository_name
+  kms_key_arn       = try(aws_kms_key.platform_images[0].arn, "")
+  create_kms_key    = !local.platform_image_key
   name_prefix       = var.name_prefix
   tags              = var.tags
 }
@@ -165,6 +181,7 @@ module "bedrock_jumphost" {
   ecr_repository_arn          = local.ecr_repository_arn
   jumphost_name               = var.jumphost_name
   duration_in_secs            = var.jumphost_session_duration_seconds
+  container_insights          = var.ecs_container_insights
   access_log_bucket           = var.access_log_bucket
   name_prefix                 = var.name_prefix
   tags                        = var.tags

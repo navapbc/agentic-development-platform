@@ -14,11 +14,11 @@ from datetime import UTC, datetime
 
 from services import process
 
+from scripts import base_versions
+from scripts.docker_api import Docker, DockerError, Mount
+
 LOG_DIR = "/var/lib/otelcol/logs"
-READER_IMAGE = (
-    "public.ecr.aws/amazonlinux/amazonlinux:2023-minimal"
-    "@sha256:158a9044f9dc0777f098b76c8b54346f6ed4560b9a6a416dec7a5ba3bc483af4"
-)
+READER_IMAGE = base_versions.load()["AL2023_IMAGE"]
 
 
 def records(lines: Iterable[str]) -> Iterator[tuple[str, str, str, str]]:
@@ -50,24 +50,19 @@ def records(lines: Iterable[str]) -> Iterator[tuple[str, str, str, str]]:
 
 
 def stored_lines(volume: str) -> list[str]:
-    output = process.run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-v",
-            f"{volume}:{LOG_DIR}:ro",
+    with Docker(timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS) as docker:
+        read = docker.run(
             READER_IMAGE,
-            "sh",
-            "-c",
-            f"cat $(ls -tr {LOG_DIR}/platform-logs*.jsonl 2>/dev/null) 2>/dev/null || true",
-        ],
-        timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    return output.splitlines()
+            [
+                "sh",
+                "-c",
+                f"cat $(ls -tr {LOG_DIR}/platform-logs*.jsonl 2>/dev/null) 2>/dev/null || true",
+            ],
+            mounts=[Mount(volume, LOG_DIR, read_only=True)],
+        )
+    if read.exit_code != 0:
+        raise DockerError(f"the log reader exited {read.exit_code}: {read.stderr.strip()[-400:]}")
+    return read.stdout.splitlines()
 
 
 def main(argv: list[str] | None = None) -> int:

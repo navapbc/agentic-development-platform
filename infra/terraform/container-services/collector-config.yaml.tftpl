@@ -1,6 +1,12 @@
 extensions:
   health_check:
     endpoint: 127.0.0.1:13133
+  oidc/telemetry:
+    providers:
+%{ for issuer in token_issuers ~}
+      - issuer_url: ${issuer}
+        audience: ${token_audience}
+%{ endfor ~}
 %{ if exports ~}
   sigv4auth:
     region: ${region}
@@ -22,9 +28,33 @@ receivers:
           cert_file: /collector-tls/cert.pem
           key_file: /collector-tls/key.pem
           min_version: "1.2"
+        auth:
+          authenticator: oidc/telemetry
 
 processors:
   ${indent(2, shared_processors)}
+  resource/verified_tenant:
+    attributes:
+      - key: tenant
+        action: delete
+      - key: tenant
+        from_context: auth.subject
+        action: insert
+  transform/verified_tenant:
+    error_mode: propagate
+    trace_statements:
+      - &verified_tenant
+        context: resource
+        statements:
+          - replace_pattern(resource.attributes["tenant"], "${tenant_subject}", "$$1")
+          - delete_key(resource.attributes, "tenant") where not IsMatch(resource.attributes["tenant"], "${tenant_name}")
+      - context: span
+        statements:
+          - set(span.attributes["tenant"], resource.attributes["tenant"]) where resource.attributes["tenant"] != nil
+          - set(span.attributes["langfuse.trace.metadata.tenant"], resource.attributes["tenant"]) where resource.attributes["tenant"] != nil
+          - set(span.attributes["langfuse.trace.tags"], [Concat(["tenant:", resource.attributes["tenant"]], "")]) where resource.attributes["tenant"] != nil
+    metric_statements: [*verified_tenant]
+    log_statements: [*verified_tenant]
 %{ if langfuse ~}
   filter/genai:
     error_mode: ignore
@@ -57,26 +87,26 @@ exporters:
 %{ endif ~}
 
 service:
-  extensions: [${join(", ", concat(["health_check"], exports ? ["sigv4auth"] : [], langfuse ? ["basicauth/langfuse"] : []))}]
+  extensions: [${join(", ", concat(["health_check", "oidc/telemetry"], exports ? ["sigv4auth"] : [], langfuse ? ["basicauth/langfuse"] : []))}]
   telemetry:
     metrics:
       level: none
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [memory_limiter, attributes/redact, batch]
+      processors: [memory_limiter, resource/verified_tenant, transform/verified_tenant, attributes/redact, batch]
       exporters: [${exports ? "awsxray" : "debug"}]
     metrics:
       receivers: [otlp]
-      processors: [memory_limiter, batch]
+      processors: [memory_limiter, resource/verified_tenant, transform/verified_tenant, batch]
       exporters: [${exports ? "prometheusremotewrite" : "debug"}]
     logs:
       receivers: [otlp]
-      processors: [memory_limiter, attributes/redact, batch]
+      processors: [memory_limiter, resource/verified_tenant, transform/verified_tenant, attributes/redact, batch]
       exporters: [debug]
 %{ if langfuse ~}
     traces/langfuse:
       receivers: [otlp]
-      processors: [memory_limiter, attributes/redact, filter/genai, batch]
+      processors: [memory_limiter, resource/verified_tenant, transform/verified_tenant, attributes/redact, filter/genai, batch]
       exporters: [otlphttp/langfuse]
 %{ endif ~}

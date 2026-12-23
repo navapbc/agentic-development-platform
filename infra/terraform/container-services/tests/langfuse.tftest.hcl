@@ -98,19 +98,16 @@ variables {
   database_app_secret_arn      = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/database/platform_app-a"
   database_migrator_secret_arn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/database/platform_migrator-b"
   secret_kms_key_arn           = "arn:aws:kms:us-east-1:111111111111:key/secrets"
-  bedrock_invoke_policy_arns   = ["arn:aws:iam::111111111111:policy/agentic-platform-bedrock-invoke"]
   secret_arns = {
-    coordination_shared_secret = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/coordination-c"
-    review_signing_key         = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/external/review-signing-key-d"
-    review_attestation_secret  = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/review-attestation-e"
-    database_langfuse          = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/database/langfuse-h"
-    clickhouse_password        = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/clickhouse-password-i"
-    langfuse_salt              = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-salt-j"
-    langfuse_encryption_key    = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-encryption-key-k"
-    langfuse_nextauth_secret   = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-nextauth-secret-l"
-    langfuse_public_key        = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-public-key-m"
-    langfuse_secret_key        = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-secret-key-n"
-    langfuse_admin_password    = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-admin-password-o"
+    litellm_master_key       = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/generated/litellm-master-key-d"
+    database_langfuse        = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/database/langfuse-h"
+    clickhouse_password      = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/clickhouse-password-i"
+    langfuse_salt            = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-salt-j"
+    langfuse_encryption_key  = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-encryption-key-k"
+    langfuse_nextauth_secret = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-nextauth-secret-l"
+    langfuse_public_key      = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-public-key-m"
+    langfuse_secret_key      = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-secret-key-n"
+    langfuse_admin_password  = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/langfuse-admin-password-o"
   }
   tls_sidecar_image         = "111111111111.dkr.ecr.us-east-1.amazonaws.com/agentic-platform/tls-sidecar:0.3.0-abc-arm64@sha256:6"
   langfuse_cache_secret_arn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/elasticache/langfuse-p"
@@ -141,7 +138,6 @@ variables {
   }
   temporal = {
     endpoint                 = "agentic-platform-temporal-1.elb.us-east-1.amazonaws.com:7233"
-    namespace                = "default"
     server_name              = "frontend.temporal.internal"
     ca_secret_arn            = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/temporal/tls-ca-f"
     ca_kms_key_arn           = "arn:aws:kms:us-east-1:111111111111:key/temporal"
@@ -224,6 +220,17 @@ run "clickhouse_runs_alone_on_its_file_system_and_admits_only_langfuse" {
     condition     = strcontains(local.clickhouse_config, "<http_port remove=\"1\"/>") && strcontains(local.clickhouse_config, "<tcp_port remove=\"1\"/>")
     error_message = "ClickHouse still serves plain HTTP or the plain native protocol."
   }
+
+  assert {
+    condition = (
+      strcontains(replace(local.clickhouse_config, "/\\s+/", ""), "<metric_log><flush_interval_milliseconds>60000</flush_interval_milliseconds><collect_interval_milliseconds>60000</collect_interval_milliseconds><ttl>event_date+INTERVAL30DAYDELETE</ttl></metric_log>") &&
+      strcontains(replace(local.clickhouse_config, "/\\s+/", ""), "<asynchronous_metric_log><flush_interval_milliseconds>60000</flush_interval_milliseconds><ttl>event_date+INTERVAL30DAYDELETE</ttl></asynchronous_metric_log>") &&
+      strcontains(replace(local.clickhouse_config, "/\\s+/", ""), "<processors_profile_log><flush_interval_milliseconds>60000</flush_interval_milliseconds></processors_profile_log>") &&
+      strcontains(local.clickhouse_config, "<asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>") &&
+      !strcontains(local.clickhouse_config, "<crash_log>")
+    )
+    error_message = "A ClickHouse system log still writes more often than once a minute, keeps no bounded history, or the crash log lost its immediate flush."
+  }
 }
 
 run "langfuse_web_sits_behind_the_load_balancer_through_its_sidecar" {
@@ -254,18 +261,8 @@ run "the_secret_store_lists_the_langfuse_readers_and_restarts" {
   }
 }
 
-run "the_review_worker_exports_to_langfuse_without_the_collector" {
+run "platform_deploy_runs_the_langfuse_services" {
   command = apply
-
-  assert {
-    condition = (
-      contains([for variable in jsondecode(aws_ecs_task_definition.workload["review-worker"].container_definitions)[1].environment : "${variable.name}=${variable.value}"], "LANGFUSE_HOST=https://langfuse.platform.internal") &&
-      contains([for variable in jsondecode(aws_ecs_task_definition.workload["review-worker"].container_definitions)[1].environment : "${variable.name}=${variable.value}"], "OTEL_SDK_DISABLED=false") &&
-      contains([for variable in jsondecode(aws_ecs_task_definition.workload["review-worker"].container_definitions)[1].environment : "${variable.name}=${variable.value}"], "OTEL_TRACES_EXPORTER=none") &&
-      contains([for secret in jsondecode(aws_ecs_task_definition.workload["review-worker"].container_definitions)[1].secrets : secret.name], "LANGFUSE_SECRET_KEY")
-    )
-    error_message = "The review worker does not export its generations to Langfuse."
-  }
 
   assert {
     condition     = contains(keys(output.deploy.tasks), "clickhouse-migrate") && toset(keys(output.deploy.langfuse_services)) == toset(["clickhouse", "langfuse-web", "langfuse-worker"])

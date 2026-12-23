@@ -3,8 +3,9 @@
 `issue` signs a server certificate for `*.<eks_mcp_gateway_domain>`, which covers each tenant's
 gateway host `mcp-<tenant>.<eks_mcp_gateway_domain>`, with the CA in a directory that
 `inv temporal-certs generate --internal-name` wrote. MCP clients trust that CA through
-container_platform_ca_file. `import` checks the certificate against that CA and against each
-tenant's gateway host the `eks` output lists, and imports it into ACM with the CA as its chain. It
+container_platform_ca_file. `import` checks the certificate against that CA and against the
+gateway host each tenant record of the tenant registry names, and imports it into ACM with the CA
+as its chain. It
 re-imports into the `mcp_gateway_certificate_arn` the `eks` output tracks, so a renewal keeps the
 ARN every gateway load balancer presents, and creates a new ARN when that one is the inbound
 webhook certificate, which it never replaces.
@@ -14,18 +15,18 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from scripts.eks_deploy import certificate_covers
+from scripts.eks_deploy import certificate_covers, gateway_hosts
 from scripts.temporal_certs import (
     CA,
     REPO_ROOT,
     SERVER_AUTH,
     CertificateError,
-    _certificate_text,
     _check_leaf,
+    dns_names,
     issue_server_certificate,
 )
 from scripts.webhook_certs import eks_output
@@ -33,8 +34,6 @@ from scripts.webhook_certs import eks_output
 CERTIFICATE = "mcp-gateway.pem"
 KEY = "mcp-gateway-key.pem"
 LOG = "[mcp-gateway-certs]"
-
-_DNS_NAME = re.compile(r"DNS:([^\s,]+)")
 
 
 def issue(
@@ -56,15 +55,19 @@ def issue(
     )
 
 
-def import_certificate(directory: Path, eks: dict[str, Any], acm: Any) -> tuple[str, bool]:
-    """Import the certificate into ACM and return its ARN and whether it replaced a tracked one."""
+def import_certificate(
+    directory: Path, eks: dict[str, Any], acm: Any, hosts: Iterable[str] = ()
+) -> tuple[str, bool]:
+    """Import the certificate into ACM and return its ARN and whether it replaced a tracked one.
+
+    The certificate must cover each of the tenants' gateway hosts.
+    """
     directory = directory.expanduser().resolve()
     missing = [name for name in (CA, CERTIFICATE, KEY) if not (directory / name).exists()]
     if missing:
         raise CertificateError(f"{directory} is missing {', '.join(missing)}. Run issue first.")
     _check_leaf(directory, CERTIFICATE, KEY, (SERVER_AUTH,))
-    names = _DNS_NAME.findall(_certificate_text(directory / CERTIFICATE))
-    hosts = (eks.get("mcp_gateway_hosts") or {}).values()
+    names = dns_names(directory / CERTIFICATE)
     uncovered = sorted(host for host in hosts if not certificate_covers(names, host))
     if uncovered:
         raise CertificateError(
@@ -110,8 +113,10 @@ def main(argv: list[str] | None = None) -> int:
         configure_aws_fips(settings)
         import boto3
 
-        acm = boto3.Session(region_name=args.region or settings.aws_region).client("acm")
-        arn, replaced = import_certificate(args.dir, eks_output(dict(os.environ)), acm)
+        session = boto3.Session(region_name=args.region or settings.aws_region)
+        eks = eks_output(dict(os.environ))
+        hosts = gateway_hosts(session, eks).values()
+        arn, replaced = import_certificate(args.dir, eks, session.client("acm"), hosts)
     except CertificateError as exc:
         print(f"{LOG} {exc}")
         return 1

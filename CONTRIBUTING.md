@@ -4,13 +4,13 @@ This guide covers how to set up a development environment, the standards your ch
 
 ## Ground rules
 
-- Never commit secrets. `.env` holds local values and stays out of version control.
+- Never commit secrets. `config/local/platform.env` and each tenant's `config/local/tenants/<tenant>.env` hold local values and stay out of version control.
 - Inference goes through the LiteLLM container to Amazon Bedrock.
 - The `invoke` task runner and Python under `scripts/` are the primary developer surface.
 
 ## Development environment
 
-1. Follow [First-time setup](README.md#first-time-setup) in the README to create the virtual environment and the stack.
+1. Follow [First-time setup](docs/setup/local.md#first-time-setup) in the README to create the virtual environment and the stack.
 2. Install the locked dependencies with `uv sync --locked --all-extras`. The review path depends on `rebar` (distribution `nava-rebar`) from PyPI through the `review` extra, which `--all-extras` includes. The platform image installs the `worker` extra and the repository-intelligence image the `dev` extra, both from the same lock.
 3. Change a dependency by editing `pyproject.toml` and running `uv lock`, or bump one package within its range with `uv lock --upgrade-package <name>`. Commit `uv.lock` with the change. CI, `inv sast`, and both image builds install with `--locked` and fail when the lock is stale. A security fix is one change, `uv lock --upgrade-package <name>` and the updated lock. The lock records when each release was uploaded, and `inv sast` lists every locked release younger than seven days with its PyPI provenance, so review that list in the scan output before merging a dependency change.
 4. Add a git worktree with `inv worktree-new --path <dir> --branch <branch>`, which checks the branch out and provisions a virtual environment the worktree owns. Pass `--create` to make the branch. The platform installs itself as an editable package, and an editable install records one absolute source path, so a virtual environment shared between worktrees resolves imports to whichever worktree synced last and the others silently test a source tree they are not editing. `inv worktree-check` reports any worktree that shares or lacks one, and `inv worktree-check --repair` provisions it.
@@ -58,6 +58,6 @@ Authorship is recorded by the git author on each commit and is shown in the repo
 2. `basedpyright` passes on the packages you changed.
 3. `inv test` passes.
 4. `inv smoke-test` passes against a running stack.
-5. The diff contains only in-scope files, and `.env` and other secrets are not staged.
+5. The diff contains only in-scope files, and the settings files and other secrets are not staged.
 6. The commit message follows the shape above.
 

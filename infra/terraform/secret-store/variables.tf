@@ -138,7 +138,7 @@ variable "restart_services" {
 }
 
 variable "restart_eks" {
-  description = "The eks-deployer task, which restarts the EKS deployments that read a secret after it changes. deployments maps a secret key to the deployment names. external_secrets restarts the deployments that read a secret of another module, keyed by a name of lowercase letters, digits, and underscores that names its rule, with the secret ARN and the deployments, each namespace/name. Null restarts no EKS deployment."
+  description = "The eks-deployer task, which restarts the EKS deployments that read a secret after it changes. deployments maps a secret key to the deployment names. external_secrets restarts the deployments that read a secret of another module, keyed by a name of lowercase letters, digits, and underscores that names its rule, with the secret ARN and the deployments, each namespace/name. tenant_secrets runs the deployer as restart <secret ARN> after any secret under <name_prefix>/tenants/ changes, and the deployer maps the secret to its tenant's deployments. Null restarts no EKS deployment."
   type = object({
     cluster_arn        = string
     task_family        = string
@@ -151,6 +151,7 @@ variable "restart_eks" {
       secret_arn  = string
       deployments = list(string)
     })), {})
+    tenant_secrets = optional(bool, false)
   })
   default = null
 

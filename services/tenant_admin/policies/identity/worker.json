@@ -1,0 +1,50 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListTheTenantBundle",
+      "Effect": "Allow",
+      "Action": ["s3:ListBucket", "s3:ListBucketVersions"],
+      "Resource": "${config_bucket_arn}",
+      "Condition": {"StringLike": {"s3:prefix": ["tenants/${tenant}/*"]}}
+    },
+    {
+      "Sid": "ReadTheTenantBundle",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:GetObjectVersion"],
+      "Resource": "${config_bucket_arn}/tenants/${tenant}/*"
+    },
+    {
+      "Sid": "DecryptTheTenantBundle",
+      "Effect": "Allow",
+      "Action": "kms:Decrypt",
+      "Resource": "${tenant_kms_key_arn}",
+      "Condition": {
+        "StringEquals": {"kms:ViaService": "s3.${region}.amazonaws.com"},
+        "StringLike": {
+          "kms:EncryptionContext:aws:s3:arn": [
+            "${config_bucket_arn}",
+            "${config_bucket_arn}/tenants/${tenant}/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "AssumeTheTicketStoreRoles",
+      "Effect": "Allow",
+      "Action": ["sts:AssumeRole", "sts:TagSession"],
+      "Resource": "arn:${partition}:iam::${account_id}:role/${cluster_name}-tenant-${tenant}-tickets-*"
+    },
+    {
+      "Sid": "PullTheTenantImages",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:DescribeImages"
+      ],
+      "Resource": "arn:${partition}:ecr:${region}:${account_id}:repository/${name_prefix}/tenants/${tenant}/*"
+    }
+  ]
+}

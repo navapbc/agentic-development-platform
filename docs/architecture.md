@@ -181,7 +181,7 @@ flowchart LR
 
 ## Local environment
 
-The local stack runs in Docker Compose ([compose.yaml](../compose.yaml), [compose.override.yaml](../compose.override.yaml)) and on the Docker Desktop Kubernetes cluster ([deploy/kubernetes/local](../deploy/kubernetes/local)). The cluster runs the workloads that run on EKS in AWS, and no pod mounts a host directory. Each block names the function it performs. Blocks built in this repository list the technologies that implement them. Off-the-shelf products are named without a technology list. Edge labels are the destination port. A cluster workload reaches a Compose service on the port Compose publishes on the host. Dashed edges are optional paths that the default `.env.example` values leave disabled.
+The local stack runs in Docker Compose ([compose.yaml](../compose.yaml), [compose.override.yaml](../compose.override.yaml), and the opt-in [compose.dev-mounts.yaml](../compose.dev-mounts.yaml)) and on the Docker Desktop Kubernetes cluster ([deploy/kubernetes/local](../deploy/kubernetes/local)). The cluster runs the workloads that run on EKS in AWS, and no pod mounts a host directory. Each block names the function it performs. Blocks built in this repository list the technologies that implement them. Off-the-shelf products are named without a technology list. Edge labels are the destination port. A cluster workload reaches a Compose service on the port Compose publishes on the host. Dashed edges are optional paths that the default `config/local/platform.env.example` values leave disabled.
 
 ```mermaid
 flowchart LR
@@ -304,10 +304,10 @@ flowchart LR
     ACT -->|"8130"| COORD
     ACT -->|"8120"| RIS
     ACT -->|"8181 loopback"| OPA
-    ACT -->|"4000"| LITELLM
-    LANGGRAPH -->|"4000"| LITELLM
+    ACT -->|"4443 TLS"| LITELLM
+    LANGGRAPH -->|"4443 TLS"| LITELLM
     ACT -->|"HTTPS"| KAPI
-    ACT -->|"8000 pod IP"| OPENHANDS
+    ACT -->|"8443 TLS"| OPENHANDS
     ACT -->|"443"| GITHUB
     ACT -->|"443"| JIRA
     ACT -.->|"443, 587"| ALERTS
@@ -316,7 +316,7 @@ flowchart LR
 
     %% Review gates
     REVIEW -->|"443 loopback"| RRELAY
-    REVIEW -.->|"4000"| LITELLM
+    REVIEW -.->|"4443 TLS"| LITELLM
     REVIEW -.->|"9090"| MINIO
     REVIEW -->|"volume, read-only"| WORKSPACES
     REVIEW -->|"credential_process"| AWSCRED
@@ -324,8 +324,8 @@ flowchart LR
     %% Sandboxes
     KAPI -->|"creates pod"| OPENHANDS
     KAPI -.->|"creates pod"| GATEPOD
-    OPENHANDS -->|"4000"| LITELLM
-    GATEPOD -.->|"4000"| LITELLM
+    OPENHANDS -->|"4443 TLS"| LITELLM
+    GATEPOD -.->|"4443 TLS"| LITELLM
     GATEPOD -.->|"5001"| REGISTRY
 
     %% Platform services
@@ -411,23 +411,24 @@ Component roles:
 
 | Block | Role |
 |---|---|
-| Durable Workflow Engine | Temporal persists workflow state in PostgreSQL and dispatches tasks to the workers on the `agent-platform` and `agent-platform-review` task queues. |
+| Durable Workflow Engine | Temporal persists workflow state in PostgreSQL and dispatches tasks to the workers on the `agent-platform` queue and on each tenant's `agent-platform-<tenant>` run queue and `agent-platform-review-<tenant>` review queue. |
 | Workflow Orchestrator | Runs the intake, plan review, implementation, branch sync, pull request, draft pull request, and reap workflows. It executes no side effects. |
 | Agent Activities | Runs every side effect the workflows request: planning model calls, repository context, work claims, code generation in the OpenHands sandbox, git push, pull request creation, Jira updates, policy checks, and alerts. |
 | CI Repair and Conflict Resolution | LangGraph state graphs that run in-process in the activity worker. CI repair calls the model gateway. Conflict resolution resolves trivial merge conflicts without a model. |
 | Open Policy Agent | Evaluates the pull request promotion policy. It runs as a sidecar of the activity worker, bound to the pod's loopback, so no Service exposes it. |
-| Review Gate Worker | Runs the plan, code, security, and acceptance review gates with rebar against the execution's checkout on the workspace volume. Native mode calls Bedrock directly through the relay sidecar. Proxied mode calls the model gateway. |
+| Review Gate Worker | Runs the plan, code, security, and acceptance review gates with rebar against the execution's checkout on the workspace volume. Each tenant's review worker calls the model gateway with the run's key, which the tenant broker issues, and refuses the native Bedrock mode, which only a platform process such as the review evaluation harness may use. |
 | Coordination Service | Holds work claims, sequencing, and side-effect idempotency in PostgreSQL, and checks claim owners against Temporal. Every mutating call needs the shared bearer token. |
-| Repository Intelligence Service | Builds code context packages for planning from Zoekt search, SCIP symbol indexes, ast-grep, language servers, and codebase-memory-mcp. It and the index worker receive only the settings the `x-repo-intelligence-env` anchor of `compose.yaml` lists, not `.env`, and read the repository registry, each tenant's bundle directory, and the checkouts through the read-only mounts `inv repos-compose` writes to `compose.repositories.yaml`. After a registry edit, `inv repos-compose` and then `inv k8s-reload`, or `docker compose` with `compose.repositories.yaml` among its files, recreate both services. |
+| Repository Intelligence Service | Builds code context packages for planning from Zoekt search, SCIP symbol indexes, ast-grep, language servers, and codebase-memory-mcp. It and the index worker receive only the settings the `x-repo-intelligence-env` anchor of `compose.yaml` lists, not a settings file, and read the repository registry, each tenant's bundle directory, and the checkouts through the read-only mounts `inv repos-compose` writes to `compose.repositories.yaml`. After a registry edit, `inv repos-compose` and then `inv k8s-reload`, or `docker compose` with `compose.repositories.yaml` among its files, recreate both services. |
 | Repository Index Worker | Polls the target repositories for new commits and rebuilds the Zoekt and SCIP indexes on the shared volume. |
-| LiteLLM Model Gateway | Maps logical model names to Bedrock Claude models and sends generation traces to Langfuse with credential-shaped strings redacted. Compose services and host tasks reach it on host port 4000 through a `LoadBalancer` Service. |
+| LiteLLM Model Gateway | Maps logical model names to Bedrock Claude models and sends generation traces to Langfuse with credential-shaped strings redacted. It serves TLS on 4443 only, with a certificate the platform CA issues, and Compose services and host tasks reach it on host port 4443 through a `LoadBalancer` Service. |
 | Bedrock Relay and Bedrock Tunnel | Each relay answers on the `bedrock-runtime` hostname on its pod's loopback and forwards to the host tunnel, which forwards over an SSM session to the jump-host in AWS. |
 | AWS Credentials Secret | Holds the credentials `inv aws-login` writes. LiteLLM and the review worker reread it through `credential_process` before the credentials they hold expire. |
 | Workspace Volume | Holds the execution checkouts, the copies of the local-backend repositories and local gate engines that `inv repos-sync` sends, and the rebar ticket store seeded from MinIO. `inv fetch-results` brings the agent branches back to the host checkouts. |
 | Inbound Webhook Receiver | Receives GitHub pull request events from the GitHub CLI forwarder, verifies each with the secret of the tenant whose `repositories.yaml` lists the repository, and signals that tenant's workflow when the pull request closes. A Jira delivery to `/webhook/jira/<tenant>` is verified with that tenant's secret and project allowlist and starts a single-issue intake workflow on the tenant's task queue, where the tenant worker reads Jira, so the webhook holds no Jira credentials. With more than one tenant, the local cluster render gives it only each tenant's `GITHUB_WEBHOOK_SECRET` and `JIRA_WEBHOOK_SECRET` in the Secret `inbound-webhook-tenants`, and a secret change restarts the pod. |
-| MCP Gateway | One per tenant, in the tenant's namespace under the tenant worker's service account. It serves read-only Jira, GitHub, evidence, and repository context tools over the Model Context Protocol to clients that present the tenant's bearer token. Evidence and security-finding reads return only the executions recorded for the tenant, and the other tools read with the tenant's credentials, allowlists, and repository intelligence token. Its Service is ClusterIP, reached with `kubectl -n tenant-<tenant> port-forward svc/mcp-gateway 8150:80`. |
-| OpenHands Coding Sandbox | One agent-server pod per execution that performs the implementation stage. The activity worker reaches it on its pod IP with a per-sandbox session key. |
-| External Review Gate | One pod per configured external gate, running an AI CLI reviewer or a SARIF scanner. |
+| MCP Gateway | One per tenant, in the tenant's namespace under its own `mcp-gateway` service account, which in AWS is bound to the tenant's gateway role. It serves read-only Jira, GitHub, evidence, and repository context tools over the Model Context Protocol to clients that present the tenant's bearer token. Evidence and security-finding reads return only the executions recorded for the tenant, and the other tools read with the tenant's credentials, allowlists, and repository intelligence token. Its Service is ClusterIP, reached with `kubectl -n tenant-<tenant> port-forward svc/mcp-gateway 8150:80`. |
+| OpenHands Coding Sandbox | One agent-server pod per execution that performs the implementation stage. The activity worker claims it from the sandbox template of its image and reaches it over TLS on 8443, through the claim's headless Service name, which resolves to the pod IP. The pod's `tls-sidecar` serves a certificate the worker process issued for that name, and the agent server binds loopback only. The worker verifies the certificate before it sends the per-sandbox session key, and over the same connection it copies the checkout in and reads the patch out. |
+| Sandbox Template Writer | Writes into each tenant's sandbox namespace the template and zero-replica warm pool of every pod the tenant's runs may claim, from the platform settings and the tenant's latest bundle. It is the only identity that may describe a pod there, and the agent-sandbox controller starts each claimed pod from its template. |
+| External Review Gate | One builder pod per configured external gate, claimed from the builder template, running an AI CLI reviewer or a SARIF scanner. |
 | LLM Tracing | Langfuse records model generations from LiteLLM and from the workers. |
 | Telemetry | The collector receives worker traces, metrics, and logs. Tempo stores traces, Prometheus scrapes metrics, and Grafana displays both. |
 
@@ -474,10 +475,9 @@ flowchart LR
 
                 subgraph MGMT["Management subnets, two AZs"]
                     JHOST["Bedrock Jump-Host<br/><i>Amazon Linux 2023, ECS Exec,<br/>Fargate task on its own cluster</i>"]
-                    ALB["Temporal Web UI Load Balancer<br/><i>internal Application Load Balancer</i>"]
-                    TUI["Temporal Web UI"]
+                    TUI["Temporal Web UI<br/><i>started on demand by inv temporal-ui</i>"]
                     TADM["Temporal Schema and Namespace Setup<br/><i>Temporal admin-tools</i>"]
-                    ROT["Secret Rotation Function<br/><i>AWS Lambda, Python 3.13, boto3</i>"]
+                    ROT["Secret Rotation Function<br/><i>AWS Lambda, Python 3.14, boto3</i>"]
                 end
 
                 subgraph DATA["Data subnets, two AZs"]
@@ -538,11 +538,10 @@ flowchart LR
     DEV -.->|"443"| S3TICK
     SSM -->|"starts session"| JHOST
     JHOST -->|"443"| VPCE
-    JHOST -->|"443"| ALB
+    JHOST -->|"8080"| TUI
     JHOST -->|"443"| S3GW
 
     %% Temporal control plane
-    ALB -->|"8080"| TUI
     TUI -->|"7233"| NLB
     TADM -->|"7233"| NLB
     NLB -->|"7233"| TSRV
@@ -557,9 +556,7 @@ flowchart LR
     TADM -->|"443"| VPCE
     TSRV -->|"443"| S3GW
     ACM -->|"certificate"| NLB
-    ACM -->|"certificate"| ALB
     NLB -->|"access logs"| S3LB
-    ALB -->|"access logs"| S3LB
 
     %% AWS service endpoints
     VPCE -->|"443"| BEDROCK
@@ -616,7 +613,7 @@ flowchart LR
     class TSRV,TUI,TADM,JHOST,ROT,ECSC,ECR compute
     class AURORA,CACHE database
     class EFS,S3TICK,S3LF,S3LB,S3EXEC,S3CT,S3STATE,S3ACC storage
-    class NLB,ALB,VPCE,S3GW,IGW,NAT,DNSFW network
+    class NLB,VPCE,S3GW,IGW,NAT,DNSFW network
     class BEDROCK ai
     class SSM,EB,SNS,CWL,CT mgmt
     class SM,KMS,ACM,IAM security
@@ -636,20 +633,20 @@ Component roles:
 | Block | Role |
 |---|---|
 | Developer Workstation | Publishes the jump-host and Temporal images, stores the Temporal TLS material, runs the Temporal deploy, and opens the jump-host session for the Bedrock tunnel and the Temporal Web UI. |
-| Ticket Sync Workflow | A manually dispatched GitHub Actions workflow that assumes the ticket store writer role through GitHub OIDC and reconciles the rebar ticket store with Jira project ADP. |
+| Ticket Sync Workflow | A manually dispatched GitHub Actions workflow that assumes the adp tenant's ticket sync CI role through GitHub OIDC and reconciles the adp rebar ticket store with Jira project ADP. A `ticket_sync` CI binding of the adp bundle creates the role, which writes only `tenants/adp/` of the platform ticket bucket. |
 | Outbound DNS Filter | Resolves only allowlisted domains for the VPC, namely AWS, GitHub, and Atlassian by default, and logs every query. |
 | Outbound NAT | Forwards ports 443 and 587 from the application and management subnets to the internet. The data subnets have no default route. |
 | Temporal Frontend Load Balancer | Fronts the Temporal frontend on 7233. It terminates TLS with an ACM certificate when one is set and otherwise passes TCP through to the server. |
 | Temporal Server | Runs every Temporal service in each task. The image adds a Go health probe and a start script that renders the TLS and PostgreSQL configuration. |
-| Temporal Web UI and its Load Balancer | Serves the Temporal Web UI over HTTPS to the operator CIDRs and the jump-host security group. |
+| Temporal Web UI | Runs one task only while `inv temporal-ui` holds a forward open, and serves the Temporal Web UI over HTTPS on port 8080 to the operator CIDRs and the jump-host security group with a certificate the Temporal CA issued. |
 | Temporal Schema and Namespace Setup | One-shot ECS tasks that apply the Temporal schema to Aurora and register the namespace. |
-| Bedrock Jump-Host | An ephemeral task that holds an ECS Exec session open for a fixed TTL. The developer forwards local ports through it to the Bedrock endpoint and to the Temporal Web UI load balancer. |
+| Bedrock Jump-Host | An ephemeral task that holds an ECS Exec session open for a fixed TTL. The developer forwards local ports through it to the Bedrock endpoint and to the Temporal Web UI task. |
 | AWS Service Endpoints | Private endpoints for Bedrock Runtime, SSM Messages, ECR, CloudWatch Logs, KMS, Secrets Manager, the RDS Data API, and ElastiCache. |
 | Temporal Database | Holds the `temporal` and `temporal_visibility` databases and the per-role platform database credentials. |
 | Secret Rotation Function | Rotates the per-role database credentials through the RDS Data API, the Valkey RBAC user through the ElastiCache API, and each tenant's repository intelligence token by staging a new random token, after which the tenant's activity worker and MCP gateway restart. |
 | Operator Access and Runbooks | Session Manager for the jump-host, Parameter Store for the jump-host settings, and the Automation runbook that force-deploys a service after its secret rotates. |
 | Rotation and Certificate Events | Starts the restart runbook after a rotation and publishes ACM certificate expiry warnings to SNS. |
-| Rebar Ticket Store | The S3 remote of the rebar tickets branch, read and written through `git-remote-s3` under separate reader and writer roles. |
+| Rebar Ticket Store | The S3 remote of a tenant's rebar tickets branch, at `tenants/<tenant>/tickets` of the platform ticket bucket, read and written through `git-remote-s3` under separate reader and writer roles the management plane creates at onboarding. The bucket's key decrypts and encrypts an object only for a ticket store role of the tenant whose folder holds it. |
 | API Audit Trail | Records management events and the object-level events on the ticket store bucket. |
 
 Notes on the AWS diagram:
@@ -657,4 +654,5 @@ Notes on the AWS diagram:
 - No platform worker, LiteLLM, Langfuse, or observability service runs in AWS. The Cache, the ClickHouse File System, and the Langfuse Blob Store have no client yet, and the per-role database credentials other than Temporal's have no reader.
 - No workload in AWS sends traffic through the Outbound NAT yet. The Temporal and rotation security groups admit only the endpoints, S3, and the database, and the jump-host reaches the internet only through optional caller-supplied CIDRs.
 - The Temporal server service is created with `desired_count = 0` and `ignore_changes` on the count and task definition. `inv temporal-deploy` runs the schema task, moves the service to the registered task definition at the configured count, and then runs the namespace task.
-- The [evidence-store](../infra/terraform/evidence-store) module provisions an S3 Object Lock bucket but is not wired into either root module, so it is not drawn.
+- The `private-bedrock` root creates the [evidence-store](../infra/terraform/evidence-store) S3 Object Lock bucket with EKS, and each tenant's activity and review workers write audit events and evidence to it. It is not drawn.
+- No Terraform configuration defines a tenant. The tenant-admin management plane onboards each tenant, records it in the tenant registry in the tenant config bucket, and creates the tenant's roles, key, secrets, ticket store, workspace access point, database login role, and Temporal namespace. The diagram draws the platform resources every tenant shares.

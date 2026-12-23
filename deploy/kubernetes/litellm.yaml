@@ -40,11 +40,15 @@ spec:
             - --config
             - /app/config/litellm-config.yaml
             - --port
-            - "4000"
+            - "4443"
           ports:
-            - name: http
-              containerPort: 4000
+            - name: https
+              containerPort: 4443
           env:
+            - name: SSL_CERTFILE_PATH
+              value: /etc/litellm-tls/tls.crt
+            - name: SSL_KEYFILE_PATH
+              value: /etc/litellm-tls/tls.key
             - name: LITELLM_MASTER_KEY
               valueFrom:
                 secretKeyRef:
@@ -96,6 +100,9 @@ spec:
               mountPath: /tmp
             - name: home
               mountPath: /home/litellm
+            - name: litellm-tls
+              mountPath: /etc/litellm-tls
+              readOnly: true
           resources:
             requests:
               cpu: 250m
@@ -115,15 +122,25 @@ spec:
           readinessProbe:
             httpGet:
               path: /health/readiness
-              port: http
+              port: https
+              scheme: HTTPS
             periodSeconds: 10
             timeoutSeconds: 5
             failureThreshold: 30
+          # Startup waits up to the 600 seconds LiteLLM allows for the Prisma migration lock.
+          startupProbe:
+            httpGet:
+              path: /health/liveliness
+              port: https
+              scheme: HTTPS
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 60
           livenessProbe:
             httpGet:
               path: /health/liveliness
-              port: http
-            initialDelaySeconds: 60
+              port: https
+              scheme: HTTPS
             periodSeconds: 30
             timeoutSeconds: 10
       volumes:
@@ -134,6 +151,9 @@ spec:
           emptyDir: {}
         - name: home
           emptyDir: {}
+        - name: litellm-tls
+          secret:
+            secretName: litellm-tls
 ---
 apiVersion: v1
 kind: Service
@@ -147,6 +167,6 @@ spec:
   selector:
     app.kubernetes.io/name: litellm
   ports:
-    - name: http
-      port: 4000
-      targetPort: http
+    - name: https
+      port: 4443
+      targetPort: https

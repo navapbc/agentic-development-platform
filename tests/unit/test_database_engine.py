@@ -78,3 +78,65 @@ def test_no_long_lived_service_creates_an_engine_per_instance() -> None:
     ]
 
     assert offenders == []
+
+
+class _TokenSigner:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+
+    def generate_db_auth_token(self, **request: object) -> str:
+        self.requests.append(request)
+        return f"token-{len(self.requests)}"
+
+
+def test_with_iam_authentication_each_connection_signs_a_token_for_the_process_role(
+    monkeypatch,
+) -> None:
+    import boto3
+
+    signer = _TokenSigner()
+    monkeypatch.setattr(boto3, "client", lambda service, **_: signer)
+    monkeypatch.setenv("DATABASE_IAM_AUTH", "true")
+    monkeypatch.setenv("PGUSER", "tenant_adp")
+    get_settings.cache_clear()
+    try:
+        engine = create_platform_engine(
+            "postgresql+asyncpg://aurora.cluster-x.us-east-1.rds.amazonaws.com:5432/agent_platform"
+        )
+        passwords = []
+        for _ in range(2):
+            parameters: dict[str, object] = {}
+            engine.sync_engine.dialect.dispatch.do_connect(
+                engine.sync_engine.dialect, None, [], parameters
+            )
+            passwords.append(parameters["password"])
+    finally:
+        get_settings.cache_clear()
+
+    assert passwords == ["token-1", "token-2"]
+    assert (
+        signer.requests
+        == [
+            {
+                "DBHostname": "aurora.cluster-x.us-east-1.rds.amazonaws.com",
+                "Port": 5432,
+                "DBUsername": "tenant_adp",
+            }
+        ]
+        * 2
+    )
+
+
+def test_without_iam_authentication_the_engine_keeps_the_configured_password(monkeypatch) -> None:
+    monkeypatch.delenv("DATABASE_IAM_AUTH", raising=False)
+    get_settings.cache_clear()
+    try:
+        engine = create_platform_engine("postgresql+asyncpg://db.example.internal/agent_platform")
+        parameters: dict[str, object] = {}
+        engine.sync_engine.dialect.dispatch.do_connect(
+            engine.sync_engine.dialect, None, [], parameters
+        )
+    finally:
+        get_settings.cache_clear()
+
+    assert "password" not in parameters

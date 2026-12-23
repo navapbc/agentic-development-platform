@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import namedtuple
 
 from services.orchestration.file_impact_store import FileImpactStore
+from sqlalchemy.dialects import postgresql
 
 
 class _FakeResult:
@@ -69,3 +70,17 @@ async def test_read_parses_paths():
 async def test_read_missing_returns_empty():
     store = _store(_FakeEngine(row=None))
     assert await store.read("T1") == ()
+
+
+async def test_write_and_read_use_the_touch_set_of_the_tenant_the_process_serves(monkeypatch):
+    monkeypatch.setenv("TENANT", "adp")
+    engine = _FakeEngine(row=None)
+    store = _store(engine)
+
+    await store.write("T1", ["a.ts"], "e1")
+    await store.read("T1")
+
+    upsert, select = engine.captured
+    assert upsert.compile().params["tenant"] == "adp"
+    assert "ON CONFLICT (tenant, task_id)" in str(upsert.compile(dialect=postgresql.dialect()))
+    assert select.compile().params == {"tenant_1": "adp", "task_id_1": "T1"}

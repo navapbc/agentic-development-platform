@@ -214,7 +214,7 @@ def test_a_conditional_write_retries_and_keeps_a_concurrent_writers_entry() -> N
 
     assert result.written
     assert result.version == "v3"
-    assert [e.finding for e in result.after] == ["CVE-1", "CVE-2", "CVE-3"]
+    assert [e.findings[0] for e in result.after] == ["CVE-1", "CVE-2", "CVE-3"]
 
 
 def test_an_s3_file_is_read_once_per_version() -> None:
@@ -254,7 +254,7 @@ def test_the_scan_reads_no_exception_from_a_missing_file_and_refuses_an_invalid_
     assert platform_exceptions(settings()) == ()
     override = tmp_path / "override.yaml"
     write(override, entry())
-    assert [e.finding for e in platform_exceptions(settings(), str(override))] == ["CVE-1"]
+    assert [e.findings[0] for e in platform_exceptions(settings(), str(override))] == ["CVE-1"]
     write(override, entry(TENANT_IMAGE))
     with pytest.raises(ConfigError, match="outside the platform's scope"):
         platform_exceptions(settings(), str(override))
@@ -270,12 +270,12 @@ def test_the_gate_honours_each_file_within_its_scope_and_ignores_an_unusable_one
     write(tenant_file, entry(TENANT_IMAGE, finding="CVE-2"))
 
     with caplog.at_level(logging.WARNING):
-        assert [e.finding for e in gate_exceptions("test")] == ["CVE-2"]
+        assert [e.findings[0] for e in gate_exceptions()] == ["CVE-2"]
     assert "is missing, so the pull gate accepts no platform finding" in caplog.text
 
     write(env / "image_exceptions.yaml", entry())
     write(tenant_file, entry(PLATFORM_IMAGE, finding="CVE-2"))
-    assert [e.finding for e in gate_exceptions("test")] == ["CVE-1"]
+    assert [e.findings[0] for e in gate_exceptions()] == ["CVE-1"]
 
 
 def run_cli(*argv: str) -> int:
@@ -428,3 +428,36 @@ def test_the_scanner_shares_the_parser(tmp_path: Path) -> None:
     path.write_text("exceptions: []\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="config_version must be 1"):
         load_exceptions(str(path))
+
+
+def test_one_entry_accepts_each_finding_it_lists_and_a_listed_finding_only_once() -> None:
+    from services.integration.image_policy import accepted, parse_reference
+
+    [listed] = parse_exceptions(document(entry(finding=None, findings=["CVE-1", "CVE-2"])))
+    image = parse_reference(PLATFORM_IMAGE)
+
+    assert listed.findings == ("CVE-1", "CVE-2")
+    assert accepted([listed], image, "CVE-2", _today()) == listed
+    assert accepted([listed], image, "CVE-3", _today()) is None
+    with pytest.raises(ConfigError, match="names both finding and findings"):
+        parse_exceptions(document(entry(findings=["CVE-2"])))
+    with pytest.raises(ConfigError, match="lists a finding more than once"):
+        parse_exceptions(document(entry(finding=None, findings=["CVE-1", "CVE-1"])))
+    with pytest.raises(ConfigError, match="accepts CVE-2 in .* a second time"):
+        parse_exceptions(
+            document(entry(finding=None, findings=["CVE-1", "CVE-2"]), entry(finding="CVE-2"))
+        )
+
+
+def test_add_writes_one_entry_for_a_cause_and_takes_its_findings_from_an_older_entry(
+    local: Path,
+) -> None:
+    assert run_cli(*add_args("--approver", "bob", finding="CVE-1")) == 0
+    assert run_cli(*add_args("--approver", "bob", "--finding", "CVE-2", finding="CVE-3")) == 0
+    assert run_cli(*add_args("--approver", "bob", "--finding", "CVE-1", finding="CVE-2")) == 0
+
+    written = yaml.safe_load((local / "image_exceptions.yaml").read_text())["exceptions"]
+    assert [(e.get("finding"), e.get("findings")) for e in written] == [
+        ("CVE-3", None),
+        (None, ["CVE-2", "CVE-1"]),
+    ]

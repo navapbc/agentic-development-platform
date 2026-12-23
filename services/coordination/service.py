@@ -1,4 +1,14 @@
-"""Coordination-service entrypoint: health plus idempotency, sequencing, and claim RPC."""
+"""Coordination-service entrypoint: health plus idempotency, sequencing, and claim RPC.
+
+Every POST carries the bearer token of a tenant's activity worker or MCP gateway. The service
+takes the tenant from that token's verified identity and ignores any tenant the body names, so
+each caller reserves, records, sequences, claims, and reads only its own tenant's records. A
+missing or refused token answers 401, and an identity check whose authority did not answer
+answers 503.
+
+The service serves the certificate and key that SERVER_TLS_CERTIFICATE_FILE and
+SERVER_TLS_KEY_FILE name.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +17,7 @@ import json
 import logging
 import threading
 from collections.abc import Awaitable, Callable, Coroutine
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -15,7 +25,8 @@ from database.engine import create_platform_engine
 from scripts.config import configured_log_level, get_settings
 from sqlalchemy import text
 
-from services.coordination.auth import SHARED_SECRET_ENV_VAR, SHARED_SECRET_REMEDY
+from services.coordination import PORT
+from services.coordination.auth import SERVICE_ACCOUNT_AUDIENCE, CallerIdentity
 from services.coordination.claims import (
     PostgresWorkClaimStore,
     WorkClaimStore,
@@ -35,14 +46,13 @@ from services.coordination.sequencing import (
 from services.http_front_door import (
     REQUEST_TIMEOUT_SECONDS,
     RequestRejected,
-    bearer_token_accepted,
     read_bounded_body,
 )
+from services.identity import IdentityRefused, IdentityUnavailable
+from services.orchestration.task_queues import tenant_namespace
 
 logging.basicConfig(level=configured_log_level())
 log = logging.getLogger("coordination-service")
-
-PORT = 8130
 
 
 async def _ping(database_url: str) -> None:
@@ -69,7 +79,7 @@ def build_handler(
     claim_store: WorkClaimStore,
     loop: asyncio.AbstractEventLoop,
     *,
-    shared_secret: str,
+    identity: CallerIdentity,
 ) -> type[BaseHTTPRequestHandler]:
     def _run(coro: Coroutine[Any, Any, Any]) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, loop).result()
@@ -89,9 +99,16 @@ def build_handler(
                 self.end_headers()
 
         def do_POST(self) -> None:
-            if not bearer_token_accepted(self.headers, shared_secret):
+            try:
+                tenant = self._tenant()
+            except IdentityRefused:
                 self.close_connection = True
                 self._respond(401, {"error": "unauthorized"})
+                return
+            except IdentityUnavailable:
+                log.exception("the caller's identity could not be verified")
+                self.close_connection = True
+                self._respond(503, {"error": "identity unavailable"})
                 return
             try:
                 payload = self._read_json()
@@ -103,7 +120,7 @@ def build_handler(
                 self._respond(400, {"error": "invalid json body"})
                 return
             try:
-                result = self._dispatch(self.path, payload)
+                result = self._dispatch(self.path, payload, tenant)
             except KeyError:
                 self.send_response(404)
                 self.end_headers()
@@ -113,7 +130,15 @@ def build_handler(
                 return
             self._respond(200, result)
 
-        def _dispatch(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+        def _tenant(self) -> str:
+            scheme, _, token = (self.headers.get("Authorization") or "").partition(" ")
+            token = token.strip()
+            if scheme.lower() != "bearer" or not token:
+                raise IdentityRefused("a bearer token is required")
+            return identity.tenant(token)
+
+        def _dispatch(self, path: str, payload: dict[str, Any], tenant: str) -> dict[str, Any]:
+            payload = {**payload, "tenant": tenant}
             if path == "/idempotency/reserve":
                 ref = SideEffectRef(**payload)
                 return asdict(_run(ledger.reserve(ref)))
@@ -127,8 +152,19 @@ def build_handler(
             if path == "/claims/try":
                 unit = _work_unit(payload)
                 return asdict(_run(claim_store.try_claim(unit)))
+            if path == "/claims/covering":
+                claims = _run(
+                    claim_store.active_claims_covering(
+                        payload["path"],
+                        task_id=payload["task_id"],
+                        work_unit=payload["work_unit"],
+                        tenant=tenant,
+                        repo=payload.get("repo", ""),
+                    )
+                )
+                return {"claims": [asdict(claim) for claim in claims]}
             if path == "/claims/next_batch":
-                units = [_work_unit(u) for u in payload["units"]]
+                units = [_work_unit({**u, "tenant": tenant}) for u in payload["units"]]
                 schedule = partition_by_file_impact(units)
                 return {
                     "admitted": [asdict(u) for u in schedule.admitted],
@@ -157,39 +193,51 @@ def build_handler(
     return Handler
 
 
+_WORK_UNIT_FIELDS = frozenset(field.name for field in fields(WorkUnit))
+
+
 def _work_unit(payload: dict[str, Any]) -> WorkUnit:
-    data = dict(payload)
+    """Read a work unit, ignoring the fields a newer worker sends that this build does not know.
+
+    Workers and the coordination service roll out separately, so a worker of a newer build can
+    reach this service first.
+    """
+    unknown = sorted(set(payload) - _WORK_UNIT_FIELDS)
+    if unknown:
+        log.warning("ignoring work unit fields this build does not know: %s", ", ".join(unknown))
+    data = {key: value for key, value in payload.items() if key in _WORK_UNIT_FIELDS}
     data["file_impact"] = tuple(data.get("file_impact") or ())
     return WorkUnit(**data)
 
 
-def _temporal_owner_active() -> Callable[[str], Awaitable[bool]]:
+def _temporal_owner_active() -> Callable[[str, str], Awaitable[bool]]:
+    """Answer whether a claim's owner workflow runs, asked in its tenant's Temporal namespace."""
     settings = get_settings()
-    cache: dict[str, Any] = {"client": None}
+    clients: dict[str, Any] = {}
     lock = asyncio.Lock()
 
-    async def _client() -> Any:
+    async def _client(namespace: str) -> Any:
         from services import temporal_client
 
-        if cache["client"] is None:
-            async with lock:
-                if cache["client"] is None:
-                    cache["client"] = await temporal_client.connect(
-                        settings.temporal_host, settings
-                    )
-        return cache["client"]
+        async with lock:
+            if namespace not in clients:
+                clients[namespace] = await temporal_client.connect(
+                    settings.temporal_host, settings, namespace=namespace
+                )
+            return clients[namespace]
 
-    async def _active(workflow_id: str) -> bool:
+    async def _active(tenant: str, workflow_id: str) -> bool:
         from temporalio.client import WorkflowExecutionStatus
         from temporalio.service import RPCError, RPCStatusCode
 
+        namespace = tenant_namespace(tenant)
         try:
-            client = await _client()
+            client = await _client(namespace)
             description = await client.get_workflow_handle(workflow_id).describe()
         except RPCError as exc:
             return exc.status != RPCStatusCode.NOT_FOUND
         except Exception:  # noqa: BLE001
-            cache["client"] = None
+            clients.pop(namespace, None)
             return True
         return description.status == WorkflowExecutionStatus.RUNNING
 
@@ -199,12 +247,24 @@ def _temporal_owner_active() -> Callable[[str], Awaitable[bool]]:
 def main() -> None:
     from database.schema_guard import wait_for_platform_schema
 
+    from services.identity.kubernetes import KubernetesTokenReview, in_cluster_client
+    from services.integration.registry_tenants import ACTIVE, RegistryTenants
+    from services.repository_intelligence.tenants import served_tenants
+    from services.server_tls import wrap
+
     settings = get_settings()
-    if not settings.coordination_shared_secret:
+    certificate, key = settings.server_tls_certificate_file, settings.server_tls_key_file
+    if not (settings.server_tls and certificate and key):
         raise SystemExit(
-            f"the coordination service has no {SHARED_SECRET_ENV_VAR}. {SHARED_SECRET_REMEDY}"
+            "the coordination service serves only a certificate its callers verify. Set "
+            "SERVER_TLS, SERVER_TLS_CERTIFICATE_FILE, and SERVER_TLS_KEY_FILE"
         )
     asyncio.run(wait_for_platform_schema(settings.database_url))
+    tenants = RegistryTenants(settings, served_tenants(settings))
+    identity = CallerIdentity(
+        review=KubernetesTokenReview(in_cluster_client(), SERVICE_ACCOUNT_AUDIENCE),
+        tenants=lambda: tenants.tenants(ACTIVE),
+    )
     loop = asyncio.new_event_loop()
     threading.Thread(target=loop.run_forever, name="coordination-loop", daemon=True).start()
     handler = build_handler(
@@ -212,14 +272,11 @@ def main() -> None:
         PostgresSequenceGate(),
         PostgresWorkClaimStore(owner_active=_temporal_owner_active()),
         loop,
-        shared_secret=settings.coordination_shared_secret,
+        identity=identity,
     )
-    from services.server_tls import wrap
-
     server = ThreadingHTTPServer((settings.bind_host, PORT), handler)
-    wrap(server, enabled=settings.server_tls, configured_dir=settings.server_tls_dir)
-    scheme = "https" if settings.server_tls else "http"
-    log.info("coordination-service listening on %s://%s:%d", scheme, settings.bind_host, PORT)
+    wrap(server, enabled=True, certificate_file=certificate, key_file=key)
+    log.info("coordination-service listening on https://%s:%d", settings.bind_host, PORT)
     server.serve_forever()
 
 

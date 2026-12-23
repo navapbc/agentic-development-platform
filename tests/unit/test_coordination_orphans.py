@@ -145,3 +145,7 @@ async def test_execution_lookup_reads_an_untenanted_execution_as_the_empty_tenan
     found = await PostgresOrphanRegistry(cast(AsyncEngine, engine)).find_executions(["exec-1"])
 
     assert found == {"exec-1": ExecutionRecord("exec-1", "ADSER-1", "COMPLETED", "")}
+
+
+def test_a_run_closed_by_tenant_removal_is_not_active():
+    assert not ExecutionRecord("exec-1", "ADSER-1", "TENANT_REMOVED", "beta").active

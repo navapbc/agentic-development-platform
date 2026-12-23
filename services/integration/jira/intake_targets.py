@@ -25,6 +25,9 @@ class TargetResolution:
     Empty when nothing named a repository at all. The two cases need opposite advice, so the
     operator alert branches on this rather than on the reason text.
     """
+    ci_only: tuple[str, ...] = ()
+    """The unlisted repositories repositories.yaml marks ci_only, which carry CI bindings and
+    are no coding target, so the alert names that reason in place of a missing entry."""
 
 
 def _marker_names(description: str) -> tuple[str, ...] | None:
@@ -57,6 +60,7 @@ def resolve_targets(
     allowlist: frozenset[str],
     components: Sequence[str] = (),
     component_map: ComponentMap | None = None,
+    ci_only: frozenset[str] = frozenset(),
 ) -> TargetResolution:
     """Resolve target repos by precedence: marker, component mapping, scan, then default.
 
@@ -92,6 +96,18 @@ def resolve_targets(
                 )
 
     unlisted = [repo for repo in candidates if repo not in allowlist]
+    marked = tuple(repo for repo in unlisted if repo in ci_only)
+    if marked:
+        return TargetResolution(
+            repos=(),
+            routable=False,
+            reason=(
+                f"{source} names repositories repositories.yaml marks ci_only, which carry CI "
+                f"bindings and are no coding target: {', '.join(marked)}"
+            ),
+            unlisted=tuple(unlisted),
+            ci_only=marked,
+        )
     if unlisted:
         return TargetResolution(
             repos=(),

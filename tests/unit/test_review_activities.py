@@ -15,17 +15,36 @@ from services.orchestration.temporal_activities.review import (
 )
 from services.repository_intelligence import tenants as tenants_module
 from services.repository_intelligence.tenants import TenantRegistries
-from services.review.attestation import HmacAttestor
+from services.review.attestation import content_hash
 from services.review.gate import ReviewGate
 from services.review.types import (
     STAGE_TIERS,
+    Attestation,
     Finding,
     ModelProvenance,
     RawReview,
     ReviewStage,
     Verdict,
 )
-from tests.support import configure_repositories, hermetic_settings
+from tests.support import hermetic_settings
+
+
+class _DigestAttestor:
+    """Attests a verdict by its digest alone, for activity tests that do not exercise signing."""
+
+    def sign(self, payload: dict) -> Attestation:
+        digest = content_hash(payload)
+        return Attestation(
+            algorithm="digest",
+            payload_version=1,
+            content_hash=digest,
+            signature=digest,
+            key_id="test",
+            issued_at="2026-12-15T00:00:00+00:00",
+        )
+
+    def verify(self, attestation: Attestation, payload: dict) -> bool:
+        return attestation.content_hash == content_hash(payload)
 
 
 class _CapturingKernel:
@@ -52,7 +71,7 @@ def _provenance(tier: str) -> list[ModelProvenance]:
 
 
 def _clean(tier: str) -> RawReview:
-    return RawReview(verdict=Verdict.PASS, provenance=_provenance(tier), summary="clean")
+    return RawReview(verdict=Verdict.PASSED, provenance=_provenance(tier), summary="clean")
 
 
 def _blocking(tier: str) -> RawReview:
@@ -72,7 +91,9 @@ async def _invoke(monkeypatch, activity_fn, raw: RawReview):
     monkeypatch.setattr(
         review,
         "build_review_gate",
-        lambda stage=None: ReviewGate(kernel, sink, HmacAttestor("t")),
+        lambda stage=None, tenant="", model_key="", session_id="": ReviewGate(
+            kernel, sink, _DigestAttestor()
+        ),
     )
     req = ReviewRequest(
         task_id="T-1", execution_id="exec-1", subject="a diff", context_summary="ctx"
@@ -147,31 +168,6 @@ def test_resolve_repo_root_prefers_explicit_existing_root(tmp_path):
 
 
 @pytest.fixture
-def platform_mode(monkeypatch):
-    monkeypatch.setattr("scripts.config.get_settings", lambda: hermetic_settings())
-
-
-def test_resolve_repo_root_maps_repo_to_ris_path(tmp_path, monkeypatch, platform_mode):
-    configure_repositories(
-        monkeypatch,
-        tmp_path / "config",
-        f"repositories:\n  demo:\n    index: true\n    path: {tmp_path}\n",
-    )
-    req = ReviewRequest(task_id="T", execution_id="E", subject="s", repo="demo")
-    assert review._resolve_repo_root(req) == str(tmp_path)
-
-
-def test_resolve_repo_root_returns_none_for_missing_path(tmp_path, monkeypatch, platform_mode):
-    configure_repositories(
-        monkeypatch,
-        tmp_path / "config",
-        "repositories:\n  demo:\n    index: true\n    path: /nonexistent/path/xyz\n",
-    )
-    req = ReviewRequest(task_id="T", execution_id="E", subject="s", repo="demo")
-    assert review._resolve_repo_root(req) is None
-
-
-@pytest.fixture
 def two_tenants(tmp_path, monkeypatch):
     """Serve adp and beta with checkouts under a tenants mount in tmp_path."""
     mount = tmp_path / "tenants"
@@ -237,6 +233,42 @@ def test_resolve_repo_root_refuses_a_tenant_that_is_not_served(two_tenants):
 def test_resolve_repo_root_none_without_repo():
     req = ReviewRequest(task_id="T", execution_id="E", subject="s")
     assert review._resolve_repo_root(req) is None
+
+
+async def test_review_gate_is_built_for_the_runs_bound_tenant(monkeypatch):
+    tenants: list[str] = []
+
+    def build(stage=None, tenant="", model_key="", session_id=""):
+        tenants.append(tenant)
+        return ReviewGate(_CapturingKernel(_clean("review-model")), _Sink(), _DigestAttestor())
+
+    monkeypatch.setattr(review, "build_review_gate", build)
+    req = ReviewRequest(task_id="T-1", execution_id="exec-1", subject="a diff")
+    with bind_execution(tenant="beta"):
+        await review_code(req)
+
+    assert tenants == ["beta"]
+
+
+async def test_a_gateway_review_presents_the_runs_key_from_the_tenant_broker(monkeypatch):
+    from tests.support import RUN_MODEL_KEY, broker_model_keys, hermetic_settings
+
+    requests: list[tuple[str, dict]] = []
+    broker_model_keys(monkeypatch, requests)
+    monkeypatch.setattr(
+        "scripts.config.get_settings", lambda: hermetic_settings(rebar_review_native=False)
+    )
+    keys: list[str] = []
+
+    def build(stage=None, tenant="", model_key="", session_id=""):
+        keys.append(model_key)
+        return ReviewGate(_CapturingKernel(_clean("review-model")), _Sink(), _DigestAttestor())
+
+    monkeypatch.setattr(review, "build_review_gate", build)
+    await review_code(ReviewRequest(task_id="T-1", execution_id="exec-1", subject="a diff"))
+
+    assert keys == [RUN_MODEL_KEY]
+    assert requests == [("/v1/run-keys", {"execution_id": "exec-1"})]
 
 
 async def test_code_review_is_repo_grounded(monkeypatch):
@@ -305,3 +337,61 @@ def test_acceptance_instructions_omit_the_section_when_no_criteria_are_known():
     text = review._instructions(ReviewStage.ACCEPTANCE_VERIFICATION, spec, req)
 
     assert "Acceptance criteria" not in text
+
+
+async def test_an_audit_row_stores_the_location_its_object_resolves_through(monkeypatch):
+    import json
+
+    from services.orchestration.temporal_activities import persistence
+    from services.review import evidence
+    from sqlalchemy.dialects import postgresql
+
+    class _Bucket:
+        def __init__(self) -> None:
+            self.objects: dict[tuple[str, str], bytes] = {}
+
+        def put_object(self, **kwargs) -> dict:
+            self.objects[(kwargs["Bucket"], kwargs["Key"])] = kwargs["Body"]
+            return {}
+
+    class _Engine:
+        def __init__(self) -> None:
+            self.statements: list = []
+
+        def begin(self):
+            statements = self.statements
+
+            class _Connection:
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *exc_info):
+                    return False
+
+                async def execute(self, statement):
+                    statements.append(statement)
+
+            return _Connection()
+
+    bucket, engine = _Bucket(), _Engine()
+    monkeypatch.setenv("TENANT", "adp")
+    monkeypatch.setenv("EVIDENCE_OBJECT_STORE_ENABLED", "true")
+    monkeypatch.setenv("EVIDENCE_OBJECT_STORE_BUCKET", "evidence")
+    monkeypatch.setattr(evidence.ObjectStoreWriter, "_get_client", lambda self: bucket)
+    monkeypatch.setattr(persistence, "_get_engine", lambda: engine)
+
+    await persistence.record_audit_event(
+        persistence.AuditEvent(
+            event_id="exec-1:REVIEW_COMPLETED:0",
+            task_id="T-1",
+            execution_id="exec-1",
+            event_type="REVIEW_COMPLETED",
+        )
+    )
+
+    [row] = [
+        statement.compile(dialect=postgresql.dialect()).params for statement in engine.statements
+    ]
+    stored_bucket, key = row["location"].removeprefix("s3://").split("/", 1)
+    assert key == "tenants/adp/audit/exec-1:REVIEW_COMPLETED:0"
+    assert json.loads(bucket.objects[(stored_bucket, key)])["event_id"] == row["event_id"]

@@ -33,6 +33,11 @@ output "token_rotation" {
   depends_on = [aws_lambda_permission.token]
 }
 
+output "token_rotation_role_arn" {
+  description = "The role the token rotation function runs as, or an empty string without rotated_token_secrets. It depends only on the role, so a reader list that feeds this module's key policy may name it."
+  value       = try(aws_iam_role.token[0].arn, "")
+}
+
 output "restart_document_name" {
   description = "SSM Automation document that redeploys an ECS service, or null when no restart_services are set."
   value       = try(aws_ssm_document.restart[0].name, null)

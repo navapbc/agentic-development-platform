@@ -16,7 +16,7 @@ def _runtime(driver: FakeConversationDriver, caps: RuntimeCaps) -> SandboxRuntim
         provisioner=FakeSandboxProvisioner(),
         driver=driver,
         caps=caps,
-        image="ghcr.io/openhands/agent-server:1.56.0-python@sha256:718bf6d719f34184810ecaebe607f1aafaf526e109654815e61ddd6238728023",
+        image="ghcr.io/openhands/agent-server:1.66.0-python@sha256:a68ad4aca451bbc2b8fd39ef5003b47957347475d0356d2db479750378ddad46",
         runtime_class="",
         namespace="agent-sandbox",
         server_port=8000,
@@ -88,7 +88,7 @@ async def test_workspace_source_stages_the_materialized_tree_into_the_pod() -> N
         provisioner=FakeSandboxProvisioner(),
         driver=driver,
         caps=RuntimeCaps(),
-        image="ghcr.io/openhands/agent-server:1.56.0-python@sha256:718bf6d719f34184810ecaebe607f1aafaf526e109654815e61ddd6238728023",
+        image="ghcr.io/openhands/agent-server:1.66.0-python@sha256:a68ad4aca451bbc2b8fd39ef5003b47957347475d0356d2db479750378ddad46",
         runtime_class="",
         namespace="agent-sandbox",
         server_port=8000,
@@ -116,7 +116,7 @@ async def test_workspace_source_stages_the_materialized_tree_into_the_pod() -> N
     assert outcome.patch == ""
 
 
-async def test_without_a_workspace_source_no_binding_or_copy_happens() -> None:
+async def test_without_a_workspace_source_no_copy_or_patch_happens() -> None:
     driver = FakeConversationDriver(tool_calls=1)
     runtime = _runtime(driver, RuntimeCaps())
 
@@ -124,6 +124,5 @@ async def test_without_a_workspace_source_no_binding_or_copy_happens() -> None:
 
     provisioner = runtime.provisioner
     assert isinstance(provisioner, FakeSandboxProvisioner)
-    assert provisioner.specs[0].workspace is None
     assert provisioner.copied_in == []
     assert provisioner.patched == []

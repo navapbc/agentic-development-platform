@@ -1,0 +1,4 @@
+# The tenant's mirrors and package indexes, on the hosts the platform registries.yaml names. The
+# platform file sets mode and the registry identity, and a tenant file that sets mode or credential
+# is refused. Each entry replaces the platform entry of the same upstream or package type.
+config_version: 1

@@ -124,17 +124,13 @@ def test_the_conversation_presents_the_key_issued_for_the_run(tmp_path: Path) ->
     assert len(keyed.calls) == 1
 
 
-def test_the_built_code_step_never_hands_the_master_key_to_the_sandbox(monkeypatch) -> None:
-    from services.integration import litellm_admin
+def test_the_built_code_step_hands_the_sandbox_the_brokers_run_key(monkeypatch) -> None:
     from services.orchestration.openhands_code_step import build_openhands_code_step
-    from tests.support import hermetic_settings
+    from tests.support import RUN_MODEL_KEY, broker_model_keys, hermetic_settings
 
     settings = hermetic_settings(litellm_master_key="sk-master-secret")
-
-    async def ensure_run_model_key(execution_id, *, settings=None, client=None):
-        return f"sk-run-{execution_id}"
-
-    monkeypatch.setattr(litellm_admin, "ensure_run_model_key", ensure_run_model_key)
+    requests: list[tuple[str, dict]] = []
+    broker_model_keys(monkeypatch, requests)
     step = build_openhands_code_step(settings=settings)
     driver_for_run = step.driver_for_run
     assert driver_for_run is not None
@@ -147,5 +143,6 @@ def test_the_built_code_step_never_hands_the_master_key_to_the_sandbox(monkeypat
 
     assert isinstance(driver, RemoteConversationDriver)
     assert isinstance(unkeyed, RemoteConversationDriver)
-    assert driver._api_key == "sk-run-exec-1"
+    assert driver._api_key == RUN_MODEL_KEY
+    assert requests == [("/v1/run-keys", {"execution_id": "exec-1"})]
     assert unkeyed._api_key == ""

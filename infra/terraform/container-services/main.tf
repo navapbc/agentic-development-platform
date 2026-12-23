@@ -9,16 +9,12 @@ locals {
 
   # The load balancer re-encrypts to each task, which serves TLS on `port` with a certificate
   # the task issues itself. The collector speaks OTLP over gRPC, whose health check reports
-  # UNIMPLEMENTED (12) from a live server.
+  # UNIMPLEMENTED (12) from a live server. Each service keeps its listener rule `priority` when
+  # another service is added or removed, because a rule cannot move to a priority another rule
+  # still holds.
   internal_services = {
-    coordination = {
-      short            = "coord"
-      port             = 8130
-      protocol_version = "HTTP1"
-      health_path      = "/health"
-      matcher          = "200"
-    }
     repo-intelligence = {
+      priority         = 40
       short            = "repo-intel"
       port             = 8120
       protocol_version = "HTTP1"
@@ -26,6 +22,7 @@ locals {
       matcher          = "200"
     }
     otel-collector = {
+      priority         = 20
       short            = "otel"
       port             = 4317
       protocol_version = "GRPC"
@@ -33,6 +30,7 @@ locals {
       matcher          = "12"
     }
     langfuse = {
+      priority         = 10
       short            = "langfuse"
       port             = 3443
       protocol_version = "HTTP1"

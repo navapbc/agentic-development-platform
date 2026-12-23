@@ -12,10 +12,9 @@ set -eu
 
 content=/usr/local/share/cis
 log=/tmp/cis-harden.log
-release=$(cat "${content}/releasever")
 
 rpm -qa --qf '%{NAME}\n' | sort > /tmp/cis-harden-before
-dnf -y --releasever="${release}" install \
+dnf -y install \
     findutils shadow-utils passwd util-linux-core crypto-policies-scripts > /dev/null
 rpm -qa --qf '%{NAME}\n' | sort > /tmp/cis-harden-after
 added=$(comm -13 /tmp/cis-harden-before /tmp/cis-harden-after | tr '\n' ' ')

@@ -1,11 +1,12 @@
 """Report source a change modifies without a matching test change, as review-json.
 
-The platform runs `bin/review --against <ref> --json-out <file>` in the checkout. A deterministic
-step decides the findings from the path mappings in the TOML rules file. When there are findings
-and the platform has injected its model gateway, one call asks the model for suggested test cases,
-which go only into each finding's detail. A failed or slow call leaves a fixed detail, so the
-findings and the gate result do not depend on the model. The exit status is 0 with or without
-findings and 2 for a rules file the engine cannot load.
+The platform runs `bin/review --against <ref> --json-out <file>` in the checkout and names the
+unified diff of the change in `GATE_CHANGES_FILE`, so the engine reads the change without running
+git. A deterministic step decides the findings from the path mappings in the TOML rules file. When
+there are findings and the platform has injected its model gateway, one call asks the model for
+suggested test cases, which go only into each finding's detail. A failed or slow call leaves a fixed
+detail, so the findings and the gate result do not depend on the model. The exit status is 0 with or
+without findings and 2 for a rules file the engine cannot load or a missing change file.
 """
 
 from __future__ import annotations
@@ -13,18 +14,16 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import glob
+import http.client
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 import tomllib
-import urllib.error
-import urllib.request
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 TOOL = "test-policy"
 SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW")
@@ -41,7 +40,8 @@ SYSTEM_PROMPT = (
     "JSON object only. Its keys are the file paths you were given, and each value is a list of at "
     f"most {MAX_SUGGESTIONS} short test case descriptions for the changed behavior in that file."
 )
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+CHANGES_ENV = "GATE_CHANGES_FILE"
 
 
 class RulesError(ValueError):
@@ -98,46 +98,72 @@ def load_rules(path: Path) -> list[PathMapping]:
     return mappings
 
 
-def _git(args: list[str], cwd: Path) -> str:
-    git = shutil.which("git")
-    if git is None:
-        raise RuntimeError("git is not on PATH")
-    return subprocess.run(
-        [git, "-c", "core.quotePath=false", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=GIT_TIMEOUT_SECONDS,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-    ).stdout
+class ChangeError(Exception):
+    """The platform supplied no readable change file."""
 
 
-def change_base(against: str, cwd: Path) -> str:
-    """Return the merge base of the change, so later commits on the base branch are not counted."""
+@dataclass
+class FileChange:
+    """One file of the change: its first changed line, its added lines, and its diff text."""
+
+    first_line: int = 0
+    added: list[tuple[int, str]] = field(default_factory=list)
+    text: list[str] = field(default_factory=list)
+
+
+def read_change(env: Mapping[str, str]) -> str:
+    """Return the unified diff of the change from the file GATE_CHANGES_FILE names."""
+    path = env.get(CHANGES_ENV, "")
+    if not path:
+        raise ChangeError(f"{CHANGES_ENV} is not set, so the change under review is unknown")
     try:
-        return _git(["merge-base", against, "HEAD"], cwd).strip()
-    except subprocess.CalledProcessError:
-        return against
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise ChangeError(f"cannot read the change file {path}: {exc}") from exc
 
 
-def changed_files(base: str, cwd: Path) -> dict[str, int]:
-    """Return each added, modified, or untracked file with the first line the change adds."""
-    first_line: dict[str, int] = {}
-    path = ""
-    diff = _git(
-        ["diff", "--unified=0", "--no-color", "--no-ext-diff", "--diff-filter=AMR", base], cwd
-    )
+def parse_change(diff: str) -> dict[str, FileChange]:
+    """Return each file the change adds or modifies, keyed by its path after the change.
+
+    Hunk line counts decide where a hunk ends, so a content line that starts with `+++ ` is never
+    read as a file header.
+    """
+    files: dict[str, FileChange] = {}
+    current: FileChange | None = None
+    old_left = new_left = line = 0
     for text in diff.splitlines():
-        if text.startswith("+++ "):
+        if old_left > 0 or new_left > 0:
+            if current is not None:
+                current.text.append(text)
+            if text.startswith("+"):
+                if current is not None:
+                    current.added.append((line, text[1:]))
+                line += 1
+                new_left -= 1
+            elif text.startswith("-"):
+                old_left -= 1
+            elif not text.startswith("\\"):
+                line += 1
+                old_left -= 1
+                new_left -= 1
+            continue
+        if text.startswith("diff --git "):
+            current = None
+        elif text.startswith("+++ "):
             path = text[6:] if text.startswith("+++ b/") else ""
-        elif (hunk := _HUNK.match(text)) and path and path not in first_line:
-            first_line[path] = max(int(hunk.group(1)), 1)
-    untracked = _git(["ls-files", "--others", "--exclude-standard", "-z"], cwd)
-    for name in filter(None, untracked.split("\0")):
-        first_line[name] = 1
-    return first_line
+            current = files.setdefault(path, FileChange()) if path else None
+        elif hunk := _HUNK.match(text):
+            line = int(hunk.group(3))
+            old_left = 1 if hunk.group(2) is None else int(hunk.group(2))
+            new_left = 1 if hunk.group(4) is None else int(hunk.group(4))
+            if current is not None and not current.first_line:
+                current.first_line = max(line, 1)
+        if current is not None:
+            current.text.append(text)
+    for change in files.values():
+        if change.added:
+            change.first_line = change.added[0][0]
+    return files
 
 
 def uncovered(mappings: list[PathMapping], changed: Mapping[str, int]) -> list[Uncovered]:
@@ -155,16 +181,6 @@ def uncovered(mappings: list[PathMapping], changed: Mapping[str, int]) -> list[U
         if not tested:
             found.append(Uncovered(path, line, mapping))
     return found
-
-
-def change_of(path: str, base: str, cwd: Path) -> str:
-    text = _git(["diff", "--no-color", "--no-ext-diff", base, "--", path], cwd)
-    if not text:
-        try:
-            text = (cwd / path).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-    return text[:MAX_DIFF_CHARS_PER_FILE]
 
 
 def suggest_tests(changes: Mapping[str, str], env: Mapping[str, str]) -> dict[str, list[str]]:
@@ -198,7 +214,7 @@ def suggest_tests(changes: Mapping[str, str], env: Mapping[str, str]) -> dict[st
     }
     try:
         payload = _messages(f"{base_url.rstrip('/')}/v1/messages", headers, body)
-    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+    except (OSError, http.client.HTTPException, GatewayError, ValueError) as exc:
         print(f"{TOOL}: no test suggestions, the gateway call failed: {exc}", file=sys.stderr)
         return {}
     text = "".join(
@@ -207,22 +223,43 @@ def suggest_tests(changes: Mapping[str, str], env: Mapping[str, str]) -> dict[st
     return parse_suggestions(text, set(changes))
 
 
+class GatewayError(Exception):
+    """The gateway answered with an error status."""
+
+    def __init__(self, status: int, body: str) -> None:
+        super().__init__(f"HTTP {status}: {body[:200]}")
+        self.status = status
+        self.body = body
+
+
 def _messages(url: str, headers: Mapping[str, str], body: dict) -> dict:
     try:
         return _post(url, headers, body)
-    except urllib.error.HTTPError as exc:
+    except GatewayError as exc:
         # Some models, such as Claude Opus 5.5 on Bedrock, refuse the temperature parameter.
-        if exc.code == 400 and "temperature" in exc.read().decode("utf-8", "replace"):
+        if exc.status == 400 and "temperature" in exc.body:
             return _post(url, headers, {k: v for k, v in body.items() if k != "temperature"})
         raise
 
 
 def _post(url: str, headers: Mapping[str, str], body: dict) -> dict:
-    request = urllib.request.Request(
-        url, data=json.dumps(body).encode(), headers=dict(headers), method="POST"
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError(f"{url} is not an http or https URL")
+    connection_type = (
+        http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
     )
-    with urllib.request.urlopen(request, timeout=MODEL_TIMEOUT_SECONDS) as response:
-        return json.load(response)
+    connection = connection_type(parts.hostname, parts.port, timeout=MODEL_TIMEOUT_SECONDS)
+    try:
+        path = f"{parts.path or '/'}?{parts.query}" if parts.query else parts.path or "/"
+        connection.request("POST", path, body=json.dumps(body).encode(), headers=dict(headers))
+        response = connection.getresponse()
+        content = response.read()
+    finally:
+        connection.close()
+    if response.status >= 400:
+        raise GatewayError(response.status, content.decode("utf-8", "replace"))
+    return json.loads(content)
 
 
 def parse_suggestions(text: str, paths: set[str]) -> dict[str, list[str]]:
@@ -278,10 +315,16 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None) ->
     except RulesError as exc:
         print(f"{TOOL}: {exc}", file=sys.stderr)
         return 2
-    cwd = Path.cwd()
-    base = change_base(args.against, cwd)
-    findings = uncovered(mappings, changed_files(base, cwd))
-    changes = {finding.path: change_of(finding.path, base, cwd) for finding in findings}
+    try:
+        change = parse_change(read_change(env))
+    except ChangeError as exc:
+        print(f"{TOOL}: {exc}", file=sys.stderr)
+        return 2
+    findings = uncovered(mappings, {path: entry.first_line for path, entry in change.items()})
+    changes = {
+        finding.path: "\n".join(change[finding.path].text)[:MAX_DIFF_CHARS_PER_FILE]
+        for finding in findings
+    }
     document = review(findings, suggest_tests(changes, env))
     Path(args.json_out).write_text(json.dumps(document, indent=2), encoding="utf-8")
     print(f"{TOOL}: {document['summary']}", file=sys.stderr)

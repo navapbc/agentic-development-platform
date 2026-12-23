@@ -225,7 +225,7 @@ def test_project_autofix_names_every_outcome(
     """Each row of the discriminator table resolves to exactly one outcome name."""
     from services.orchestration.checks import config as checks_config
     from services.orchestration.checks import runner as checks_runner
-    from services.orchestration.gates import pod_runner
+    from services.orchestration.gates import claim_ops
     from services.orchestration.temporal_activities import checks as checks_activity
     from services.orchestration.temporal_activities import repair as repair_module
 
@@ -255,7 +255,7 @@ def test_project_autofix_names_every_outcome(
     recorded: list[str] = []
     monkeypatch.setattr(checks_config, "checks_for_repo", lambda *a, **k: _Config())
     monkeypatch.setattr(checks_runner, "ChecksRunner", _Runner)
-    monkeypatch.setattr(pod_runner, "KubectlPodOps", lambda *a, **k: object())
+    monkeypatch.setattr(claim_ops, "pod_ops", lambda settings: object())
     monkeypatch.setattr(checks_activity, "_clean_checkout", lambda *a, **k: None)
     monkeypatch.setattr(repair_module, "_apply_staged_files", lambda *a, **k: applied)
     monkeypatch.setattr(
@@ -300,7 +300,7 @@ class _RecordingPodOps:
     async def copy_out(self, pod, namespace, source_dir, dest_dir, manifest_path):
         self.copied_out.append((source_dir, dest_dir, manifest_path))
 
-    async def exec_capture(self, pod, namespace, script):
+    async def exec_capture(self, pod, namespace, script, outputs=()):
         return self._exit_code, self._stdout, ""
 
     async def delete(self, pod, namespace):
@@ -442,6 +442,7 @@ class _FakeRuntime:
         from openhands.runtime.conversation import ImplementationOutcome
 
         self.task = task
+        self.context = context
         return ImplementationOutcome(
             status=self._status,
             terminal_reason="completed" if self._status == "finished" else "error",
@@ -482,6 +483,7 @@ def _run_repair(
     runtime_repos=None,
     admitted=None,
     admit=None,
+    note="",
 ):
     from services.orchestration.gates import image_admission
     from services.orchestration.temporal_activities import implementation as impl_module
@@ -505,11 +507,12 @@ def _run_repair(
             runtime_repos.append(repo)
         return runtime
 
-    async def admit_sandbox_image(image, settings, ops=None):
+    async def admit_sandbox_image(image, settings, ops=None, *, execution_id=""):
         if admitted is not None:
             admitted.append(image)
 
     monkeypatch.setattr(repair_module, "_project_autofix", no_autofix)
+    monkeypatch.setattr(impl_module, "platform_steps_note", lambda repo, settings: note)
     monkeypatch.setattr(impl_module, "_build_materializer", lambda *a, **k: materializer)
     monkeypatch.setattr(impl_module, "_build_runtime", build_runtime)
     monkeypatch.setattr(impl_module, "_run_model_key", run_model_key)
@@ -547,6 +550,22 @@ def test_the_repair_agent_is_told_which_task_it_must_not_undo(monkeypatch):
     assert "Remove the Heading size prop" in runtime.task
 
 
+@pytest.mark.parametrize(
+    ("note", "context"),
+    [
+        ("Checks run in a checks pod.", "portal/a.tsx broken\n\nChecks run in a checks pod."),
+        ("", "portal/a.tsx broken"),
+    ],
+)
+def test_the_repair_agent_is_told_what_the_platform_runs_after_it(monkeypatch, note, context):
+    runtime = _FakeRuntime()
+    materializer = _FakeMaterializer(changed=("portal/a.tsx",), surviving=("portal/a.tsx",))
+
+    _run_repair(monkeypatch, materializer, runtime, note=note)
+
+    assert runtime.context == context
+
+
 def test_the_repair_sandbox_is_given_the_run_key(monkeypatch):
     materializer = _FakeMaterializer(changed=("portal/a.tsx",), surviving=("portal/a.tsx",))
     keys: list[str] = []
@@ -570,7 +589,7 @@ def test_the_repair_sandbox_runs_the_admitted_image_of_the_repository_profile(mo
 def test_a_repair_whose_sandbox_image_is_refused_runs_no_agent(monkeypatch):
     from services.orchestration.gates.image_admission import ImageRefusedError
 
-    async def refuse(image, settings, ops=None):
+    async def refuse(image, settings, ops=None, *, execution_id=""):
         raise ImageRefusedError(f"{image} is not allowed")
 
     runtime = _FakeRuntime()

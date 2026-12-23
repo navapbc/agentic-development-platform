@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import httpx
 
-from scripts.config import get_settings, to_host_url
+from scripts.config import get_settings, litellm_verify, to_host_url
 from scripts.connectivity_providers import get_provider
 
 
 def _check_litellm(base_url: str) -> tuple[bool, str]:
     try:
-        resp = httpx.get(f"{to_host_url(base_url)}/health/liveliness", timeout=5.0)
+        resp = httpx.get(
+            f"{to_host_url(base_url)}/health/liveliness", timeout=5.0, verify=litellm_verify()
+        )
         return resp.status_code == 200, f"{resp.status_code}"
     except Exception as exc:
         return False, str(exc)

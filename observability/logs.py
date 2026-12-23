@@ -82,7 +82,9 @@ def _build_log_exporter() -> Any | None:
     try:
         from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
 
-        return OTLPLogExporter()
+        from observability.telemetry import collector_credentials
+
+        return OTLPLogExporter(credentials=collector_credentials())
     except Exception:  # noqa: BLE001
         log.warning("otlp log exporter unavailable; logs will not be exported", exc_info=True)
         return None

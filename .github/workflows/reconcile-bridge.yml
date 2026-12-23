@@ -41,7 +41,7 @@ concurrency:
 
 permissions:
   contents: read    # checkout only. Reconciler events go to the S3 store, not to GitHub
-  id-token: write   # mint the OIDC token that assumes the ticket-store writer role
+  id-token: write   # mint the OIDC token that assumes the adp ticket sync CI role
 
 jobs:
   reconcile:
@@ -101,7 +101,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
-          python-version: '3.12'
+          python-version-file: .python-version
           cache: 'pip'
           cache-dependency-path: .github/reconcile-bridge-requirements.txt
 
@@ -127,11 +127,18 @@ jobs:
             echo "::error::Missing required ticket-store config:$missing. See docs/jira-sync-setup.md"
             exit 1
           fi
-          case "${TICKETS_S3_URL}" in
-            s3://*/*)
+          # The store is the tenant's prefix of the platform ticket bucket, and the role is that
+          # tenant's ticket sync CI role, which writes only the tenant's folder.
+          tenant="$(printf '%s' "${TICKETS_S3_URL}" | sed -n 's|^s3://[a-z0-9][a-z0-9.-]*/tenants/\([a-z][a-z0-9]*\)/tickets$|\1|p')"
+          if [ -z "${tenant}" ]; then
+            echo "::error::TICKETS_S3_URL must be s3://<platform ticket bucket>/tenants/<tenant>/tickets. See docs/jira-sync-setup.md"
+            exit 1
+          fi
+          case "${AWS_BRIDGE_ROLE_ARN}" in
+            arn:*:iam::*:role/*-tenant-"${tenant}"-ci-tickets)
               ;;
             *)
-              echo "::error::TICKETS_S3_URL must be s3://bucket/prefix. See docs/rebar-s3-ticket-store.md"
+              echo "::error::AWS_BRIDGE_ROLE_ARN must be the ${tenant} tenant's ticket sync CI role, <cluster>-tenant-${tenant}-ci-tickets. See docs/jira-sync-setup.md"
               exit 1
               ;;
           esac
@@ -143,9 +150,9 @@ jobs:
           }
 
       - name: Configure AWS credentials for the ticket store
-        # OIDC keeps the writer role reachable without a long-lived access key in secrets.
-        # This is what `id-token: write` above exists for. The role must trust this
-        # repository through the account's GitHub OIDC provider.
+        # OIDC keeps the ticket sync CI role reachable without a long-lived access key in
+        # secrets. This is what `id-token: write` above exists for. The adp bundle's
+        # `ticket_sync` binding admits this repository and this workflow file at its refs.
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd  # v6.3.0
         with:
           role-to-assume: ${{ vars.AWS_BRIDGE_ROLE_ARN }}

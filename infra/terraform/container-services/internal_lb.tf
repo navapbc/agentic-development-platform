@@ -157,7 +157,7 @@ resource "aws_lb_listener" "internal" {
   port              = 443
   protocol          = "HTTPS"
   certificate_arn   = var.internal_acm_certificate_arn
-  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-FIPS-2023-04"
+  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-Res-FIPS-2023-04"
 
   default_action {
     type = "fixed-response"
@@ -176,7 +176,7 @@ resource "aws_lb_listener_rule" "internal" {
   for_each = local.internal_lb_services
 
   listener_arn = aws_lb_listener.internal[0].arn
-  priority     = 10 + 10 * index(sort(keys(local.internal_services)), each.key)
+  priority     = each.value.priority
 
   condition {
     host_header {
@@ -190,6 +190,13 @@ resource "aws_lb_listener_rule" "internal" {
   }
 
   tags = var.tags
+
+  lifecycle {
+    precondition {
+      condition     = length(distinct([for service in local.internal_services : service.priority])) == length(local.internal_services)
+      error_message = "Each internal service needs a listener rule priority no other internal service uses."
+    }
+  }
 }
 
 resource "aws_route53_zone" "internal" {

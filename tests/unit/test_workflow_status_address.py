@@ -31,7 +31,9 @@ async def test_workflow_status_connects_to_the_published_temporal_port(monkeypat
 
     class _Client:
         @staticmethod
-        async def connect(address: str, namespace: str = "", tls: object = False) -> _FakeClient:
+        async def connect(
+            address: str, namespace: str = "", tls: object = False, api_key: object = None
+        ) -> _FakeClient:
             recorded["address"] = address
             return _FakeClient()
 

@@ -1,7 +1,8 @@
 """Prompt loading with a Langfuse-managed store and an in-code static fallback.
 
-A stage resolves its prompt by name at build time. When Langfuse is reachable the
-text is read from Langfuse by label, otherwise the in-code definition is used. The
+A stage resolves its prompt by name at build time. In a platform process with Langfuse
+keys the text is read from Langfuse by label. A tenant process, one with TENANT set,
+and a process without Langfuse use the in-code definition the release ships. The
 version string is always the library value, so the determinism-manifest join key
 is unchanged regardless of the source.
 """
@@ -64,7 +65,7 @@ _store: PromptStore | None = None
 
 
 def _default_store() -> PromptStore:
-    if os.environ.get("LANGFUSE_PUBLIC_KEY"):
+    if os.environ.get("LANGFUSE_PUBLIC_KEY") and not os.environ.get("TENANT", "").strip():
         return LangfusePromptStore()
     return StaticPromptStore()
 

@@ -13,6 +13,10 @@ The bucket enables S3 Object Lock with a default retention, so an evidence objec
 - A bucket policy that denies non-TLS access and restricts writes to the account root and the `writer_principal_list`.
 - S3 server access logging to the required `access_log_bucket`, normally the bucket the [access-logs](../access-logs) module creates.
 
+## Composition
+
+The `private-bedrock` root creates the bucket with EKS, in `COMPLIANCE` mode with its `evidence_retention_days` and `kms_key_arn`. It lists the tenant role pattern `<cluster>-tenant-*` and the management plane's role in `writer_principal_list`, creates the shared evidence write policy the management plane attaches to each tenant's worker and review roles, and turns the object store on in the platform environment. `inv tenant-verify-aws` checks the writers and the lock.
+
 ## Retention model
 
 The application writes each evidence object under a per-object Object Lock retention. The bucket default retention here is the floor a deployment enforces even if an object is written without an explicit retention. Set `retention_days` to the compliance baseline the deployment requires, matching the application's `EVIDENCE_RETENTION_DAYS`. The application applies `EVIDENCE_RETENTION_DAYS` to every record and to the per-object lock window. Retention is expressed in days end to end.
@@ -23,7 +27,7 @@ Audit events persist to the same bucket under the `audit/` prefix, keyed by the 
 
 ## Local development
 
-The evidence object store is off by default. To exercise it locally against MinIO, set `EVIDENCE_OBJECT_STORE_ENABLED=true`, `EVIDENCE_OBJECT_STORE_ENDPOINT_URL`, `EVIDENCE_OBJECT_STORE_BUCKET`, and the MinIO credentials in `.env`, then run `inv evidence-bucket-bootstrap` once to create the bucket with Object Lock and a default retention. The worker refuses to start when the store is enabled but the bucket is missing or unlocked.
+The evidence object store is off by default. To exercise it locally against MinIO, set `EVIDENCE_OBJECT_STORE_ENABLED=true`, `EVIDENCE_OBJECT_STORE_ENDPOINT_URL`, `EVIDENCE_OBJECT_STORE_BUCKET`, and the MinIO credentials in `config/local/platform.env`, then run `inv evidence-bucket-bootstrap` once to create the bucket with Object Lock and a default retention. The worker refuses to start when the store is enabled but the bucket is missing or unlocked.
 
 ## Usage
 

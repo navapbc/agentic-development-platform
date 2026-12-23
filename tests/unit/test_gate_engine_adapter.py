@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from adapters.interfaces.security_scanner import HIGH, LOW, ScanTarget
+from services.orchestration.gates import gate_engine
 from services.orchestration.gates.engine_source import (
     CommandResult,
     GateEngineConfig,
@@ -21,6 +22,18 @@ from services.orchestration.gates.gate_engine import (
     map_review_findings,
     triage_action,
 )
+
+
+@pytest.fixture(autouse=True)
+def _no_git_change(monkeypatch):
+    """Write an empty change for the fake checkouts, which are not git repositories."""
+
+    async def write_change(repo_root, base_ref, directory):
+        path = directory / "changes.diff"
+        path.write_text("")
+        return path
+
+    monkeypatch.setattr(gate_engine, "write_change", write_change)
 
 
 def test_map_review_findings_maps_severity_location_and_rule():
@@ -194,7 +207,7 @@ async def test_scan_runs_the_entrypoint_and_maps_findings(tmp_path):
         ),
         profile="cms-ars",
         litellm_base_url="http://litellm:4000",
-        litellm_api_key="sk-gateway",
+        run_model_access=_GatewayKey(),
         runner=fake_runner,
         source=_resolved(str(source_root)),
     )
@@ -276,7 +289,7 @@ async def test_scan_fails_closed_when_the_engine_errors(tmp_path):
             review_model="security-review-model",
         ),
         litellm_base_url="http://litellm:4000",
-        litellm_api_key="sk-gateway",
+        run_model_access=_GatewayKey(),
         runner=failing_runner,
         source=_resolved(str(source_root)),
     )
@@ -353,7 +366,7 @@ async def test_scan_drives_a_config_driven_entrypoint(tmp_path):
             review_entrypoint="bin/review",
         ),
         litellm_base_url="http://litellm:4000",
-        litellm_api_key="sk-gateway",
+        run_model_access=_GatewayKey(),
         runner=fake_runner,
         source=_resolved(str(source_root)),
     )
@@ -486,7 +499,7 @@ async def test_classify_runs_the_entrypoint_and_maps_verdicts(tmp_path):
             triage_model="review-model",
         ),
         litellm_base_url="http://litellm:4000",
-        litellm_api_key="sk-gateway",
+        run_model_access=_GatewayKey(),
         runner=fake_runner,
         source=_resolved(str(source_root)),
     )
@@ -568,7 +581,6 @@ async def test_scan_uses_the_pod_runner_when_provided(tmp_path):
         ),
         profile="cms-ars",
         litellm_base_url="http://host.docker.internal:4000",
-        litellm_api_key="sk-gateway",
         source=_resolved(str(source_root)),
         pod_runner=pod,
     )
@@ -623,7 +635,6 @@ async def test_scan_threads_tls_verify_into_the_pod_spec(tmp_path):
         ),
         profile="cms-ars",
         litellm_base_url="http://host.docker.internal:4000",
-        litellm_api_key="sk-gateway",
         source=_resolved(str(source_root)),
         pod_runner=pod,
         tls_verify=False,
@@ -669,7 +680,6 @@ async def test_image_acts_as_runtime_override_with_local_source(tmp_path):
         ),
         profile="cms-ars",
         litellm_base_url="http://host.docker.internal:4000",
-        litellm_api_key="sk-gateway",
         source=_resolved(str(source_root)),
         pod_runner=pod,
     )
@@ -714,7 +724,6 @@ async def test_scan_raises_scanner_unavailable_when_pod_engine_fails(tmp_path):
         ),
         profile="cms-ars",
         litellm_base_url="http://host.docker.internal:4000",
-        litellm_api_key="sk-gateway",
         source=_resolved(str(source_root)),
         pod_runner=_FailingPodRunner(),
     )
@@ -761,6 +770,14 @@ async def test_engine_env_injects_trace_headers_only_with_execution():
     assert "ANTHROPIC_CUSTOM_HEADERS" not in without
 
 
+class _GatewayKey:
+    async def key_for(self, execution_id):
+        return "sk-gateway"
+
+    async def budget_stop(self, execution_id, failure_text=""):
+        return ""
+
+
 class _RunModelAccess:
     def __init__(self, budget_stop: str = "") -> None:
         self.issued: list[str] = []
@@ -778,7 +795,7 @@ class _RunModelAccess:
         return self._budget_stop
 
 
-def _pod_scanner(source_root, pod_runner, access, *, master_key="sk-master-secret"):
+def _pod_scanner(source_root, pod_runner, access):
     return AiReviewScanner(
         name="ai-security-review",
         config=GateEngineConfig(
@@ -791,7 +808,6 @@ def _pod_scanner(source_root, pod_runner, access, *, master_key="sk-master-secre
         ),
         profile="cms-ars",
         litellm_base_url="http://host.docker.internal:4000",
-        litellm_api_key=master_key,
         source=_resolved(str(source_root)),
         pod_runner=pod_runner,
         run_model_access=access,
@@ -807,7 +823,7 @@ _POD_TARGET = ScanTarget(
 )
 
 
-async def test_an_engine_pod_is_given_the_run_key_and_never_the_master_key(tmp_path):
+async def test_an_engine_pod_is_given_the_run_key_outside_its_environment(tmp_path):
     source_root = tmp_path / "engine"
     source_root.mkdir()
     _install_entrypoint(source_root)
@@ -825,10 +841,10 @@ async def test_an_engine_pod_is_given_the_run_key_and_never_the_master_key(tmp_p
 
     await _pod_scanner(source_root, pod, access).scan(_POD_TARGET)
 
-    env = pod.specs[0].env
-    assert env["ANTHROPIC_API_KEY"] == "sk-run-exec-1"
-    assert env["OPENAI_API_KEY"] == "sk-run-exec-1"
-    assert "sk-master-secret" not in repr(env)
+    [spec] = pod.specs
+    assert spec.model_key == "sk-run-exec-1"
+    assert not [name for name in spec.env if "KEY" in name or "SECRET" in name]
+    assert "sk-run-exec-1" not in repr(spec)
     assert access.issued == ["exec-1"]
 
 
@@ -878,9 +894,9 @@ async def test_an_engine_pod_failure_with_budget_left_is_a_scanner_outage(tmp_pa
         await _pod_scanner(source_root, _FailingPodRunner(), _RunModelAccess()).scan(_POD_TARGET)
 
 
-async def test_an_unreachable_litellm_admin_api_is_a_scanner_outage(tmp_path):
+async def test_a_run_key_the_broker_does_not_issue_is_a_scanner_outage(tmp_path):
     from adapters.interfaces.security_scanner import ScannerUnavailableError
-    from services.integration.litellm_admin import LiteLLMAdminError
+    from services.tenant_broker.client import BrokerRefused
 
     source_root = tmp_path / "engine"
     source_root.mkdir()
@@ -888,7 +904,7 @@ async def test_an_unreachable_litellm_admin_api_is_a_scanner_outage(tmp_path):
 
     class _Unreachable(_RunModelAccess):
         async def key_for(self, execution_id):
-            raise LiteLLMAdminError("LiteLLM could not be reached")
+            raise BrokerRefused(0, "unreachable", "the tenant broker is unreachable")
 
     class _NeverRunPodRunner:
         async def run_engine(self, spec):
@@ -898,34 +914,109 @@ async def test_an_unreachable_litellm_admin_api_is_a_scanner_outage(tmp_path):
         await _pod_scanner(source_root, _NeverRunPodRunner(), _Unreachable()).scan(_POD_TARGET)
 
 
-def test_the_pod_backend_carries_run_key_access_and_no_master_key(monkeypatch):
-    from services.integration.litellm_admin import RunModelAccess
+@pytest.mark.parametrize("execution", ["pod", "subprocess"])
+def test_each_engine_backend_resolves_the_run_key_and_holds_no_model_key(monkeypatch, execution):
+    from services.integration.model_keys import RunModelAccess
     from services.orchestration.gates import builtin
     from services.orchestration.gates.builtin import engine_review_backend
     from tests.support import hermetic_settings
 
-    settings = hermetic_settings(litellm_master_key="sk-master-secret", gate_engine_execution="pod")
+    settings = hermetic_settings(gate_engine_execution=execution)
     monkeypatch.setattr("scripts.config.get_settings", lambda: settings)
     monkeypatch.setattr(builtin, "_resolve_gate_model", lambda config: config.review_model)
 
     scanner = engine_review_backend(GateEngineConfig(enabled=True, review_model="m"))
 
-    assert scanner._litellm_api_key == ""
     assert isinstance(scanner._run_model_access, RunModelAccess)
+    assert (scanner._pod_runner is not None) == (execution == "pod")
+    assert not [name for name in vars(scanner) if "api_key" in name]
 
 
-def test_the_subprocess_backend_keeps_the_master_key_in_the_worker(monkeypatch):
-    from services.orchestration.gates import builtin
-    from services.orchestration.gates.builtin import engine_review_backend
+async def test_the_engine_reads_the_change_from_a_file_outside_the_checkout(tmp_path, monkeypatch):
+    import subprocess
+
+    from services.orchestration.gates import change_diff
+
+    monkeypatch.setattr(gate_engine, "write_change", change_diff.write_change)
+
+    source_root = tmp_path / "engine"
+    source_root.mkdir()
+    _install_entrypoint(source_root)
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    git = ["git", "-C", str(repo_root), "-c", "user.email=t@example.gov", "-c", "user.name=t"]
+    subprocess.run([*git, "init", "-q", "-b", "main"], check=True)
+    (repo_root / "a.py").write_text("one\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "base"], check=True)
+    (repo_root / "a.py").write_text("one\ntwo\n")
+    (repo_root / "new.py").write_text("three\n")
+    seen: dict[str, str] = {}
+
+    async def fake_runner(args, cwd, env):
+        path = Path(env["GATE_CHANGES_FILE"])
+        seen["path"] = str(path)
+        seen["diff"] = path.read_text()
+        Path(args[args.index("--json-out") + 1]).write_text(json.dumps({"comments": []}))
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    scanner = AiReviewScanner(
+        name="ai-security-review",
+        config=GateEngineConfig(
+            review_entrypoint="bin/review",
+            classifier_entrypoint="bin/classify",
+            enabled=True,
+            mode="local",
+            local_path=str(source_root),
+            review_model="m",
+        ),
+        litellm_base_url="http://litellm:4000",
+        runner=fake_runner,
+        source=ResolvedEngineSource(path=str(source_root), mode="local", version="c" * 40),
+    )
+
+    await scanner.scan(ScanTarget(repo="r", ref="main", repo_root=str(repo_root)))
+
+    assert not seen["path"].startswith(str(repo_root))
+    assert "+two" in seen["diff"]
+    assert "+++ b/new.py" in seen["diff"] and "+three" in seen["diff"]
+    assert not Path(seen["path"]).exists()
+
+
+async def test_test_triage_runs_in_a_gate_pod_with_the_runs_key(monkeypatch):
+    from services.integration.model_keys import RunModelAccess
+    from services.orchestration.gates import builtin, engine_source
+    from services.orchestration.gates.gate_engine import FailureTriage
+    from services.orchestration.temporal_activities.gates import (
+        ClassifyTestFailuresRequest,
+        classify_test_failures,
+    )
+    from temporalio.testing import ActivityEnvironment
     from tests.support import hermetic_settings
 
-    settings = hermetic_settings(
-        litellm_master_key="sk-master-secret", gate_engine_execution="subprocess"
+    pod_runner = object()
+    seen: list[tuple[AiTestClassifier, ScanTarget]] = []
+
+    async def classify(self, target):
+        seen.append((self, target))
+        return FailureTriage("OBSERVED", "", [], False, False, False)
+
+    monkeypatch.setattr("scripts.config.get_settings", lambda: hermetic_settings())
+    monkeypatch.setattr(builtin, "engine_pod_runner", lambda settings: pod_runner)
+    monkeypatch.setattr(engine_source, "load_gate_engine_configs", lambda settings: {})
+    monkeypatch.setattr(
+        engine_source, "triage_engine", lambda configs: GateEngineConfig(enabled=True)
     )
-    monkeypatch.setattr("scripts.config.get_settings", lambda: settings)
-    monkeypatch.setattr(builtin, "_resolve_gate_model", lambda config: config.review_model)
+    monkeypatch.setattr(AiTestClassifier, "classify", classify)
 
-    scanner = engine_review_backend(GateEngineConfig(enabled=True, review_model="m"))
+    await ActivityEnvironment().run(
+        classify_test_failures,
+        ClassifyTestFailuresRequest(
+            task_id="T-1", execution_id="exec-3", repo="r", ref="main", repo_root="/checkout"
+        ),
+    )
 
-    assert scanner._litellm_api_key == "sk-master-secret"
-    assert scanner._run_model_access is None
+    [(classifier, target)] = seen
+    assert classifier._pod_runner is pod_runner
+    assert isinstance(classifier._run_model_access, RunModelAccess)
+    assert target.execution_id == "exec-3"

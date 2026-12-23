@@ -15,6 +15,20 @@ pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs t
 
 FRONTEND_NAMES = ["frontend.temporal.internal"]
 INTERNODE_NAMES = ["internode.temporal.internal"]
+UI_NAMES = ["temporal-ui.temporal.internal"]
+
+
+def _certificate_text(path: Path) -> str:
+    """Return the certificate as the openssl CLI prints it, an oracle independent of the issuer."""
+    return process.run(
+        ["openssl", "x509", "-in", str(path), "-noout", "-text"],
+        timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
 TRACKED = "arn:aws:acm:us-east-1:111111111111:certificate/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 SECRETS_TLS = {
     "frontend_certificate_source": "secrets",
@@ -26,6 +40,7 @@ SECRETS_TLS = {
     "frontend_server_name": FRONTEND_NAMES[0],
     "internode_server_name": INTERNODE_NAMES[0],
 }
+UI_TLS = {**SECRETS_TLS, "ui_secret_arn": "arn:ui", "ui_server_name": UI_NAMES[0]}
 ACM_FRONTEND_TLS = {
     **SECRETS_TLS,
     "frontend_certificate_source": "acm",
@@ -77,14 +92,14 @@ def test_generate_writes_every_file_readable_by_the_owner_only(issued) -> None:
 
 
 def test_the_internode_certificate_serves_and_authenticates_clients(issued) -> None:
-    text = certs._certificate_text(issued / certs.INTERNODE)
+    text = _certificate_text(issued / certs.INTERNODE)
 
     assert certs.SERVER_AUTH in text and certs.CLIENT_AUTH in text
     assert "DNS:internode.temporal.internal" in text
 
 
 def test_the_frontend_certificate_names_the_frontend(issued) -> None:
-    text = certs._certificate_text(issued / certs.FRONTEND)
+    text = _certificate_text(issued / certs.FRONTEND)
 
     assert "DNS:frontend.temporal.internal" in text
     assert certs.CLIENT_AUTH not in text
@@ -123,6 +138,34 @@ def test_generate_skips_the_frontend_pair_on_request(tmp_path) -> None:
     }  # fmt: skip
 
 
+def test_issue_ui_signs_the_ui_certificate_with_the_ca_in_the_directory(issued, tmp_path) -> None:
+    directory = tmp_path / "ca"
+    directory.mkdir()
+    for name in (certs.CA, certs.CA_KEY):
+        shutil.copy(issued / name, directory / name)
+
+    assert (
+        certs.main(["issue-ui", "--dir", str(directory), "--ui-name", "ui.example.internal"]) == 0
+    )
+
+    text = _certificate_text(directory / certs.UI)
+    assert "DNS:ui.example.internal" in text and certs.SERVER_AUTH in text
+    assert certs.CLIENT_AUTH not in text
+    certs._verify(directory / certs.CA, directory / certs.UI)
+    assert stat.S_IMODE((directory / certs.UI_KEY).stat().st_mode) == 0o600
+
+
+def test_issue_ui_refuses_a_directory_without_the_ca_key(issued, tmp_path) -> None:
+    directory = tmp_path / "ca"
+    directory.mkdir()
+    shutil.copy(issued / certs.CA, directory / certs.CA)
+
+    assert (
+        certs.main(["issue-ui", "--dir", str(directory), "--ui-name", "ui.example.internal"]) == 1
+    )
+    assert not (directory / certs.UI).exists()
+
+
 def test_load_refuses_a_key_that_belongs_to_another_certificate(issued, tmp_path) -> None:
     directory = _copy(issued, tmp_path)
     shutil.copy(issued / certs.FRONTEND_KEY, directory / certs.INTERNODE_KEY)
@@ -148,7 +191,7 @@ def test_load_refuses_a_certificate_from_another_ca(issued, tmp_path) -> None:
     directory = _copy(issued, tmp_path)
     shutil.copy(other / certs.CA, directory / certs.CA)
 
-    with pytest.raises(certs.CertificateError, match="openssl verify failed"):
+    with pytest.raises(certs.CertificateError, match="does not chain to the CA"):
         certs.load(directory, frontend=True)
 
 
@@ -320,12 +363,54 @@ def test_put_checks_every_secret_arn_before_the_first_write(issued) -> None:
     assert secretsmanager.values == {}
 
 
+@pytest.fixture(scope="module")
+def issued_with_ui(tmp_path_factory) -> Path:
+    out = tmp_path_factory.mktemp("issued-with-ui") / "tls"
+    _generate(out, ui_names=UI_NAMES)
+    return out
+
+
+def test_put_writes_the_ui_pair_before_the_ca(issued_with_ui) -> None:
+    secretsmanager = _SecretsManager()
+
+    certs.put(issued_with_ui, UI_TLS, secretsmanager, _Acm())
+
+    assert json.loads(secretsmanager.values["arn:ui"]) == {
+        "certificate": (issued_with_ui / certs.UI).read_text(),
+        "private_key": (issued_with_ui / certs.UI_KEY).read_text(),
+    }
+    assert list(secretsmanager.values)[-1] == "arn:ca"
+
+
+def test_put_refuses_a_ui_certificate_for_another_name_and_writes_nothing(issued_with_ui) -> None:
+    secretsmanager = _SecretsManager()
+
+    with pytest.raises(certs.CertificateError, match="ui.pem does not name temporal.example.gov"):
+        certs.put(
+            issued_with_ui,
+            {**UI_TLS, "ui_server_name": "temporal.example.gov"},
+            secretsmanager,
+            _Acm(),
+        )
+
+    assert secretsmanager.values == {}
+
+
+def test_put_refuses_a_directory_without_the_ui_pair_when_the_ui_runs(issued) -> None:
+    secretsmanager = _SecretsManager()
+
+    with pytest.raises(certs.CertificateError, match="missing ui.pem, ui-key.pem.*--ui-name"):
+        certs.put(issued, UI_TLS, secretsmanager, _Acm())
+
+    assert secretsmanager.values == {}
+
+
 def test_generate_issues_a_ui_certificate_on_request(tmp_path) -> None:
     out = tmp_path / "tls"
     written = _generate(out, ui_names=["temporal-ui.example.internal"])
 
     assert {certs.UI, certs.UI_KEY} <= {path.name for path in written}
-    text = certs._certificate_text(out / certs.UI)
+    text = _certificate_text(out / certs.UI)
     assert "DNS:temporal-ui.example.internal" in text and certs.CLIENT_AUTH not in text
 
 
@@ -335,6 +420,75 @@ def test_generate_issues_an_internal_load_balancer_certificate_from_the_same_ca(
     written = _generate(out, internal_names=names)
 
     assert {certs.INTERNAL, certs.INTERNAL_KEY} <= {path.name for path in written}
-    text = certs._certificate_text(out / certs.INTERNAL)
+    text = _certificate_text(out / certs.INTERNAL)
     assert all(f"DNS:{name}" in text for name in names) and certs.CLIENT_AUTH not in text
-    certs._openssl("verify", "-CAfile", str(out / certs.CA), str(out / certs.INTERNAL))
+    verified = process.run(
+        ["openssl", "verify", "-CAfile", str(out / certs.CA), str(out / certs.INTERNAL)],
+        timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
+        capture_output=True,
+        text=True,
+    )
+    assert verified.returncode == 0, verified.stderr
+
+
+def _authority(name: str, issuer=None, *, ca: bool = True, days: int = 30):
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP384R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    signer_cert, signer_key = issuer if issuer else (None, key)
+    now = datetime.datetime.now(datetime.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(signer_cert.subject if signer_cert else subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=2))
+        .not_valid_after(now + datetime.timedelta(days=days))
+        .add_extension(x509.BasicConstraints(ca=ca, path_length=None), critical=True)
+        .sign(signer_key, hashes.SHA256())
+    )
+    return certificate, key
+
+
+def _pem(*certificates) -> bytes:
+    from cryptography.hazmat.primitives import serialization
+
+    return b"".join(c.public_bytes(serialization.Encoding.PEM) for c in certificates)
+
+
+def test_a_leaf_chains_through_an_intermediate_its_file_carries(tmp_path) -> None:
+    root = _authority("Org Root")
+    intermediate = _authority("Org Issuing", root)
+    leaf, _ = _authority("server", intermediate, ca=False)
+    (tmp_path / certs.CA).write_bytes(_pem(root[0]))
+    (tmp_path / "leaf.pem").write_bytes(_pem(leaf, intermediate[0]))
+
+    certs._verify(tmp_path / certs.CA, tmp_path / "leaf.pem")
+
+
+def test_a_leaf_issued_by_a_certificate_that_is_no_authority_is_refused(tmp_path) -> None:
+    root = _authority("Org Root")
+    impostor = _authority("Not A CA", root, ca=False)
+    leaf, _ = _authority("server", impostor, ca=False)
+    (tmp_path / certs.CA).write_bytes(_pem(root[0]))
+    (tmp_path / "leaf.pem").write_bytes(_pem(leaf, impostor[0]))
+
+    with pytest.raises(certs.CertificateError, match="not a certificate authority"):
+        certs._verify(tmp_path / certs.CA, tmp_path / "leaf.pem")
+
+
+def test_an_expired_leaf_is_refused(tmp_path) -> None:
+    root = _authority("Org Root")
+    leaf, _ = _authority("server", root, ca=False, days=-1)
+    (tmp_path / certs.CA).write_bytes(_pem(root[0]))
+    (tmp_path / "leaf.pem").write_bytes(_pem(leaf))
+
+    with pytest.raises(certs.CertificateError, match="has expired"):
+        certs._verify(tmp_path / certs.CA, tmp_path / "leaf.pem")

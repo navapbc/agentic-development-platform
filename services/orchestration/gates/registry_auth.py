@@ -8,35 +8,50 @@ never appears in a command line or the API server audit log. The pod's script ex
 `REGISTRY_AUTH_FILE` for the pull and deletes the file before any project or scanner code runs. An
 image outside ECR, such as one from a local registry, installs nothing. With a registries.yaml, the
 pod also receives the buildah mirror drop-in, and in external mode the mirror's token and the
-package credential.
+package credential. The external token is a short-lived token of the registry's bot user that the
+tenant broker issues for the run's execution, so the worker holds no standing registry credential.
 
 Every image is admitted first, as `image_admission` describes. The pod receives a policy.json that
-rejects every registry the image policy does not admit, and with signature verification on, the
-notation trust policy its pull verifies each signed image against.
+rejects every registry the image policy does not admit, with signature verification on, the
+notation trust policy its pull verifies each signed image against, and where provenance is
+required, the second trust policy its pull verifies each provenance statement against.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
-import re
 import shlex
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from services.integration.image_resolution import ECR_HOST
 from services.orchestration.gates import image_admission, registry_mirrors
+from services.tenant_broker.client import pod_client
 
 AUTH_DIR = "/run/registry-auth"
 AUTH_FILE = f"{AUTH_DIR}/auth.json"
 
-_ECR_HOST = re.compile(
-    r"^(?P<account>\d{12})\.dkr\.ecr(?:-fips)?\.(?P<region>[a-z0-9-]+)\.amazonaws\.com(?:\.cn)?$"
-)
 
 TokenSource = Callable[[str, str], str]
+
+_run_execution: ContextVar[str] = ContextVar("registry_run_execution", default="")
+
+
+@contextlib.contextmanager
+def run_execution(execution_id: str) -> Iterator[None]:
+    """Name the run whose external registry token a pod started in the block receives, for a pod
+    whose `install` names no execution."""
+    reset = _run_execution.set(execution_id)
+    try:
+        yield
+    finally:
+        _run_execution.reset(reset)
 
 
 def ecr_registries(images: Iterable[str]) -> dict[str, tuple[str, str]]:
@@ -44,7 +59,7 @@ def ecr_registries(images: Iterable[str]) -> dict[str, tuple[str, str]]:
     registries: dict[str, tuple[str, str]] = {}
     for image in images:
         host = image.split("/", 1)[0] if "/" in image else ""
-        match = _ECR_HOST.match(host)
+        match = ECR_HOST.match(host)
         if match:
             registries[host] = (match["account"], match["region"])
     return registries
@@ -124,14 +139,21 @@ async def _copy_files(ops: Any, pod: str, namespace: str, files: Mapping[str, st
         await ops.copy_in(pod, namespace, directory, target)
 
 
-def _external_token(config: registry_mirrors.RegistryConfig | None) -> str | None:
-    """Return the external registry's token, or None for a config that authenticates with ECR."""
+async def _external_token(
+    config: registry_mirrors.RegistryConfig | None, execution_id: str, broker: Any
+) -> str | None:
+    """Return the token the tenant broker issues for the run's execution, or None for a config
+    that authenticates with ECR."""
     if config is None or config.mode != registry_mirrors.EXTERNAL:
         return None
-    token = os.environ.get(config.token_env)
-    if not token:
-        raise RegistryAuthError(f"{config.token_env} holds no registry token")
-    return token
+    execution_id = execution_id or _run_execution.get()
+    if not execution_id:
+        raise RegistryAuthError(
+            "the tenant broker issues an external registry token only for a run's execution, "
+            "and the pod names none"
+        )
+    issued = await (broker or pod_client()).registry_token(execution_id)
+    return issued.token
 
 
 async def install(
@@ -141,28 +163,38 @@ async def install(
     images: Iterable[str],
     token: TokenSource | None = None,
     registries: registry_mirrors.RegistryConfig | None | bool = True,
+    *,
+    execution_id: str = "",
+    broker: Any = None,
 ) -> RegistrySetup:
     """Place the mirror config and the credentials the pod's pulls and installs need.
 
     `registries` defaults to the environment's registries.yaml. The ECR token covers each ECR
-    registry among `images` and the mirrors, and an external mirror's token comes from the
-    variable its config names.
+    registry among `images` and the mirrors. An external mirror's token comes from the tenant
+    broker, `broker` or the worker's client, for `execution_id` or the execution `run_execution`
+    names.
     """
     images = [image for image in images if image]
     admission = await image_admission.admit_images(images)
     policies = {image_admission.POLICY_FILE: image_admission.containers_policy(admission)}
     await _copy_files(ops, pod, namespace, policies, image_admission.POLICY_DIR)
     verify = image_admission.verify_script(admission)
-    if verify:
+    if admission.signed():
         trust = {image_admission.TRUST_POLICY_FILE: image_admission.trust_policy(admission)}
         await _copy_files(ops, pod, namespace, trust, image_admission.NOTATION_CONFIG_DIR)
+    if admission.provenance:
+        trust = {
+            image_admission.TRUST_POLICY_FILE: image_admission.provenance_trust_policy(admission)
+        }
+        target = f"{image_admission.PROVENANCE_CONFIG_HOME}/notation"
+        await _copy_files(ops, pod, namespace, trust, target)
     config = registry_mirrors.current() if registries is True else registries or None
     mirror_images = [f"{location}/x" for location in config.mirrors.values()] if config else []
     ecr = ecr_registries([*images, *mirror_images])
     entries = await asyncio.to_thread(
         lambda: {host: (token or ecr_token)(*where) for host, where in sorted(ecr.items())}
     )
-    external_token = _external_token(config)
+    external_token = await _external_token(config, execution_id, broker)
     if external_token is not None:
         entries.update(registry_mirrors.basic_auth(config, external_token))
     if config is not None and config.mirrors:
@@ -186,4 +218,4 @@ async def install(
 
 
 class RegistryAuthError(RuntimeError):
-    """The registry credential the environment names is not available to the worker."""
+    """The worker has no run execution to request the external registry token for."""

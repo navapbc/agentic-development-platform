@@ -1,0 +1,95 @@
+name: tenant-image-publish
+description: Build a tenant's sandbox image, check it against the sandbox contract, push it under the tenant's image prefix, and sign it with the tenant's Signer profile, through the tenant's CI role.
+
+inputs:
+  role-arn:
+    description: The tenant's CI role that the bundle activation posted for this repository. Its trust admits only a run of .github/workflows/agentic-image-publish.yml at an allowed ref.
+    required: true
+  region:
+    description: Region of the platform's registry and the tenant's Signer profile.
+    required: true
+  repository:
+    description: ECR repository under the tenant's image prefix, <name_prefix>/tenants/<tenant>/<image>.
+    required: true
+  tag:
+    description: Tag of the pushed image. The repository's tags are immutable.
+    required: true
+  signing-profile-arn:
+    description: The tenant's own Signer profile, which the bundle activation posted.
+    required: true
+  context:
+    description: Build context.
+    required: false
+    default: "."
+  dockerfile:
+    description: Dockerfile, relative to the workspace.
+    required: false
+    default: Dockerfile
+
+outputs:
+  image:
+    description: The pushed and signed image, as registry/repository@digest.
+    value: ${{ steps.push.outputs.image }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version-file: ${{ github.action_path }}/../../../.python-version
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      with:
+        version: "0.13.3"
+    - name: Build the image
+      shell: bash
+      env:
+        CONTEXT: ${{ inputs.context }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+      run: docker build --tag "tenant-image:${GITHUB_RUN_ID}" --file "$DOCKERFILE" "$CONTEXT"
+    - name: Check the image against the sandbox contract
+      shell: bash
+      working-directory: ${{ github.action_path }}/../../..
+      run: uv run --locked --no-dev python -m scripts.image_preflight "tenant-image:${GITHUB_RUN_ID}"
+    - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        aws-region: ${{ inputs.region }}
+        audience: sts.amazonaws.com
+        role-session-name: tenant-image-publish-${{ github.run_id }}
+    - id: registry
+      uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2.1.7
+    - id: push
+      name: Push the image
+      shell: bash
+      env:
+        REFERENCE: ${{ steps.registry.outputs.registry }}/${{ inputs.repository }}:${{ inputs.tag }}
+      run: |
+        set -euo pipefail
+        docker tag "tenant-image:${GITHUB_RUN_ID}" "$REFERENCE"
+        docker push "$REFERENCE"
+        digest=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REFERENCE" | grep -F "${REFERENCE%:*}@" | head -n 1)
+        test -n "$digest"
+        echo "image=$digest" >> "$GITHUB_OUTPUT"
+    - name: Install notation and the AWS Signer plugin
+      shell: bash
+      env:
+        NOTATION_URL: https://github.com/notaryproject/notation/releases/download/v1.3.2/notation_1.3.2_linux_amd64.tar.gz
+        NOTATION_SHA256: e1a0f060308086bf8020b2d31defb7c5348f133ca0dba6a1a7820ef3cbb6dfe5
+        # The plugin is published only under a "latest" path, so its checksum pins the release.
+        PLUGIN_URL: https://d2hvyiie56hcat.cloudfront.net/linux/amd64/plugin/latest/notation-aws-signer-plugin.zip
+        PLUGIN_SHA256: f8efa548932edc4851f4ba464496994bad753cdf21cd32baa575f7291a26c7b9
+      run: |
+        set -euo pipefail
+        test "$(uname -m)" = x86_64
+        curl -fsSLo "$RUNNER_TEMP/notation.tar.gz" "$NOTATION_URL"
+        echo "$NOTATION_SHA256  $RUNNER_TEMP/notation.tar.gz" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/notation-bin"
+        tar -xzf "$RUNNER_TEMP/notation.tar.gz" -C "$RUNNER_TEMP/notation-bin" notation
+        echo "$RUNNER_TEMP/notation-bin" >> "$GITHUB_PATH"
+        "$RUNNER_TEMP/notation-bin/notation" plugin install --url "$PLUGIN_URL" --sha256sum "$PLUGIN_SHA256"
+    - name: Sign the image with the tenant's Signer profile
+      shell: bash
+      env:
+        IMAGE: ${{ steps.push.outputs.image }}
+        SIGNING_PROFILE_ARN: ${{ inputs.signing-profile-arn }}
+      run: notation sign --force-referrers-tag=false --plugin com.amazonaws.signer.notation.plugin --id "$SIGNING_PROFILE_ARN" "$IMAGE"

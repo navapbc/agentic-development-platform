@@ -45,9 +45,13 @@ def main(argv: list[str] | None = None) -> int:
     else:
         from services.review.kernel import RebarReviewKernel
 
+        from scripts.config import get_settings
+
         reviewers = {
             "keyword-baseline": baseline_stage_reviewer,
-            "rebar-kernel": build_rebar_reviewer(RebarReviewKernel()),
+            "rebar-kernel": build_rebar_reviewer(
+                RebarReviewKernel(get_settings().rebar_llm_api_key)
+            ),
         }
         model_tier = "evaluation-model"
 

@@ -19,6 +19,7 @@ from services.orchestration.gates.contract import (
     GateNode,
     GateResult,
 )
+from services.orchestration.model_path import model_unavailable_failure
 
 
 @dataclass
@@ -60,6 +61,8 @@ async def classify_test_failures(req: ClassifyTestFailuresRequest) -> TriageResu
     from adapters.interfaces.security_scanner import ScanTarget
     from scripts.config import get_settings
 
+    from services.integration.model_keys import RunModelAccess
+    from services.orchestration.gates.builtin import engine_pod_runner
     from services.orchestration.gates.engine_source import (
         load_gate_engine_configs,
         triage_engine,
@@ -71,14 +74,21 @@ async def classify_test_failures(req: ClassifyTestFailuresRequest) -> TriageResu
     if config is None:
         return TriageResult(enabled=False)
 
+    pod_runner = engine_pod_runner(settings)
     classifier = AiTestClassifier(
         name="test-triage",
         config=config,
-        litellm_base_url=settings.litellm_base_url,
-        litellm_api_key=settings.litellm_master_key,
+        litellm_base_url=(
+            settings.litellm_base_url if pod_runner is None else settings.sandbox_litellm_base_url
+        ),
+        pod_runner=pod_runner,
+        tls_verify=settings.gate_registry_tls_verify,
+        run_model_access=RunModelAccess(),
     )
     triage = await classifier.classify(
-        ScanTarget(repo=req.repo, ref=req.ref, repo_root=req.repo_root)
+        ScanTarget(
+            repo=req.repo, ref=req.ref, repo_root=req.repo_root, execution_id=req.execution_id
+        )
     )
     return TriageResult(
         enabled=True,
@@ -100,6 +110,7 @@ def _gate_content_hash(execution_id: str, result: GateResult) -> str:
                 {"severity": finding.severity, "title": finding.title, "rule_id": finding.rule_id}
                 for finding in result.findings
             ],
+            **({"image": result.metadata["image"]} if "image" in result.metadata else {}),
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -124,6 +135,7 @@ async def _persist_gate_evidence(context: GateContext, result: GateResult) -> No
             "verdict": result.verdict,
             "finding_count": len(result.findings),
             "attestation_hash": result.attestation_hash,
+            **({"image": result.metadata["image"]} if "image" in result.metadata else {}),
         },
     )
     await build_evidence_sink().persist(record)
@@ -178,6 +190,8 @@ async def evaluate_gate(req: EvaluateGateRequest) -> GateResult:
             # activity retry, matching how SecurityScanMediator treats the same signal.
             raise
         except Exception as exc:  # noqa: BLE001 - a backend failure fails closed, never crashes
+            if model_unavailable_failure(exc) is not None:
+                raise
             result = _backend_error_result(req.gate, gate.kind, exc)
         await _persist_gate_evidence(req.context, result)
     record_gate_outcome(result.name, result.verdict)

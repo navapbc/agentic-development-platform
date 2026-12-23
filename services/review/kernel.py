@@ -141,7 +141,7 @@ def _raw_from_decided(decided: list[dict[str, Any]], tier: str, model_id: str | 
                 location=None,
             )
         )
-    verdict = Verdict.BLOCK if any(f.blocking for f in findings) else Verdict.PASS
+    verdict = Verdict.BLOCK if any(f.blocking for f in findings) else Verdict.PASSED
     provenance = [ModelProvenance(leg="finder", tier=tier, model_id=model_id)]
     return RawReview(verdict=verdict, findings=findings, provenance=provenance)
 
@@ -195,6 +195,12 @@ def _is_failover_exhaustion(exc: BaseException) -> bool:
 
 
 class RebarReviewKernel:
+    def __init__(self, model_key: str = "", session_id: str = "") -> None:
+        """``model_key`` is the run's key, which the gateway path presents, and ``session_id`` the
+        execution the gateway files the review's generations under."""
+        self._model_key = model_key
+        self._session_id = session_id
+
     def run(self, review: ReviewInput) -> RawReview:
         from dataclasses import replace
 
@@ -207,7 +213,9 @@ class RebarReviewKernel:
         from services.review.llm import review_llm_config
 
         tier = STAGE_TIERS[review.stage]
-        cfg = review_llm_config(tier)
+        cfg = review_llm_config(tier, api_key=self._model_key)
+        if self._session_id:
+            cfg = replace(cfg, headers={**cfg.headers, "x-litellm-session-id": self._session_id})
         if review.repo_root:
             cfg = replace(cfg, repo_path=review.repo_root)
         handle = resolve_gate_handle(review.ref, review.source, review.repo_root)

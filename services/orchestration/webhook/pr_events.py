@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -20,7 +20,7 @@ from services.orchestration.webhook.inbound import DispatchNotReady
 
 PR_CLOSED_SIGNAL = "submit_pr_closed"
 _AWAITING_PR_CLOSE = "AWAITING_PR_CLOSE"
-_TERMINAL_STATES = ("COMPLETED", "FAILED", "CANCELLED")
+_TERMINAL_STATES = ("COMPLETED", "FAILED", "CANCELLED", "TENANT_REMOVED")
 _SIGNATURE_PREFIX = "sha256="
 _SIGNATURE_HEADER = "X-Hub-Signature-256"
 _DELIVERY_HEADER = "X-GitHub-Delivery"
@@ -85,7 +85,7 @@ def parse_pr_closed_event(
 def repository_name(body: bytes) -> str | None:
     try:
         payload = json.loads(body or b"{}")
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except json.JSONDecodeError, UnicodeDecodeError:
         return None
     if not isinstance(payload, dict):
         return None
@@ -99,21 +99,11 @@ class WorkflowResolver(Protocol):
 
 
 class WorkflowSignaller(Protocol):
-    async def signal_pr_closed(self, workflow_id: str, *, merged: bool) -> None: ...
+    async def signal_pr_closed(self, workflow_id: str, *, merged: bool, tenant: str) -> None: ...
 
 
 class RepositoryTenants(Protocol):
     def select_tenant(self, repository: str | None, body: bytes, signature: str) -> str | None: ...
-
-
-@dataclass(frozen=True)
-class PlatformRepositories:
-    """Every repository belongs to the platform, and one secret signs every delivery."""
-
-    secret: str
-
-    def select_tenant(self, repository: str | None, body: bytes, signature: str) -> str | None:
-        return "" if verify_signature(self.secret, body, signature) else None
 
 
 class PrClosedHandler:
@@ -133,10 +123,9 @@ class PrClosedHandler:
         *,
         resolver: WorkflowResolver,
         signaller: WorkflowSignaller,
-        secret: str = "",
-        tenants: RepositoryTenants | None = None,
+        tenants: RepositoryTenants,
     ) -> None:
-        self._tenants = tenants or PlatformRepositories(secret)
+        self._tenants = tenants
         self._resolver = resolver
         self._signaller = signaller
 
@@ -145,6 +134,9 @@ class PrClosedHandler:
         tenant = self._tenants.select_tenant(repository_name(body), body, signature)
         _selected_tenant.set(tenant)
         return tenant is not None
+
+    def tenant(self) -> str:
+        return _selected_tenant.get() or ""
 
     def delivery_id(self, headers: Mapping[str, str], payload: dict[str, Any]) -> str:
         return headers.get(_DELIVERY_HEADER, "")
@@ -159,7 +151,9 @@ class PrClosedHandler:
         workflow_id = await self._resolver.resolve(event)
         if not workflow_id:
             raise DispatchNotReady("workflow not found")
-        await self._signaller.signal_pr_closed(workflow_id, merged=event.merged)
+        await self._signaller.signal_pr_closed(
+            workflow_id, merged=event.merged, tenant=event.tenant or ""
+        )
         return {"status": "signalled", "workflow_id": workflow_id, "merged": event.merged}
 
 
@@ -207,8 +201,10 @@ class PostgresWorkflowResolver:
 
 
 class TemporalSignaller:
-    def __init__(self, client: Any) -> None:
-        self._client = client
+    """Signal a run through the client of its tenant's namespace."""
+
+    def __init__(self, clients: Callable[[str], Any]) -> None:
+        self._clients = clients
 
     @classmethod
     async def connect(cls, settings: Settings | None = None) -> TemporalSignaller:
@@ -216,12 +212,12 @@ class TemporalSignaller:
 
         resolved = settings or get_settings()
         client = await temporal_client.connect(to_host_hostport(resolved.temporal_host), resolved)
-        return cls(client)
+        return cls(temporal_client.TenantClients(client).for_tenant)
 
-    async def signal_pr_closed(self, workflow_id: str, *, merged: bool) -> None:
+    async def signal_pr_closed(self, workflow_id: str, *, merged: bool, tenant: str) -> None:
         from temporalio.service import RPCError, RPCStatusCode
 
-        handle = self._client.get_workflow_handle(workflow_id)
+        handle = self._clients(tenant).get_workflow_handle(workflow_id)
         try:
             await handle.signal(PR_CLOSED_SIGNAL, merged)
         except RPCError as exc:

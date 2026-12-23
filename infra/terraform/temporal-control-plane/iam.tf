@@ -17,16 +17,16 @@ locals {
       }
       admin_tools = {
         repository = module.admin_tools_repository.repository_arn
-        secrets    = compact([var.database_secret_arn, local.client_ca ? aws_secretsmanager_secret.tls["ca"].arn : ""])
-        keys       = compact([var.database_secret_kms_key_arn, local.client_ca ? aws_kms_key.temporal[0].arn : ""])
+        secrets    = [var.database_secret_arn, aws_secretsmanager_secret.tls["ca"].arn, aws_secretsmanager_secret.tls["internode"].arn]
+        keys       = [var.database_secret_kms_key_arn, aws_kms_key.temporal[0].arn]
         log_group  = "admin-tools"
       }
     },
     local.ui ? {
       ui = {
         repository = module.ui_repository.repository_arn
-        secrets    = compact([local.client_ca ? aws_secretsmanager_secret.tls["ca"].arn : ""])
-        keys       = compact([local.client_ca ? aws_kms_key.temporal[0].arn : ""])
+        secrets    = [aws_secretsmanager_secret.tls["ca"].arn, aws_secretsmanager_secret.tls["internode"].arn, aws_secretsmanager_secret.tls["ui"].arn]
+        keys       = [aws_kms_key.temporal[0].arn]
         log_group  = "ui"
       }
     } : {},
@@ -105,11 +105,13 @@ resource "aws_iam_role_policy" "execution" {
   policy = local.execution_policies[each.key]
 }
 
+# The server task signs the EKS bearer token it reviews pod tokens with, a presigned STS
+# GetCallerIdentity request that needs no IAM permission, so its role carries no policy.
 resource "aws_iam_role" "task" {
-  for_each = var.enable_execute_command ? local.role_names : toset([])
+  for_each = toset([for name in local.role_names : name if name == "server" || var.enable_execute_command])
 
   name_prefix        = substr("${var.name_prefix}-temporal-${local.role_labels[each.key]}-task-", 0, 38)
-  description        = "Accepts ECS Exec sessions into the Temporal ${replace(each.key, "_", " ")} task. The task calls no other AWS API."
+  description        = "Identity of the Temporal ${replace(each.key, "_", " ")} task, which calls no AWS API."
   assume_role_policy = local.task_trust
 
   tags = var.tags

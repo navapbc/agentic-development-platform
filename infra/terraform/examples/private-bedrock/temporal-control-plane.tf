@@ -17,6 +17,8 @@ module "temporal_control_plane" {
 
   create_temporal_control_plane = var.create_temporal_control_plane
   name_prefix                   = var.name_prefix
+  kms_key_arn                   = try(aws_kms_key.platform_images[0].arn, "")
+  create_repository_keys        = !local.platform_image_key
   frontend_acm_certificate_arn  = var.temporal_frontend_acm_certificate_arn
   internode_acm_certificate_arn = var.temporal_internode_acm_certificate_arn
   frontend_server_name          = var.temporal_frontend_server_name
@@ -24,8 +26,17 @@ module "temporal_control_plane" {
 
   frontend_certificate_publicly_trusted = var.temporal_frontend_certificate_publicly_trusted
   ca_secret_readers                     = concat(module.container_services.temporal_client_role_arns, local.eks_temporal_client_role_arns)
+  ca_secret_reader_arn_patterns         = local.eks_enabled ? [local.tenant_role_arn_pattern] : []
   fips_140_mode                         = var.temporal_fips_140_mode
+  web_identity_issuer                   = local.outbound_identity_issuer
+  platform_role_arns                    = module.container_services.temporal_platform_role_arns
   secret_recovery_window_days           = var.secret_recovery_window_days
+
+  token_review = {
+    cluster_name               = module.eks_cluster.cluster_name
+    endpoint                   = module.eks_cluster.cluster_endpoint
+    certificate_authority_data = module.eks_cluster.cluster_certificate_authority_data
+  }
 
   cluster_arn                 = module.ecs_cluster.cluster_arn
   vpc_id                      = local.vpc_id
@@ -44,7 +55,7 @@ module "temporal_control_plane" {
   ui_image          = var.temporal_ui_image
   server_count      = var.temporal_server_count
 
-  ui_acm_certificate_arn         = var.temporal_ui_acm_certificate_arn
+  ui_server_name                 = var.temporal_ui_server_name
   ui_allowed_cidr_blocks         = var.temporal_ui_allowed_cidr_blocks
   ui_operator_security_group_ids = [module.bedrock_jumphost.task_security_group_id]
 

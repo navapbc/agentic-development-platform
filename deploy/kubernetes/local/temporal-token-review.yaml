@@ -1,0 +1,40 @@
+# The local Temporal server runs in Compose, outside the cluster, and reviews pods' tokens with
+# this service account's token, which scripts/temporal_kubeconfig.py writes into the kubeconfig
+# the server mounts. The account may only create tokenreviews.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: temporal-token-review
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: temporal
+    app.kubernetes.io/part-of: agentic-dev-platform
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: temporal-token-review
+  namespace: agentic-dev-platform
+  labels:
+    app.kubernetes.io/name: temporal
+    app.kubernetes.io/part-of: agentic-dev-platform
+  annotations:
+    kubernetes.io/service-account.name: temporal-token-review
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentic-dev-platform-temporal-token-review
+  labels:
+    app.kubernetes.io/name: temporal
+    app.kubernetes.io/part-of: agentic-dev-platform
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentic-dev-platform-token-reviewers
+subjects:
+  - kind: ServiceAccount
+    name: temporal-token-review
+    namespace: agentic-dev-platform

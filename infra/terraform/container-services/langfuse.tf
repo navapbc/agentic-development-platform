@@ -18,6 +18,22 @@ locals {
   clickhouse_credential = "clickhouse_password"
   clickhouse_uid        = 101
 
+  # ClickHouse stores each system log flush as a new part of one file per column, and EFS bills
+  # every file operation, so the logs flush and collect once a minute, not every few seconds. The
+  # crash log keeps its one-second flush so a crash record reaches disk before the server exits.
+  clickhouse_minute_logs = [
+    "query_log", "trace_log", "query_thread_log", "query_views_log", "part_log",
+    "background_schedule_pool_log", "text_log", "metric_log", "error_log",
+    "instrumentation_trace_log", "query_metric_log", "asynchronous_metric_log",
+    "opentelemetry_span_log", "processors_profile_log", "asynchronous_insert_log", "backup_log",
+    "blob_storage_log",
+  ]
+  clickhouse_collected_logs = ["metric_log", "error_log", "instrumentation_trace_log", "query_metric_log"]
+  # These logs keep the retention ClickHouse gives them. The span log declares its own engine,
+  # and ClickHouse refuses a ttl beside an engine.
+  clickhouse_upstream_ttl  = ["processors_profile_log", "asynchronous_insert_log", "blob_storage_log", "opentelemetry_span_log"]
+  clickhouse_log_retention = "event_date + INTERVAL 30 DAY DELETE"
+
   # ClickHouse listens only over TLS. The loopback health check verifies the certificate, which
   # inv clickhouse-certs issues for the Cloud Map name and 127.0.0.1.
   clickhouse_config = <<-XML
@@ -28,6 +44,18 @@ locals {
         <log remove="1"/>
         <errorlog remove="1"/>
       </logger>
+      <asynchronous_metrics_update_period_s>60</asynchronous_metrics_update_period_s>
+    %{~for table in local.clickhouse_minute_logs}
+      <${table}>
+        <flush_interval_milliseconds>60000</flush_interval_milliseconds>
+        %{~if contains(local.clickhouse_collected_logs, table)}
+        <collect_interval_milliseconds>60000</collect_interval_milliseconds>
+        %{~endif}
+        %{~if !contains(local.clickhouse_upstream_ttl, table)}
+        <ttl>${local.clickhouse_log_retention}</ttl>
+        %{~endif}
+      </${table}>
+    %{~endfor}
       <listen_host>0.0.0.0</listen_host>
       <http_port remove="1"/>
       <tcp_port remove="1"/>

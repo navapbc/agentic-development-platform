@@ -112,6 +112,13 @@ resource "aws_iam_role_policy" "execution" {
         Resource = "*"
       },
       {
+        Sid       = "OnlyInTheDeploymentRegion"
+        Effect    = "Deny"
+        Action    = "ecr:GetAuthorizationToken"
+        Resource  = "*"
+        Condition = { StringNotEquals = { "aws:RequestedRegion" = local.region } }
+      },
+      {
         Sid      = "PullTheImage"
         Effect   = "Allow"
         Action   = ["ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"]

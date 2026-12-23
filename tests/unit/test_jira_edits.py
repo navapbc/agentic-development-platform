@@ -172,3 +172,32 @@ async def test_recheck_before_pr_continues_when_unchanged():
     )
     assert result.category == UNCHANGED
     assert store.records == []
+
+
+async def test_the_postgres_store_audits_a_pause_for_the_process_tenant(monkeypatch):
+    from services.integration.jira.edits import PauseRecord, PostgresEditPauseStore
+
+    executed: list = []
+
+    class _Connection:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def execute(self, statement):
+            executed.append(statement.compile().params)
+
+    class _Engine:
+        def begin(self):
+            return _Connection()
+
+    monkeypatch.setenv("TENANT", "adp")
+
+    await PostgresEditPauseStore(_Engine()).record(  # pyright: ignore[reportArgumentType]
+        PauseRecord("exec-1", "AGENTDEV-1", "material", ("summary",), "edited")
+    )
+
+    [params] = executed
+    assert params["tenant"] == "adp"

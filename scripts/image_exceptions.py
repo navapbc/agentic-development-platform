@@ -122,7 +122,7 @@ def add(args: argparse.Namespace) -> int:
     today = _today()
     entry = {
         "image": args.image,
-        "finding": args.finding,
+        "findings": args.finding,
         "reason": args.reason,
         "created": today.isoformat(),
         "expires": args.expires,
@@ -136,14 +136,16 @@ def add(args: argparse.Namespace) -> int:
     file, check = _target(settings, args.scope)
     check((exception,))
     if args.scan_log:
-        require_active(exception.finding, Path(args.scan_log).read_text(encoding="utf-8"))
+        scan_log = Path(args.scan_log).read_text(encoding="utf-8")
+        for finding in exception.findings:
+            require_active(finding, scan_log)
     if args.dry_run:
         print(f"{LOG} the entry for {exception.describe()} is valid for {file.location}")
         return 0
 
     def replace(current: tuple[Any, ...]) -> tuple[Any, ...]:
-        kept = [e for e in current if (e.image, e.finding) != (exception.image, exception.finding)]
-        return (*kept, exception)
+        kept = [e.without(exception.findings) if e.image == exception.image else e for e in current]
+        return (*(e for e in kept if e is not None), exception)
 
     result = update(file, replace, scope=args.scope, check=check)
     print(f"{LOG} {result.location} accepts {exception.describe()} until {exception.expires}")
@@ -192,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    adding = commands.add_parser("add", help="Add or renew one entry.")
+    adding = commands.add_parser("add", help="Add or renew one entry for one cause.")
     pruning = commands.add_parser("prune", help="Remove the expired entries.")
     commands.add_parser("check", help="Report a missing or unusable platform file.")
     for command in (adding, pruning):
@@ -202,7 +204,12 @@ def main(argv: list[str] | None = None) -> int:
             "--local", action="store_true", help="Refuse to run when TENANT_CONFIG_BUCKET is set."
         )
     adding.add_argument("--image", required=True, help="The image as repository@sha256:digest.")
-    adding.add_argument("--finding", required=True, help="The finding ID, such as a CVE.")
+    adding.add_argument(
+        "--finding",
+        action="append",
+        required=True,
+        help="A finding ID, such as a CVE. Repeat it for each finding of one cause.",
+    )
     adding.add_argument("--reason", required=True, help="Why the finding is accepted.")
     adding.add_argument("--expires", required=True, help="The last day the entry applies.")
     adding.add_argument("--requester", default="", help="Defaults to the operating system user.")

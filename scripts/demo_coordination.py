@@ -92,6 +92,7 @@ async def _seed_execution(engine: AsyncEngine, execution_id: str, task_id: str, 
                 task_id=task_id,
                 state="IMPLEMENTING",
                 repository=repo,
+                tenant=get_settings().tenant,
             )
             .on_conflict_do_nothing(index_elements=[executions.c.execution_id])
         )

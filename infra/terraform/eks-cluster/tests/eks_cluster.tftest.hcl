@@ -154,6 +154,41 @@ run "access_entries_and_api_rules_follow_the_inputs" {
   }
 }
 
+run "a_token_reviewer_joins_only_the_token_reviewers_group_and_reaches_the_api" {
+  command = plan
+
+  variables {
+    create_eks_cluster = true
+    token_reviewers = {
+      temporal = {
+        principal_arn     = "arn:aws:iam::111111111111:role/agentic-platform-temporal-server-task"
+        security_group_id = "sg-temporal-server"
+      }
+    }
+  }
+
+  assert {
+    condition = (
+      aws_eks_access_entry.token_reviewer["temporal"].principal_arn == "arn:aws:iam::111111111111:role/agentic-platform-temporal-server-task" &&
+      aws_eks_access_entry.token_reviewer["temporal"].type == "STANDARD" &&
+      aws_eks_access_entry.token_reviewer["temporal"].kubernetes_groups == toset(["agentic-dev-platform:token-reviewers"]) &&
+      length(aws_eks_access_policy_association.admin) == 0
+    )
+    error_message = "The token reviewer is not bound to the token reviewers group alone, or it holds an access policy."
+  }
+
+  assert {
+    condition = (
+      aws_vpc_security_group_ingress_rule.token_reviewer["temporal"].referenced_security_group_id == "sg-temporal-server" &&
+      aws_vpc_security_group_ingress_rule.token_reviewer["temporal"].from_port == 443 &&
+      aws_vpc_security_group_ingress_rule.token_reviewer["temporal"].to_port == 443 &&
+      aws_vpc_security_group_egress_rule.token_reviewer["temporal"].security_group_id == "sg-temporal-server" &&
+      aws_vpc_security_group_egress_rule.token_reviewer["temporal"].to_port == 443
+    )
+    error_message = "The token reviewer's security group is not admitted to the API, and allowed out to it, on 443 only."
+  }
+}
+
 run "nodes_are_arm64_with_imdsv2_and_encrypted_volumes" {
   command = plan
 
@@ -206,9 +241,18 @@ run "pod_identity_roles_are_bound_to_their_service_accounts" {
       activity_worker = { service_account = "activity-worker", policy_arns = ["arn:aws:iam::111111111111:policy/rebar-ticket-store"] }
       litellm         = { service_account = "litellm", policy_arns = ["arn:aws:iam::111111111111:policy/agentic-platform-bedrock-invoke"] }
       inbound_webhook = { service_account = "inbound-webhook" }
-      tenant_adp      = { service_account = "activity-worker", namespace = "tenant-adp", tags = { "tenant-config-reader" = "adp" } }
+      tenant_adp      = { service_account = "activity-worker", namespace = "tenant-adp", tags = { "tenant-config-reader" = "adp" }, permissions_boundary = "arn:aws:iam::111111111111:policy/agentic-platform-tenant-boundary" }
     }
     tags = { project = "agentic-platform" }
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.pod_identity["tenant_adp"].permissions_boundary == "arn:aws:iam::111111111111:policy/agentic-platform-tenant-boundary" &&
+      aws_iam_role.pod_identity["litellm"].permissions_boundary == null &&
+      aws_iam_role.pod_identity["vpc_cni"].permissions_boundary == null
+    )
+    error_message = "A workload role does not carry exactly its own permissions boundary."
   }
 
   assert {
@@ -222,7 +266,7 @@ run "pod_identity_roles_are_bound_to_their_service_accounts" {
 
   assert {
     condition     = keys(aws_iam_role.pod_identity) == ["activity_worker", "efs_csi_controller", "efs_csi_node", "inbound_webhook", "litellm", "load_balancer_controller", "tenant_adp", "vpc_cni"]
-    error_message = "The module does not create a Pod Identity role for each workload and kube-system service account."
+    error_message = "The module does not create a Pod Identity role for each workload and add-on service account."
   }
 
   assert {
@@ -260,7 +304,7 @@ run "pod_identity_roles_are_bound_to_their_service_accounts" {
   assert {
     condition = (
       keys(aws_eks_pod_identity_association.this) == ["activity_worker", "inbound_webhook", "litellm", "load_balancer_controller", "tenant_adp"] &&
-      aws_eks_pod_identity_association.this["load_balancer_controller"].namespace == "kube-system" &&
+      aws_eks_pod_identity_association.this["load_balancer_controller"].namespace == "aws-load-balancer-controller" &&
       aws_eks_pod_identity_association.this["load_balancer_controller"].service_account == "aws-load-balancer-controller" &&
       [for association in aws_eks_addon.before_nodes["vpc-cni"].pod_identity_association : association.service_account] == ["aws-node"] &&
       toset([for association in aws_eks_addon.after_nodes["aws-efs-csi-driver"].pod_identity_association : association.service_account]) == toset(["efs-csi-controller-sa", "efs-csi-node-sa"])
@@ -326,6 +370,16 @@ run "network_policy_starts_standard_and_switches_to_strict" {
     condition     = keys(aws_eks_addon.before_nodes) == ["eks-pod-identity-agent", "kube-proxy", "vpc-cni"] && keys(aws_eks_addon.after_nodes) == ["aws-efs-csi-driver", "aws-secrets-store-csi-driver-provider", "coredns"]
     error_message = "The add-ons are not split into those the nodes need and those that need nodes."
   }
+
+  assert {
+    condition = (
+      aws_eks_addon.after_nodes["coredns"].namespace_config[0].namespace == "coredns" &&
+      aws_eks_addon.after_nodes["aws-efs-csi-driver"].namespace_config[0].namespace == "aws-efs-csi-driver" &&
+      length(aws_eks_addon.after_nodes["aws-secrets-store-csi-driver-provider"].namespace_config) == 0 &&
+      alltrue([for name in ["efs_csi_controller", "efs_csi_node"] : jsondecode(aws_iam_role.pod_identity[name].assume_role_policy).Statement[0].Condition.StringEquals["aws:RequestTag/kubernetes-namespace"] == "aws-efs-csi-driver"])
+    )
+    error_message = "CoreDNS or the EFS CSI driver is not installed outside kube-system, or the EFS CSI roles trust another namespace."
+  }
 }
 
 run "strict_mode_reaches_the_vpc_cni" {
@@ -366,6 +420,16 @@ run "x86_instance_types_are_rejected" {
   }
 
   expect_failures = [var.sandbox_node_group]
+}
+
+run "burstable_platform_instance_types_are_rejected" {
+  command = plan
+
+  variables {
+    platform_node_group = { instance_types = ["t4g.large"] }
+  }
+
+  expect_failures = [var.platform_node_group]
 }
 
 run "one_subnet_is_rejected" {

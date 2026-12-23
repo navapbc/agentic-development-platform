@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -11,12 +12,18 @@ from pydantic import ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from scripts.build_id import recorded_build_id
+from scripts.env_file import PLATFORM_ENV_FILE, platform_env_path, tenant_env_path
+from scripts.tenant_settings import TENANT_OWNED_SETTINGS as TENANT_OWNED_SETTINGS
+from scripts.tenant_settings import TENANT_SETTINGS as TENANT_SETTINGS
+from scripts.tenant_settings import WEBHOOK_SIGNING_SETTINGS as WEBHOOK_SIGNING_SETTINGS
+from scripts.tenant_settings import PlatformSettingError as PlatformSettingError
+from scripts.tenant_settings import refuse_platform_settings as refuse_platform_settings
+from scripts.tenant_settings import tenant_may_set as tenant_may_set
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore", case_sensitive=False)
+    model_config = SettingsConfigDict(extra="ignore", case_sensitive=False)
 
-    environment: str = "local"
     log_level: str = "INFO"
 
     database_url: str = (
@@ -24,9 +31,9 @@ class Settings(BaseSettings):
     )
     database_pool_size: int = 5
     database_pool_max_overflow: int = 10
+    database_iam_auth: bool = False
 
     temporal_host: str = "localhost:7233"
-    temporal_namespace: str = "default"
     temporal_tls_ca: str = ""
     temporal_tls_server_name: str = ""
     temporal_task_queue: str = "agent-platform"
@@ -39,25 +46,28 @@ class Settings(BaseSettings):
     bind_host: str = "127.0.0.1"
     server_tls: bool = False
     server_tls_dir: str = ""
+    server_tls_certificate_file: str = ""
+    server_tls_key_file: str = ""
     health_heartbeat_file: str = ""
     health_heartbeat_interval_seconds: float = 15.0
 
-    litellm_base_url: str = "http://localhost:4000"
+    litellm_base_url: str = "https://localhost:4443"
     litellm_master_key: str = "change-me-locally"
-    run_model_budget_usd: float = 10.0
+    run_model_budget_usd: float = 5.0
     run_model_access_ttl_seconds: int = 86400
-    tenant_model_budget_usd: float = 0.0
+    tenant_model_budget_usd: float = 500.0
     tenant_model_budget_duration: str = "30d"
     tenant_model_rpm_limit: int = 0
-    tenant_model_tpm_limit: int = 0
+    tenant_model_tpm_limit: int = 200000
+    limit_grant_step_percent: float = 25.0
+    limit_grant_period_percent: float = 100.0
 
-    rebar_llm_base_url: str = "http://localhost:4000"
+    rebar_llm_base_url: str = "https://localhost:4443"
     rebar_llm_api_key: str = "change-me-locally"
     rebar_llm_model_provider: str = "openai-chat"
     rebar_llm_max_tokens: int = 8192
     rebar_llm_temperature: float = 0.0
     rebar_review_native: bool = True
-    review_attestation_secret: str = "change-me-locally"
     review_signing_enabled: bool = True
     review_signing_key: str = ""
     review_signing_key_path: str = ""
@@ -74,15 +84,33 @@ class Settings(BaseSettings):
     evidence_object_store_region: str = ""
     evidence_object_store_access_key: str = ""
     evidence_object_store_secret_key: str = ""
+    sandbox_transfer_bucket: str = ""
+    sandbox_transfer_endpoint_url: str = ""
+    sandbox_transfer_region: str = ""
+    sandbox_transfer_access_key: str = ""
+    sandbox_transfer_secret_key: str = ""
     evidence_object_lock_mode: str = "COMPLIANCE"
     evidence_retention_days: int = 2555
     evidence_retention_classification_days: Annotated[dict[str, int], NoDecode] = {}
 
     slack_webhook_url: str = ""
+    slack_bot_token: str = ""
+    slack_app_token: str = ""
+    slack_shared_bot_token: str = ""
+    slack_posting_url: str = ""
+    slack_posting_token_file: str = ""
+    slack_posting_ca_file: str = ""
+    escalation_action_key: str = ""
     alert_email_from: str = ""
     alert_email_to: str = ""
+    alert_email_transport: Literal["smtp", "sns"] = "smtp"
+    alert_email_topic_arn: str = ""
+    admin_alert_topic_arn: str = ""
     smtp_host: str = ""
     smtp_port: int = 587
+    smtp_starttls: bool = False
+    smtp_username: str = ""
+    smtp_password: str = ""
     deployment_posture: Literal["host", "deployed"] = "host"
 
     aws_profile: str = "agentic-platform"
@@ -106,6 +134,8 @@ class Settings(BaseSettings):
     aws_login_static_passthrough: bool = False
     aws_credentials_warn_seconds: int = 900
     aws_credentials_file: str = ""
+    local_publish_max_age_hours: int = 0
+    publish_build_jobs: str = "auto"
 
     k8s_context: str = "docker-desktop"
     k8s_namespace: str = "agentic-dev-platform"
@@ -119,6 +149,7 @@ class Settings(BaseSettings):
         "execution_orphan_grace_seconds",
         "aws_login_session_seconds",
         "aws_credentials_warn_seconds",
+        "local_publish_max_age_hours",
         mode="before",
     )
     @classmethod
@@ -135,6 +166,13 @@ class Settings(BaseSettings):
                 "AWS_LOGIN_SESSION_SECONDS must be between 900 and 129600, the range "
                 "sts:GetSessionToken accepts"
             )
+        return value
+
+    @field_validator("tenant_destruction_approvers")
+    @classmethod
+    def _at_least_one_approver(cls, value: int) -> int:
+        if value < 1:
+            raise ValueError("TENANT_DESTRUCTION_APPROVERS must be at least 1")
         return value
 
     @field_validator("k8s_image_load")
@@ -183,22 +221,20 @@ class Settings(BaseSettings):
 
     postgres_host_port: int = 5432
     temporal_host_port: int = 7233
-    litellm_host_port: int = 4000
-    coordination_host_port: int = 8130
+    litellm_host_port: int = 4443
     langfuse_web_host_port: int = 3000
     otel_grpc_host_port: int = 4317
     otel_http_host_port: int = 4318
     otel_metrics_host_port: int = 8889
 
-    repo_intelligence_url: str = "http://localhost:8120"
+    repo_intelligence_url: str = "https://localhost:8120"
     repo_intelligence_cbm_binary: str = ""
     repo_intelligence_token: str = ""
     repo_intelligence_token_key: str = ""
 
-    coordination_url: str = "http://localhost:8130"
+    coordination_url: str = ""
     mcp_allowed_hosts: str = ""
     mcp_gateway_token: str = ""
-    coordination_shared_secret: str = ""
     repo_index_poll_interval_seconds: float = 30.0
     repo_index_worker_concurrency: int = 2
 
@@ -211,8 +247,12 @@ class Settings(BaseSettings):
 
     github_webhook_secret: str = ""
     jira_webhook_secret: str = ""
+    slack_signing_secret: str = ""
+    slack_shared_signing_secret: str = ""
+    slack_shared_app_token: str = ""
 
     semgrep_binary: str = "semgrep"
+    semgrep_config: str = ""
     trivy_binary: str = "trivy"
     scanner_execution: str = "subprocess"
     scan_scope: str = "changed"
@@ -224,14 +264,19 @@ class Settings(BaseSettings):
         "docker.io/aquasec/trivy:0.74.0"
         "@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969"
     )
+    osv_scanner_image: str = (
+        "ghcr.io/google/osv-scanner:v2.7.1"
+        "@sha256:a70ffffc2bfd33482953e5d6b64c6fcdb30239717a07b0f0d3ab2859ce3e4cde"
+    )
     security_blocking_threshold: str = "high"
 
     openhands_agent_server_image: str = (
-        "ghcr.io/openhands/agent-server:1.56.0-python"
-        "@sha256:718bf6d719f34184810ecaebe607f1aafaf526e109654815e61ddd6238728023"
+        "ghcr.io/openhands/agent-server:1.66.0-python"
+        "@sha256:a68ad4aca451bbc2b8fd39ef5003b47957347475d0356d2db479750378ddad46"
     )
     openhands_runtime_class: str = ""
     sandbox_node_pool: str = ""
+    sandbox_tls_sidecar_image: str = ""
     openhands_sandbox_namespace: str = "agent-sandbox"
     openhands_server_port: int = 8000
     openhands_max_tool_calls: int = 60
@@ -244,14 +289,13 @@ class Settings(BaseSettings):
     implementation_max_llm_calls: int = 200
     implementation_max_tokens: int = 2_000_000
     sandbox_workspace_mount_path: str = "/workspace"
-    sandbox_litellm_base_url: str = "http://host.docker.internal:4000"
+    sandbox_litellm_base_url: str = "https://litellm.agentic-dev-platform.svc.cluster.local:4443"
     gate_engine_execution: str = "subprocess"
     gate_engine_namespace: str = "agent-sandbox"
     gate_engine_builder_image: str = (
         "quay.io/buildah/stable:v1.43.5"
         "@sha256:7c2b605262748ace2c5c57c5550942d0adad57aec82ede3070927722306c0ffb"
     )
-    gate_engine_privileged: bool = False
     gate_engine_root: str = "/workspaces/engines"
     gate_engine_images: dict[str, str] = {}
     runtime_images: dict[str, str] = {}
@@ -259,8 +303,22 @@ class Settings(BaseSettings):
     tenant: str = ""
     tenants: str = ""
     tenant_config_bucket: str = ""
+    tenant_upload_queue_url: str = ""
+    tenant_signing_profile: str = ""
+    tenant_kms_key_arn: str = ""
     tenant_config_refresh_seconds: int = 60
+    image_watch_seconds: int = 300
+    tenant_config_store_root: str = ""
     index_checkout_sync_seconds: int = 300
+    # The distinct administrators who approve a tenant removal or purge before it runs.
+    tenant_destruction_approvers: int = 2
+    tenant_broker_url: str = ""
+    tenant_broker_ca_file: str = ""
+    tenant_admin_aws: dict[str, object] = {}
+    tenant_admin_registry_root: str = ""
+    # Signs the buttons of administrator posts. Only the inbound webhook and the management plane
+    # hold it, so a tenant cannot mint an administrator decision.
+    slack_platform_action_key: str = ""
     gate_registry_tls_verify: bool = True
 
     reap_schedule_id: str = "orphan-reaper"
@@ -272,8 +330,10 @@ class Settings(BaseSettings):
     intake_run_reviews: bool = False
     intake_run_policy: bool = False
     intake_run_approval: bool = False
+    model_path_probe: bool = True
 
     max_concurrent_runs: int = 4
+    max_parked_runs: int = 8
     execution_orphan_grace_seconds: int = 120
 
     dependency_detection_enabled: bool = False
@@ -312,43 +372,169 @@ REMOVED_SETTINGS = {
 }
 
 
+RETIRED_REGISTRY_CREDENTIAL_SETTING = "REGISTRY_TOKEN"
+RETIRED_SETTINGS = {
+    "ENVIRONMENT": (
+        "A checkout reads config/local, and a deployed task reads PLATFORM_ENV_CONFIG_DIR."
+    ),
+    RETIRED_REGISTRY_CREDENTIAL_SETTING: (
+        "The tenant broker issues each run's external registry token from REGISTRY_BOT_TOKEN, "
+        "which only the broker holds."
+    ),
+}
+
+
+PLATFORM_ENV_REFUSED_SETTINGS = (
+    frozenset({"TENANT", "TENANTS", "REVIEW_SIGNING_KEY"})
+    | TENANT_OWNED_SETTINGS
+    | WEBHOOK_SIGNING_SETTINGS
+)
+
+
+def is_tenant_setting(name: str) -> bool:
+    """Return whether only a tenant's settings may set the name, a suffixed secret included."""
+    upper = name.upper()
+    return upper in PLATFORM_ENV_REFUSED_SETTINGS or any(
+        upper.startswith(f"{setting}_") for setting in WEBHOOK_SIGNING_SETTINGS
+    )
+
+
 class RemovedSettingError(RuntimeError):
     """Raised when the environment still sets a setting that repositories.yaml replaced."""
 
 
-def refuse_removed_settings(env_file: str | Path | None = ".env") -> None:
-    """Fail when the process environment or the env file still sets a removed setting."""
-    present: dict[str, str] = {}
-    if env_file is not None and Path(env_file).exists():
-        from dotenv import dotenv_values
+class TenantSettingError(RuntimeError):
+    """Raised when the platform settings file sets a setting that belongs to one tenant."""
 
-        present.update({key.upper(): key for key in dotenv_values(env_file)})
+
+def settings_files(environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
+    """Return config/local/platform.env and, when TENANT names a tenant, its settings file.
+
+    A host command for one tenant reads the tenant's file after the platform file, so a tenant
+    value replaces the platform value of the same name. The process environment replaces both.
+    Only the files that exist are returned.
+    """
+    values = os.environ if environ is None else environ
+    files = [platform_env_path()]
+    tenant = values.get("TENANT", "").strip()
+    if tenant:
+        files.append(tenant_env_path(tenant))
+    return tuple(path for path in files if path.is_file())
+
+
+def _setting_names(env_files: Iterable[Path]) -> dict[str, str]:
+    from dotenv import dotenv_values
+
+    return {key.upper(): key for path in env_files for key in dotenv_values(path)}
+
+
+def refuse_removed_settings(*env_files: str | Path) -> None:
+    """Fail when the process environment or a settings file still sets a removed setting.
+
+    Without env_files, the settings files this process reads are checked.
+    """
+    files = [Path(path) for path in env_files] or list(settings_files())
+    present = _setting_names(path for path in files if path.exists())
     present.update({key.upper(): key for key in os.environ})
+    retired = sorted(name for name in RETIRED_SETTINGS if name in present)
+    if retired:
+        reasons = " ".join(RETIRED_SETTINGS[name] for name in retired)
+        raise RemovedSettingError(
+            f"{', '.join(retired)} {'is' if len(retired) == 1 else 'are'} no longer read. "
+            f"{reasons} Remove {'it' if len(retired) == 1 else 'them'} from the process "
+            "environment and the settings files."
+        )
     found = sorted(name for name in REMOVED_SETTINGS if name in present)
     if found:
         replacements = "; ".join(f"{name} by {REMOVED_SETTINGS[name]}" for name in found)
         raise RemovedSettingError(
             f"{', '.join(found)} {'is' if len(found) == 1 else 'are'} no longer read. "
-            f"config/<env>/repositories.yaml replaces {replacements}. Remove them from the "
-            "environment and .env, and copy repositories.yaml.example to configure the "
-            "repositories."
+            f"config/local/tenants/<tenant>/repositories.yaml replaces {replacements}. Remove "
+            "them from the environment and the settings files, and configure the repositories "
+            "from config/local/tenants/tenant.example/repositories.yaml."
+        )
+
+
+def refuse_tenant_settings(names: Iterable[str], source: str | Path = PLATFORM_ENV_FILE) -> None:
+    """Refuse platform settings that name a setting only a tenant's settings file holds."""
+    found = sorted({name.upper() for name in names if is_tenant_setting(name)})
+    if not found:
+        return
+    one = len(found) == 1
+    raise TenantSettingError(
+        f"{source} sets {', '.join(found)}, which only a tenant's settings hold. Move "
+        f"{'it' if one else 'each'} to config/local/tenants/<tenant>.env. The local tenants are "
+        "the folders of config/local/tenants/ with their settings files, and the render gives "
+        "each pod its TENANT and TENANTS."
+    )
+
+
+EXAMPLE_CREDENTIAL_VALUE = "change-me-locally"
+PER_INSTALL_SECRETS = (
+    "POSTGRES_PASSWORD",
+    "LITELLM_MASTER_KEY",
+    "MODEL_KEY_DERIVATION_SECRET",
+    "LOCAL_IDENTITY_ISSUER_KEY",
+    "SLACK_PLATFORM_ACTION_KEY",
+)
+DATABASE_URL_SETTINGS = ("DATABASE_URL", "ALEMBIC_DATABASE_URL")
+
+
+class ExampleSecretError(RuntimeError):
+    """Raised when a platform process starts with a per-install secret at its example value."""
+
+
+def refuse_example_secrets(env_files: Iterable[Path]) -> None:
+    """Refuse a platform process whose settings keep a per-install secret at its example value.
+
+    Local pods reach the Compose services by address, so a value every checkout shares would admit
+    them. A platform process runs in the platform image without a TENANT. A tenant process and a
+    host tool are not checked.
+    """
+    if os.environ.get("TENANT", "").strip() or not _in_platform_image():
+        return
+    from dotenv import dotenv_values
+
+    values = {
+        key.upper(): value or "" for path in env_files for key, value in dotenv_values(path).items()
+    }
+    values.update({key.upper(): value for key, value in os.environ.items()})
+    found = [name for name in PER_INSTALL_SECRETS if values.get(name) == EXAMPLE_CREDENTIAL_VALUE]
+    found += [
+        name
+        for name in DATABASE_URL_SETTINGS
+        if urlparse(values.get(name, "")).password == EXAMPLE_CREDENTIAL_VALUE
+    ]
+    if found:
+        raise ExampleSecretError(
+            f"{', '.join(found)} {'holds' if len(found) == 1 else 'hold'} the example value "
+            f"{EXAMPLE_CREDENTIAL_VALUE}, which every checkout shares. Run `uv run python -m "
+            "scripts.local_secrets` to generate this install's values, then restart the local "
+            "stack."
         )
 
 
 @lru_cache
 def get_settings() -> Settings:
-    refuse_removed_settings()
-    return Settings()
+    files = settings_files()
+    refuse_removed_settings(*files)
+    platform = platform_env_path()
+    for path in files:
+        if path == platform:
+            refuse_tenant_settings(_setting_names([path]))
+        else:
+            refuse_platform_settings(_setting_names([path]), path)
+    refuse_example_secrets(files)
+    return Settings(_env_file=files)  # pyright: ignore[reportCallIssue]
 
 
 def configured_log_level() -> str:
     """Return LOG_LEVEL without populating the settings cache, for module-import logging setup."""
-    return Settings().log_level
+    return Settings(_env_file=settings_files()).log_level  # pyright: ignore[reportCallIssue]
 
 
 _COMPOSE_PUBLISHED_PORTS: dict[str, dict[int, str]] = {
-    "litellm": {4000: "litellm_host_port"},
-    "coordination-service": {8130: "coordination_host_port"},
+    "litellm": {4443: "litellm_host_port"},
     "langfuse-web": {3000: "langfuse_web_host_port"},
     "postgres": {5432: "postgres_host_port"},
     "temporal": {7233: "temporal_host_port"},
@@ -369,6 +555,21 @@ def in_platform_image() -> bool:
     return _in_platform_image()
 
 
+def litellm_verify() -> str | bool:
+    """Return what a client verifies the LiteLLM gateway's certificate with.
+
+    The platform image's entrypoint adds PLATFORM_CA_PEM to the roots SSL_CERT_FILE names, so a
+    client there keeps the default. A host tool trusts the local CA that issues the local cluster's
+    LiteLLM certificate, when the local render has written it.
+    """
+    if _in_platform_image():
+        return True
+    from scripts.slack_poster_tls import CA_CERTIFICATE, state_dir
+
+    ca = state_dir() / CA_CERTIFICATE
+    return str(ca) if ca.is_file() else True
+
+
 def _in_platform_image() -> bool:
     """Report whether this process runs inside the platform image.
 
@@ -382,7 +583,8 @@ def _published_port(service: str, port: int | None, settings: Settings | None) -
     """Map a service's in-network port to the host port Compose publishes it on.
 
     compose.yaml publishes each port through the same ``*_HOST_PORT`` variable that backs
-    the matching setting, so an operator who remaps a port in .env moves both sides at once.
+    the matching setting, so an operator who remaps a port in config/local/platform.env moves
+    both sides at once.
     """
     if port is None:
         return None
@@ -395,9 +597,9 @@ def _published_port(service: str, port: int | None, settings: Settings | None) -
 def to_host_url(url: str, settings: Settings | None = None) -> str:
     """Rewrite a Compose-internal service URL to its host-published localhost equivalent.
 
-    Host-run tooling shares .env with in-network services, which address each other by
-    Compose service name. Those names do not resolve on the host, where the same ports
-    are published on localhost. Inside the platform image the service names do resolve
+    Host-run tooling shares config/local/platform.env with in-network services, which address
+    each other by Compose service name. Those names do not resolve on the host, where the same
+    ports are published on localhost. Inside the platform image the service names do resolve
     and localhost is the container itself, so the rewrite is inert there.
     """
     if _in_platform_image():

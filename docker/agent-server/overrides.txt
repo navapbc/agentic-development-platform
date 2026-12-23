@@ -1,2 +1,0 @@
-# The platform raises filelock past its fixed version, and litellm runs on it.
-filelock>=4.2.1

@@ -6,6 +6,10 @@ when one is named), then runs it against the checkout under review with the tool
 checkout bind-mounted, writing its findings JSON to a file the runner reads back. The built image
 never leaves the pod, so nothing is pushed to a registry, and the same path runs in Docker Desktop
 Kubernetes and on EKS. Model calls route through the in-cluster LiteLLM gateway.
+
+The run's model key reaches the pod as a file of its own job at MODEL_KEY_MOUNT, which is deleted
+with the pod, and the script hands it to the engine. Neither the pod's spec nor the script carries
+the key.
 """
 
 from __future__ import annotations
@@ -13,17 +17,26 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Mapping
+import tempfile
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from openhands.runtime.provisioner import node_pool_scheduling
 
+from services.integration.image_resolution import recorded
+from services.litellm_ca import (
+    LITELLM_CA_MOUNT,
+    LITELLM_CA_VOLUME,
+    LITELLM_CA_VOLUME_MOUNT,
+    REGISTRY_TRUST,
+)
 from services.operator_remedy import with_remedy
 from services.orchestration.gates import image_admission
 from services.orchestration.gates import registry_auth as registry_auth_script
+from services.orchestration.gates.change_diff import CHANGES_ENV, CHANGES_FILE
 from services.orchestration.gates.dockerfile_images import base_images, dockerfile_for
 
 _NAME_SANITISE = re.compile(r"[^a-z0-9-]+")
@@ -31,8 +44,12 @@ _NAME_SANITISE = re.compile(r"[^a-z0-9-]+")
 _ENGINE_MOUNT = "/engine"
 _WORKSPACE_MOUNT = "/workspace"
 _OUTPUT_PATH = "/workspace/.gate-engine-out.json"
+_CHANGES_MOUNT = "/gate-changes"
 _BUILD_TAG = "gate-tool"
 _HOST_GATEWAY_ALIAS = "host.docker.internal"
+MODEL_KEY_MOUNT = "/run/gate-model-key"
+MODEL_KEY_FILE = "key"
+MODEL_KEY_ENVS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY")
 
 DEFAULT_BUILDER_IMAGE = (
     "quay.io/buildah/stable:v1.43.5"
@@ -63,6 +80,8 @@ class PodEngineSpec:
     image: str = ""
     tls_verify: bool = True
     env: Mapping[str, str] = field(default_factory=dict)
+    changes_dir: str = ""
+    model_key: str = field(default="", repr=False)
 
 
 def pod_name_for(name: str, execution_id: str, prefix: str = "gate-engine") -> str:
@@ -85,20 +104,25 @@ CHECKS_POD_RESOURCES: dict[str, dict[str, str]] = {
 }
 
 
+# buildah unpacks layers and starts its chroot containers in a nested user namespace, which the
+# RuntimeDefault seccomp profile permits only with CAP_SYS_ADMIN. hostUsers false maps the pod's
+# root and its capabilities to an unprivileged host UID range.
+BUILDER_SECURITY_CONTEXT: dict[str, Any] = {
+    "runAsUser": 0,
+    "allowPrivilegeEscalation": False,
+    "seccompProfile": {"type": "RuntimeDefault"},
+    "capabilities": {"add": ["SYS_ADMIN"]},
+}
+
+
 def build_pod_manifest(
     pod: str,
     namespace: str,
     builder_image: str,
-    privileged: bool = False,
     resources: dict[str, dict[str, str]] | None = None,
     node_pool: str = "",
     service_account: str = "",
 ) -> dict:
-    # Unpacking an image layer remounts the container root MS_PRIVATE|MS_REC, which some clusters
-    # (k3s, Colima) deny to an unprivileged pod even with CAP_SYS_ADMIN and seccomp unconfined.
-    security_context: dict[str, Any] = {"runAsUser": 0}
-    if privileged:
-        security_context["privileged"] = True
     return {
         "apiVersion": "v1",
         "kind": "Pod",
@@ -113,20 +137,23 @@ def build_pod_manifest(
         "spec": {
             "restartPolicy": "Never",
             "automountServiceAccountToken": False,
+            "hostUsers": False,
             **({"serviceAccountName": service_account} if service_account else {}),
             "containers": [
                 {
                     "name": "builder",
                     "image": builder_image,
-                    "command": ["sleep", "infinity"],
+                    "command": ["sandbox-job"],
                     "env": [
                         {"name": "STORAGE_DRIVER", "value": "vfs"},
                         {"name": "BUILDAH_ISOLATION", "value": "chroot"},
                     ],
-                    "securityContext": security_context,
+                    "securityContext": deepcopy(BUILDER_SECURITY_CONTEXT),
                     "resources": deepcopy(resources or DEFAULT_POD_RESOURCES),
+                    "volumeMounts": [dict(LITELLM_CA_VOLUME_MOUNT)],
                 }
             ],
+            "volumes": [deepcopy(LITELLM_CA_VOLUME)],
             **node_pool_scheduling(node_pool),
         },
     }
@@ -139,13 +166,6 @@ def _inspect_the_pod(pod: str, namespace: str) -> str:
     return (
         f"Run `kubectl describe pod -n {namespace} {pod}` against the gate cluster to read the "
         "pod events, then rerun the gate."
-    )
-
-
-def _check_kubectl_access(namespace: str) -> str:
-    return (
-        f"Confirm the activity worker can reach the gate cluster and that "
-        f"`kubectl get pod -n {namespace}` succeeds with its credentials, then rerun the gate."
     )
 
 
@@ -190,6 +210,28 @@ def describe_pod_not_ready(status: Mapping[str, Any], pod: str, namespace: str) 
     )
 
 
+# The engine is a third-party tool that verifies TLS with its own runtime's trust, so it gets the
+# platform CA beside the builder's system roots. Node adds NODE_EXTRA_CA_CERTS to its roots, and
+# Python reads the layered bundle from SSL_CERT_FILE or REQUESTS_CA_BUNDLE.
+_ENGINE_TRUST_DIR = "/engine-trust"
+_ENGINE_TRUST = (
+    'trust=""\n'
+    f"ca={LITELLM_CA_MOUNT}/ca.pem\n"
+    'if [ -f "$ca" ]; then\n'
+    f"  mkdir -p {_ENGINE_TRUST_DIR}\n"
+    "  for roots in /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt; do\n"
+    '    [ -f "$roots" ] && break\n'
+    "  done\n"
+    f'  cat "$roots" "$ca" > {_ENGINE_TRUST_DIR}/bundle.pem\n'
+    f'  cp "$ca" {_ENGINE_TRUST_DIR}/ca.pem\n'
+    f'  trust="-v {_ENGINE_TRUST_DIR}:{LITELLM_CA_MOUNT}:ro '
+    f"-e NODE_EXTRA_CA_CERTS={LITELLM_CA_MOUNT}/ca.pem "
+    f"-e SSL_CERT_FILE={LITELLM_CA_MOUNT}/bundle.pem "
+    f'-e REQUESTS_CA_BUNDLE={LITELLM_CA_MOUNT}/bundle.pem"\n'
+    "fi\n"
+)
+
+
 def _run_script(
     spec: PodEngineSpec,
     registry: registry_auth_script.RegistrySetup = registry_auth_script.NO_REGISTRY,
@@ -201,9 +243,22 @@ def _run_script(
     the findings JSON to a file the runner reads back. Exit status is the entrypoint's, and the
     engines treat 0 and 1 as success (findings or none) and any other code as a failure.
     """
+    env = dict(spec.env)
+    changes_mount = ""
+    changes_readable = ""
+    if spec.changes_dir:
+        env[CHANGES_ENV] = f"{_CHANGES_MOUNT}/{CHANGES_FILE}"
+        changes_mount = f"-v {_CHANGES_MOUNT}:{_CHANGES_MOUNT}:ro "
+        changes_readable = f"chmod -R a+rX {_CHANGES_MOUNT}\n"
     env_flags = " ".join(
-        f"-e {shlex.quote(f'{key}={value}')}" for key, value in sorted(spec.env.items())
+        f"-e {shlex.quote(f'{key}={value}')}" for key, value in sorted(env.items())
     )
+    read_key = ""
+    if spec.model_key:
+        read_key = f"model_key=$(cat {shlex.quote(f'{MODEL_KEY_MOUNT}/{MODEL_KEY_FILE}')})\n"
+        env_flags = " ".join(
+            [env_flags, *(f'-e "{name}=$model_key"' for name in MODEL_KEY_ENVS)]
+        ).strip()
     ownership_flags = (
         "-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=*"
     )
@@ -229,13 +284,16 @@ def _run_script(
             f"buildah bud {registry.build_flags()}-t {_BUILD_TAG} {shlex.quote(_ENGINE_MOUNT)} >&2 "
             f"&& img={_BUILD_TAG}"
         )
-    # TLS verification is only relevant to the registry pull in image mode. Disabling it lets the
-    # gate pod pull from a plain-HTTP local registry. The build path never touches a registry.
+    # TLS verification is only relevant to the registry pull in image mode. The build path never
+    # touches a registry.
     tls_flag = "--tls-verify=false " if spec.image and not spec.tls_verify else ""
     # An image-mode engine carries its harness at the engine path, which a mount would hide.
     engine_mount = f"-v {_ENGINE_MOUNT}:{_ENGINE_MOUNT} " if spec.source_path else ""
     return (
         "set -e\n"
+        f"{read_key}"
+        f"{_ENGINE_TRUST}"
+        f"{REGISTRY_TRUST}"
         f"{registry.before_pull()}"
         f"{acquire}\n"
         'hostflag=""\n'
@@ -246,10 +304,12 @@ def _run_script(
         # The checkout is copied in as root, but the engine image runs as a non-root user, so make
         # the mount directory writable for the engine to create its --json-out file.
         f"chmod 0777 {shlex.quote(_WORKSPACE_MOUNT)}\n"
+        # The change file keeps the owner-only mode of the worker's temporary directory.
+        f"{changes_readable}"
         "set +e\n"
         f"buildah run --user root -v {_WORKSPACE_MOUNT}:{_WORKSPACE_MOUNT} {ownership_flags} "
         f'"$ctr" -- sh -c {shlex.quote(snapshot)} >&2\n'
-        f"buildah run --net host {engine_mount}"
+        f"buildah run --net host {engine_mount}{changes_mount}$trust "
         f"-v {_WORKSPACE_MOUNT}:{_WORKSPACE_MOUNT} {ownership_flags} {env_flags} "
         f'"$ctr" -- {invoke} >&2\n'
         "rc=$?\n"
@@ -270,7 +330,9 @@ class PodOps(Protocol):
         self, pod: str, namespace: str, source_dir: str, dest_dir: str, manifest_path: str
     ) -> None: ...
 
-    async def exec_capture(self, pod: str, namespace: str, script: str) -> tuple[int, str, str]: ...
+    async def exec_capture(
+        self, pod: str, namespace: str, script: str, outputs: Sequence[tuple[str, str]] = ()
+    ) -> tuple[int, str, str]: ...
 
     async def delete(self, pod: str, namespace: str) -> None: ...
 
@@ -282,22 +344,21 @@ class PodEngineRunner:
         *,
         namespace: str = DEFAULT_NAMESPACE,
         builder_image: str = DEFAULT_BUILDER_IMAGE,
-        privileged: bool = False,
         node_pool: str = "",
     ) -> None:
         self._ops = ops
         self._namespace = namespace
         self._builder_image = builder_image
-        self._privileged = privileged
         self._node_pool = node_pool
 
     async def run_engine(self, spec: PodEngineSpec) -> dict[str, Any]:
         pod = pod_name_for(spec.name, spec.execution_id)
+        builder_image = recorded(self._builder_image)
+        spec = replace(spec, image=recorded(spec.image))
         manifest = build_pod_manifest(
             pod,
             self._namespace,
-            self._builder_image,
-            self._privileged,
+            builder_image,
             node_pool=self._node_pool,
             service_account=image_admission.pod_service_account(),
         )
@@ -312,8 +373,16 @@ class PodEngineRunner:
             if spec.source_path:
                 await self._ops.copy_in(pod, self._namespace, spec.source_path, _ENGINE_MOUNT)
             await self._ops.copy_in(pod, self._namespace, spec.checkout_dir, _WORKSPACE_MOUNT)
+            if spec.changes_dir:
+                await self._ops.copy_in(pod, self._namespace, spec.changes_dir, _CHANGES_MOUNT)
+            if spec.model_key:
+                await self._copy_model_key(pod, spec.model_key)
             registry = await registry_auth_script.install(
-                self._ops, pod, self._namespace, [spec.image, self._builder_image, *build_images]
+                self._ops,
+                pod,
+                self._namespace,
+                [spec.image, builder_image, *build_images],
+                execution_id=spec.execution_id,
             )
             code, stdout, stderr = await self._ops.exec_capture(
                 pod, self._namespace, _run_script(spec, registry)
@@ -331,191 +400,9 @@ class PodEngineRunner:
         finally:
             await self._ops.delete(pod, self._namespace)
 
-
-class KubectlPodOps:
-    """PodOps over kubectl, mirroring the sandbox provisioner's exec-and-tar transport."""
-
-    def __init__(self, *, kubectl: str = "kubectl", ready_timeout_seconds: float = 180.0) -> None:
-        self._kubectl = kubectl
-        self._ready_timeout = ready_timeout_seconds
-
-    async def create(self, manifest: dict) -> None:
-        import asyncio
-
-        await asyncio.to_thread(self._create_sync, manifest)
-
-    def _create_sync(self, manifest: dict) -> None:
-        proc = self._kubectl_create(manifest)
-        if proc.returncode and "AlreadyExists" in proc.stderr:
-            # Pod names come from the execution id, so a pod already holding the name was left by
-            # an earlier attempt whose worker stopped, and still holds that attempt's workspace.
-            self._delete_sync(manifest["metadata"]["name"], manifest["metadata"]["namespace"])
-            proc = self._kubectl_create(manifest)
-        if proc.returncode:
-            raise PodEngineError(f"pod create failed: {proc.stderr.strip()}")
-
-    def _kubectl_create(self, manifest: dict):
-        from services import process
-
-        return process.run(
-            [self._kubectl, "create", "-f", "-"],
-            timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-            input=json.dumps(manifest),
-            capture_output=True,
-            text=True,
-        )
-
-    async def wait_ready(self, pod: str, namespace: str) -> None:
-        import asyncio
-
-        await asyncio.to_thread(self._wait_ready_sync, pod, namespace)
-
-    def _wait_ready_sync(self, pod: str, namespace: str) -> None:
-        from services import process
-
-        proc = process.run(
-            [
-                self._kubectl,
-                "wait",
-                "-n",
-                namespace,
-                f"pod/{pod}",
-                "--for=condition=Ready",
-                f"--timeout={int(self._ready_timeout)}s",
-            ],
-            timeout=self._ready_timeout + process.SHORT_COMMAND_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode:
-            raise PodEngineError(
-                f"pod {pod} in namespace {namespace} was not Ready within "
-                f"{int(self._ready_timeout)}s. kubectl reported "
-                f"{proc.stderr.strip() or 'nothing'}. "
-                f"{self._not_ready_reason(pod, namespace)}"
-            )
-
-    def _not_ready_reason(self, pod: str, namespace: str) -> str:
-        from services import process
-
-        try:
-            proc = process.run(
-                [self._kubectl, "get", "pod", pod, "-n", namespace, "-o", "json"],
-                timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
-                capture_output=True,
-                text=True,
-            )
-        except (OSError, process.SubprocessError) as exc:
-            return with_remedy(
-                f"The pod status could not be read because {exc}.",
-                _check_kubectl_access(namespace),
-            )
-        if proc.returncode:
-            kubectl_error = proc.stderr.strip()
-            return with_remedy(
-                f"The pod status could not be read because kubectl reported {kubectl_error}.",
-                _check_kubectl_access(namespace),
-            )
-        try:
-            status = json.loads(proc.stdout).get("status") or {}
-        except (json.JSONDecodeError, AttributeError):
-            return with_remedy(
-                "The pod status could not be parsed.", _inspect_the_pod(pod, namespace)
-            )
-        return describe_pod_not_ready(status, pod, namespace)
-
-    async def copy_in(self, pod: str, namespace: str, source_dir: str, dest_dir: str) -> None:
-        import asyncio
-
-        await asyncio.to_thread(self._copy_in_sync, pod, namespace, source_dir, dest_dir)
-
-    def _copy_in_sync(self, pod: str, namespace: str, source_dir: str, dest_dir: str) -> None:
-        from services import process
-
-        quoted = shlex.quote(dest_dir)
-        script = f"mkdir -p {quoted} && tar xmf - --no-same-owner -C {quoted}"
-        tar = process.popen(["tar", "-C", source_dir, "-cf", "-", "."], stdout=process.PIPE)
-        exec_proc = process.popen(
-            [self._kubectl, "exec", "-i", "-n", namespace, pod, "--", "sh", "-c", script],
-            stdin=tar.stdout,
-            stderr=process.PIPE,
-        )
-        if tar.stdout is not None:
-            tar.stdout.close()
-        _, stderr = exec_proc.communicate()
-        tar.wait()
-        if exec_proc.returncode:
-            raise PodEngineError((stderr or b"").decode().strip() or "copy_in failed")
-
-    async def copy_out(
-        self, pod: str, namespace: str, source_dir: str, dest_dir: str, manifest_path: str
-    ) -> None:
-        import asyncio
-
-        await asyncio.to_thread(
-            self._copy_out_sync, pod, namespace, source_dir, dest_dir, manifest_path
-        )
-
-    def _copy_out_sync(
-        self, pod: str, namespace: str, source_dir: str, dest_dir: str, manifest_path: str
-    ) -> None:
-        from services import process
-
-        script = (
-            f"tar cf - --ignore-failed-read -C {shlex.quote(source_dir)} "
-            f"-T {shlex.quote(manifest_path)}"
-        )
-        exec_proc = process.popen(
-            [self._kubectl, "exec", "-i", "-n", namespace, pod, "--", "sh", "-c", script],
-            stdout=process.PIPE,
-            stderr=process.PIPE,
-        )
-        untar = process.popen(
-            ["tar", "xmf", "-", "--no-same-owner", "-C", dest_dir], stdin=exec_proc.stdout
-        )
-        if exec_proc.stdout is not None:
-            exec_proc.stdout.close()
-        untar.wait()
-        _, stderr = exec_proc.communicate()
-        if untar.returncode or exec_proc.returncode:
-            raise PodEngineError((stderr or b"").decode().strip() or "copy_out failed")
-
-    async def exec_capture(self, pod: str, namespace: str, script: str) -> tuple[int, str, str]:
-        import asyncio
-
-        return await asyncio.to_thread(self._exec_capture_sync, pod, namespace, script)
-
-    def _exec_capture_sync(self, pod: str, namespace: str, script: str) -> tuple[int, str, str]:
-        from services import process
-
-        proc = process.run(
-            [self._kubectl, "exec", "-i", "-n", namespace, pod, "--", "sh", "-c", script],
-            timeout=process.LONG_COMMAND_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
-        )
-        return proc.returncode, proc.stdout, proc.stderr
-
-    async def delete(self, pod: str, namespace: str) -> None:
-        import asyncio
-
-        await asyncio.to_thread(self._delete_sync, pod, namespace)
-
-    def _delete_sync(self, pod: str, namespace: str) -> None:
-        from services import process
-
-        process.run(
-            [
-                self._kubectl,
-                "delete",
-                "pod",
-                pod,
-                "-n",
-                namespace,
-                "--grace-period=0",
-                "--ignore-not-found",
-            ],
-            timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
-        )
+    async def _copy_model_key(self, pod: str, model_key: str) -> None:
+        with tempfile.TemporaryDirectory(prefix="gate-model-key-") as directory:
+            path = Path(directory) / MODEL_KEY_FILE
+            path.write_text(model_key, encoding="utf-8")
+            path.chmod(0o600)
+            await self._ops.copy_in(pod, self._namespace, directory, MODEL_KEY_MOUNT)

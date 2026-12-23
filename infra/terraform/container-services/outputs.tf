@@ -1,11 +1,11 @@
 output "repository_urls" {
   description = "ECR repository of each image, keyed by the name inv publish-platform-images uses. Empty when disabled."
-  value       = var.create_container_services ? { for name, repository in module.repository : name => repository.repository_url } : {}
+  value       = var.create_container_services ? local.repository_urls : {}
 }
 
 output "repository_arns" {
   description = "ARN of each image's ECR repository, keyed as repository_urls. Empty when disabled."
-  value       = var.create_container_services ? { for name, repository in module.repository : name => repository.repository_arn } : {}
+  value       = var.create_container_services ? local.repository_arns : {}
 }
 
 output "internal_endpoints" {
@@ -25,7 +25,7 @@ output "execution_role_arns" {
 }
 
 output "repository_intelligence_roles" {
-  description = "The repository intelligence execution role, the repository intelligence task role, which reads each tenant's repository intelligence token at runtime, and the task roles of repository intelligence, the index worker, and the review worker, which read each tenant's config bundle. Null without the services."
+  description = "The repository intelligence execution role, the repository intelligence task role, which reads each tenant's repository intelligence token at runtime, and the task roles of repository intelligence and the index worker, which read each tenant's config bundle. Null without the services."
   value = local.services_enabled ? {
     execution_role_arn    = aws_iam_role.workload_execution["repo-intelligence"].arn
     token_reader_role_arn = aws_iam_role.workload_task["repo-intelligence"].arn
@@ -38,6 +38,11 @@ output "temporal_client_role_arns" {
   value       = [for name, spec in local.all_workloads : aws_iam_role.workload_execution[name].arn if spec.temporal]
 }
 
+output "temporal_platform_role_arns" {
+  description = "Task roles of the workloads that connect to Temporal, whose web identity tokens the Temporal server admits as platform identities."
+  value       = [for name, spec in local.all_workloads : aws_iam_role.workload_task[name].arn if spec.temporal]
+}
+
 output "service_arns" {
   description = "ECS service of each platform service and worker slot, for secret_restart_services."
   value = merge(
@@ -48,13 +53,12 @@ output "service_arns" {
 }
 
 output "workspace" {
-  description = "Workspace file system, its checkouts and index access points, and each tenant's access point, for the EKS workloads that write the checkouts. Null without the services."
+  description = "Workspace file system and its checkouts, index, and tenants access points, for the EKS workloads that write the checkouts. The tenant-admin management plane creates each tenant's own access point. Null without the services."
   value = local.services_enabled ? {
-    file_system_id           = aws_efs_file_system.workspace[0].id
-    file_system_arn          = aws_efs_file_system.workspace[0].arn
-    access_point_arns        = { for name, point in aws_efs_access_point.workspace : name => point.arn }
-    tenant_access_point_arns = { for tenant, point in aws_efs_access_point.tenant : tenant => point.arn }
-    security_group_id        = aws_security_group.workspace[0].id
+    file_system_id    = aws_efs_file_system.workspace[0].id
+    file_system_arn   = aws_efs_file_system.workspace[0].arn
+    access_point_arns = { for name, point in aws_efs_access_point.workspace : name => point.arn }
+    security_group_id = aws_security_group.workspace[0].id
   } : null
 }
 
@@ -161,9 +165,48 @@ output "clickhouse" {
 }
 
 output "langfuse" {
-  description = "The internal Langfuse URL the platform services export to, and the URL operators open through the jumphost. Null without Langfuse."
+  description = "The internal Langfuse URL the platform services export to, the URL operators open through the jumphost, and direct_span_exports, true when no collector runs, so a workload that traces its model generations exports them to Langfuse itself. Null without Langfuse."
   value = local.langfuse_enabled ? {
-    url        = "https://langfuse.${var.internal_domain}"
-    public_url = local.lf.public_url
+    url                 = "https://langfuse.${var.internal_domain}"
+    public_url          = local.lf.public_url
+    direct_span_exports = !local.collector_enabled
+  } : null
+}
+
+output "task_role_arns" {
+  description = "Task role of each platform service and one-shot task, for the policies attached outside the module, such as the tenant registry read."
+  value       = { for name, role in aws_iam_role.workload_task : name => role.arn }
+}
+
+output "tenant_admin_role_arn" {
+  description = "Task role of the tenant-admin management plane, which writes the tenant lifecycle audit events and the tenant registry, so the evidence store lists it as a writer and the tenant config store as an administrator. The tenant broker admits its web identity tokens, and Temporal admits them as a platform identity. Null without the management plane."
+  value       = try(aws_iam_role.workload_task["tenant-admin"].arn, null)
+}
+
+output "tenant_broker_url" {
+  description = "URL the management plane reaches the tenant broker by through the broker's internal load balancer, whose host the broker certificate must name. Null without the management plane."
+  value       = local.tenant_admin_enabled ? local.tenant_broker_url : null
+}
+
+output "tenant_broker_target_group_arn" {
+  description = "Target group of the tenant broker's internal load balancer, which the broker's TargetGroupBinding registers the broker pods in. Null without the management plane."
+  value       = try(aws_lb_target_group.tenant_broker[0].arn, null)
+}
+
+output "slack_poster_target_group_arn" {
+  description = "Target group of the Slack posting service's management listener load balancer, which the posting service's TargetGroupBinding registers its pods in. Null without the management plane."
+  value       = try(aws_lb_target_group.slack_poster[0].arn, null)
+}
+
+output "tenant_admin_operator" {
+  description = "The tenant-admin-operator one-shot task, which inv tenant-* and inv limit-grant --approve or --deny run with the operator's presigned identity: its cluster, task definition family, container, subnets, security groups, log group, and region. Null without the management plane."
+  value = local.tenant_admin_enabled ? {
+    cluster         = var.cluster_arn
+    task_definition = aws_ecs_task_definition.tenant_admin_operator[0].family
+    container       = "tenant-admin"
+    subnets         = var.application_subnet_ids
+    security_groups = local.workload_security_groups["tenant-admin"]
+    log_group       = aws_cloudwatch_log_group.workload["tenant-admin"].name
+    region          = local.region
   } : null
 }

@@ -441,3 +441,64 @@ resource "aws_cloudwatch_event_target" "restart_eks_external" {
     Command              = concat(["restart"], each.value.deployments)
   })
 }
+
+# Every tenant secret shares the <name_prefix>/tenants/ prefix, so these rules cover a tenant
+# onboarded outside Terraform. A completed rotation and an operator update carry the secret ARN
+# at different paths, and an input path that matches nothing leaves its variable out of the
+# input, so each event shape has its own rule and the deployer always receives the ARN.
+locals {
+  tenant_secret_restart_enabled = local.eks_restart_enabled && try(var.restart_eks.tenant_secrets, false)
+  tenant_secret_arn_prefix      = "arn:${local.partition}:secretsmanager:${var.region}:${local.account_id}:secret:${var.name_prefix}/tenants/"
+  tenant_secret_events = {
+    for name, event in {
+      rotated = {
+        description = "Restarts the EKS deployments that read a tenant secret after a completed rotation."
+        path        = "$.detail.additionalEventData.SecretId"
+        pattern = jsonencode({
+          source = ["aws.secretsmanager"]
+          detail = {
+            eventSource         = ["secretsmanager.amazonaws.com"]
+            eventName           = ["RotationSucceeded"]
+            additionalEventData = { SecretId = [{ prefix = local.tenant_secret_arn_prefix }] }
+          }
+        })
+      }
+      updated = {
+        description = "Restarts the EKS deployments that read a tenant secret after an operator update that stages no pending version."
+        path        = "$.detail.responseElements.arn"
+        pattern = jsonencode({
+          source = ["aws.secretsmanager"]
+          detail = {
+            eventSource       = ["secretsmanager.amazonaws.com"]
+            eventName         = ["PutSecretValue"]
+            responseElements  = { arn = [{ prefix = local.tenant_secret_arn_prefix }] }
+            requestParameters = { versionStages = [{ exists = false }] }
+          }
+        })
+      }
+    } : name => event if local.tenant_secret_restart_enabled
+  }
+}
+
+resource "aws_cloudwatch_event_rule" "restart_eks_tenant_secrets" {
+  for_each = local.tenant_secret_events
+
+  name          = "${var.name_prefix}-tenant-secret-${each.key}-eks"
+  description   = each.value.description
+  event_pattern = each.value.pattern
+
+  tags = var.tags
+}
+
+resource "aws_cloudwatch_event_target" "restart_eks_tenant_secrets" {
+  for_each = local.tenant_secret_events
+
+  rule     = aws_cloudwatch_event_rule.restart_eks_tenant_secrets[each.key].name
+  arn      = "arn:${local.partition}:ssm:${var.region}:${local.account_id}:automation-definition/${aws_ssm_document.restart_eks[0].name}:$DEFAULT"
+  role_arn = aws_iam_role.eks_events[0].arn
+
+  input_transformer {
+    input_paths    = { secret = each.value.path }
+    input_template = "{\"AutomationAssumeRole\":${jsonencode([aws_iam_role.eks_automation[0].arn])},\"Command\":[\"restart\",<secret>]}"
+  }
+}

@@ -11,3 +11,17 @@ metadata:
   name: agent-sandbox
   labels:
     app.kubernetes.io/part-of: agentic-dev-platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aws-load-balancer-controller
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agent-sandbox-system
+  labels:
+    app.kubernetes.io/part-of: agentic-dev-platform

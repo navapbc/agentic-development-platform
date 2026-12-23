@@ -1,7 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import asynccontextmanager
+from typing import Any
+
 import pytest
-from services.orchestration.repair_decision import RepairDecisionResult, resume_repair
+from database.models.schema import executions, suspended_flows
+from scripts.config import Settings
+from services.orchestration.repair_decision import (
+    PostgresRepairDecisionStore,
+    RepairDecisionResult,
+    TemporalRepairSignaller,
+    resume_repair,
+)
+from services.orchestration.suspension import SuspendReason
+from sqlalchemy import Engine, create_engine, event, insert
+from temporalio.client import WorkflowQueryFailedError, WorkflowQueryRejectedError
+from temporalio.service import RPCError, RPCStatusCode
 
 
 class _Store:
@@ -35,7 +50,7 @@ async def test_retry_decision_signals_the_parked_workflow():
     assert result.resumed
     assert result.retry is True
     assert signaller.sent == [("draft-pr-ADSER-24-intake-39d2c862", True, "operator")]
-    assert "sent a retry decision" in result.message
+    assert "Sent the retry decision for" in result.message
 
 
 @pytest.mark.asyncio
@@ -49,7 +64,7 @@ async def test_abandon_decision_signals_the_parked_workflow():
 
     assert result.retry is False
     assert signaller.sent == [("draft-pr-ADSER-24-intake-39d2c862", False, "release-manager")]
-    assert "sent a abandon decision" in result.message
+    assert "Sent the abandon decision for" in result.message
 
 
 @pytest.mark.asyncio
@@ -77,3 +92,109 @@ async def test_every_parked_workflow_for_the_issue_receives_the_decision():
 
     assert result.signalled == ("wf-a", "wf-b")
     assert [wid for wid, _, _ in signaller.sent] == ["wf-a", "wf-b"]
+
+
+class _SqliteEngine:
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    @asynccontextmanager
+    async def connect(self):
+        with self._engine.connect() as conn:
+            yield _Connection(conn)
+
+
+class _Connection:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    async def execute(self, statement):
+        return self._conn.execute(statement)
+
+
+@pytest.fixture
+def parked_engine() -> Iterator[_SqliteEngine]:
+    sync = create_engine("sqlite://")
+    event.listen(
+        sync,
+        "connect",
+        lambda conn, _: conn.execute("ATTACH DATABASE ':memory:' AS agent_platform"),
+    )
+    with sync.begin() as conn:
+        executions.create(conn)
+        suspended_flows.create(conn)
+        for workflow_id, reason in (
+            ("wf-repair", SuspendReason.AWAITING_HUMAN),
+            ("wf-limit", SuspendReason.LIMIT_REACHED),
+        ):
+            conn.execute(
+                insert(executions).values(
+                    execution_id=workflow_id,
+                    task_id="ADSER-24",
+                    state="AWAITING_HUMAN",
+                    workflow_id=workflow_id,
+                    tenant="alpha",
+                )
+            )
+            conn.execute(
+                insert(suspended_flows).values(
+                    workflow_id=workflow_id,
+                    reason=reason.value,
+                    resume_on="human_approval",
+                    stage="repair",
+                    tenant="alpha",
+                )
+            )
+    yield _SqliteEngine(sync)
+    sync.dispose()
+
+
+@pytest.mark.parametrize(
+    ("retry", "expected"),
+    [(True, ["wf-repair"]), (False, ["wf-limit", "wf-repair"])],
+)
+async def test_a_retry_skips_a_run_parked_at_its_limit_and_an_abandon_reaches_it(
+    parked_engine, retry, expected
+):
+    store = PostgresRepairDecisionStore(parked_engine, tenant="alpha", exclude_limit_parks=retry)
+
+    assert sorted(await store.parked_workflow_ids("ADSER-24")) == expected
+
+
+class _Handle:
+    def __init__(self, outcome: Any) -> None:
+        self._outcome = outcome
+
+    async def query(self, name: str, **_: Any) -> Any:
+        if isinstance(self._outcome, Exception):
+            raise self._outcome
+        return self._outcome
+
+
+class _Client:
+    def __init__(self, outcome: Any) -> None:
+        self._outcome = outcome
+
+    def get_workflow_handle(self, workflow_id: str) -> _Handle:
+        return _Handle(self._outcome)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        ({"reason": SuspendReason.LIMIT_REACHED.value}, SuspendReason.LIMIT_REACHED.value),
+        (RPCError("worker unavailable", RPCStatusCode.DEADLINE_EXCEEDED, b""), None),
+        (WorkflowQueryFailedError("the worker could not replay the history"), None),
+        (WorkflowQueryRejectedError(None), None),
+    ],
+    ids=["queried", "rpc failed", "query failed", "query rejected"],
+)
+async def test_the_signaller_reads_the_live_park_reason_or_reports_none_on_a_failed_query(
+    monkeypatch, outcome, reason
+):
+    async def connect(*args: Any, **kwargs: Any) -> _Client:
+        return _Client(outcome)
+
+    monkeypatch.setattr("services.temporal_client.connect", connect)
+
+    assert await TemporalRepairSignaller(Settings()).park_reason("wf-1") == reason

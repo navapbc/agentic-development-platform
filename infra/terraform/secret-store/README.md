@@ -11,7 +11,7 @@ Reusable module that holds the platform's secret material in AWS Secrets Manager
 - With `rotate_elasticache_user`, an ElastiCache rotation function attached to the cache user secret.
 - With `rotated_token_secrets`, a token rotation function for plain-text bearer tokens that other modules own, such as each tenant's repository intelligence token.
 - With `restart_services`, an SSM Automation document and one EventBridge rule per secret that redeploy the ECS services that read the secret.
-- With `restart_eks`, an SSM Automation document and EventBridge rules that restart the EKS deployments that read a secret of this module or, through `restart_eks.external_secrets`, a secret of another module.
+- With `restart_eks`, an SSM Automation document and EventBridge rules that restart the EKS deployments that read a secret of this module or, through `restart_eks.external_secrets`, a secret of another module, and with `restart_eks.tenant_secrets` two rules that cover every secret under `<name_prefix>/tenants/`.
 
 ## Secret catalog
 
@@ -20,7 +20,8 @@ Generated secrets get a random value from Terraform on the first apply. Terrafor
 | Key | Group | Consumer setting | Rotation |
 |---|---|---|---|
 | `litellm_master_key` | generated | `LITELLM_MASTER_KEY`, `REBAR_LLM_API_KEY` | Manual, by generation |
-| `review_attestation_secret` | generated | `REVIEW_ATTESTATION_SECRET` | Manual, by generation |
+| `model_key_derivation_secret` | generated | `MODEL_KEY_DERIVATION_SECRET`, read by the tenant broker alone | Manual, by generation, which changes every run key and tenant service key |
+| `slack_platform_action_key` | generated | `SLACK_PLATFORM_ACTION_KEY`, read by the inbound webhook and the tenant-admin management plane alone | Manual, by generation, which voids the buttons of every open administrator post |
 | `langfuse_nextauth_secret` | generated | `NEXTAUTH_SECRET` | Manual, by generation |
 | `langfuse_salt` | generated | `SALT` | Manual, by generation |
 | `langfuse_encryption_key` | generated | `ENCRYPTION_KEY` | None, see below |
@@ -28,16 +29,19 @@ Generated secrets get a random value from Terraform on the first apply. Terrafor
 | `langfuse_secret_key` | generated | `LANGFUSE_SECRET_KEY`, `LANGFUSE_INIT_PROJECT_SECRET_KEY` | Manual, by generation |
 | `langfuse_admin_password` | generated | `LANGFUSE_INIT_USER_PASSWORD` | In the Langfuse UI, see below |
 | `clickhouse_password` | generated | `CLICKHOUSE_PASSWORD` | Manual, by generation |
-| `coordination_shared_secret` | generated | `COORDINATION_SHARED_SECRET` | Manual, by generation |
 | `github_token` | external | `GITHUB_TOKEN` | At the issuer |
-| `github_webhook_secret` | external | `GITHUB_WEBHOOK_SECRET` | At the issuer |
 | `jira_api_token` | external | `JIRA_API_TOKEN` | At the issuer |
 | `jira_pat` | external | `JIRA_PAT` | At the issuer |
-| `jira_webhook_secret` | external | `JIRA_WEBHOOK_SECRET` | At the issuer |
 | `slack_webhook_url` | external | `SLACK_WEBHOOK_URL` | At the issuer |
-| `review_signing_key` | external | `REVIEW_SIGNING_KEY` | With a trust-root change |
+| `slack_shared_bot_token` | external | `SLACK_SHARED_BOT_TOKEN` | At the issuer |
+| `slack_shared_signing_secret` | external | `SLACK_SHARED_SIGNING_SECRET` | At the issuer |
+| `slack_shared_app_token` | external | `SLACK_SHARED_APP_TOKEN` | At the issuer |
+| `slack_poster_tls` | external | `SLACK_POSTER_TLS_CERTIFICATE` and `SLACK_POSTER_TLS_KEY`, the `certificate` and `private_key` of its JSON | `inv slack-poster-certs issue` and `put` before the 397-day expiry |
+| `litellm_tls` | external | LiteLLM's `SSL_CERTFILE_PATH` and `SSL_KEYFILE_PATH` files, the `certificate` and `private_key` of its JSON | `inv litellm-certs issue` and `put` before the 397-day expiry |
+| `tenant_broker_tls` | external | `TENANT_BROKER_TLS_CERTIFICATE` and `TENANT_BROKER_TLS_KEY`, the `certificate` and `private_key` of its JSON | A platform CA certificate for `tenant-broker.agentic-dev-platform.svc.cluster.local`, written before its expiry |
+| `coordination_tls` | external | `COORDINATION_TLS_CERTIFICATE` and `COORDINATION_TLS_KEY`, the `certificate` and `private_key` of its JSON | A platform CA certificate for `coordination.agentic-dev-platform.svc.cluster.local` from `inv coordination-certs`, written before its expiry |
 | `authorship_signing_key` | external | `AUTHORSHIP_SIGNING_KEY` | With an identity key change |
-| `registry_token` | external | `REGISTRY_TOKEN` | At the issuer |
+| `registry_token` | external | `REGISTRY_BOT_TOKEN`, the token of the external registry's read-only bot user, read by the tenant broker alone | At the issuer |
 | `database_platform_migrator` | database | `ALEMBIC_DATABASE_URL` user and password | Automatic |
 | `database_platform_app` | database | `DATABASE_URL` user and password | Automatic |
 | `database_temporal` | database | Temporal `POSTGRES_USER` and `POSTGRES_PWD` | Automatic |
@@ -48,7 +52,7 @@ Generated secrets get a random value from Terraform on the first apply. Terrafor
 
 External secrets are created empty. Set each one before the first deployment that reads it, for example `aws secretsmanager put-secret-value --secret-id agentic-platform/external/github-token --secret-string file://token.txt`. ECS cannot start a task that references a secret with no value.
 
-The trust-root bundle holds only public keys and stays in configuration. The MinIO and evidence-store access keys are not provisioned, because the deployed workloads use their IAM roles.
+The trust-root bundle holds only public keys and stays in configuration. The store holds no review signing key, because each tenant signs its review verdicts with its own key, which the tenant-admin management plane generates at `<name_prefix>/tenants/<tenant>/review-signing-key` when it onboards the tenant. The MinIO and evidence-store access keys are not provisioned, because the deployed workloads use their IAM roles.
 
 ## Access
 
@@ -74,18 +78,20 @@ The RDS-managed master secret rotates every seven days through RDS itself and is
 
 ## Role bootstrap
 
-The PostgreSQL function also creates the service roles and databases when it is invoked with `{"action": "bootstrap"}`. Run it with `inv db-bootstrap-roles --function-name <role_bootstrap_function_name>` once after the first apply, before the first migration and before the first scheduled rotation. The bootstrap is idempotent and sets every role password to the current value of its secret, so it also repairs a role after a database restore. Run it again whenever the cluster is created anew, as after a destroy and apply, because the new cluster has none of the roles and every service login fails with `password authentication failed` until it runs. Run it again after an apply that adds a role, such as `litellm` or `monitor`, to a cluster that already exists, because the role and its database exist only after the bootstrap.
+The PostgreSQL function also creates the service roles and databases when it is invoked with `{"action": "bootstrap"}`. Run it with `inv db-bootstrap-roles --function-name <role_bootstrap_function_name>` once after the first apply, before the first migration and before the first scheduled rotation. The bootstrap is idempotent and sets every role password to the current value of its secret, so it also repairs a role after a database restore. Run it again whenever the cluster is created anew, as after a destroy and apply, because the new cluster has none of the roles and every service login fails with `password authentication failed` until it runs. Run it again after an apply that adds a role, such as `litellm` or `monitor`, to a cluster that already exists, because the role and its database exist only after the bootstrap. `inv aws-release` runs it after each apply, before `inv platform-deploy`. The bootstrap refuses while a database role secret has a rotation in progress and names the role, because it would reset that role's password to the outgoing value, so run it again once the rotation finishes. A rotation that does not finish has failed. Fix the error in the rotation function's CloudWatch log, then start the rotation again with the `aws secretsmanager rotate-secret --secret-id <arn>` command the refusal names, which stages a new AWSPENDING version in place of the failed one.
 
 | Role | Gets |
 |---|---|
-| `platform_migrator` | Owns the `agent_platform` schema and every table in it, and holds `CREATE` on the database. It is the only role with DDL rights on the platform schema. |
-| `platform_app` | `CONNECT` on `agent_platform`, `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the schema's tables, sequence use, and only `SELECT` on `alembic_version`, which the startup schema check reads. |
+| `platform_migrator` | Owns the `agent_platform` schema and every table in it, and holds `CREATE` on the database. It is the only role with DDL rights on the platform schema. Membership in `platform_service`, because every platform table forces row-level security on its owner too. |
+| `platform_app` | `CONNECT` on `agent_platform`, `SELECT`, `INSERT`, `UPDATE`, and `DELETE` on the schema's tables, sequence use, and only `SELECT` on `alembic_version`, which the startup schema check reads. Membership in `platform_service`, whose row-level security policies admit every row. |
 | `temporal` | Owns the `temporal` and `temporal_visibility` databases. Run the Temporal schema tool with `setup-schema` and `update-schema`, because the databases already exist. |
 | `langfuse` | Owns the `langfuse` database, where its migrations run. |
 | `litellm` | Owns the `litellm` database, where LiteLLM keeps its virtual keys, teams, budgets, and spend logs and runs its Prisma migrations at startup. |
 | `monitor` | Membership in `pg_monitor`, which reads every session in `pg_stat_activity`. It owns no database and connects only to `postgres`, where the [off-hours](../off-hours) check reads the activity view through the Data API. |
 
-The bootstrap revokes `PUBLIC` access on each of these databases, so a role connects only to its own database. It runs `CREATE EXTENSION pgaudit` in each database. It pre-creates `agent_platform.alembic_version` as the migrator, so the application role never gains write access to it when Alembic later finds and uses the table. The bootstrap expects a cluster on which the platform migrations have not run as another role. It requires PostgreSQL 15 or later.
+The bootstrap also creates the `NOLOGIN` group roles the platform migrations grant to and whose row-level security policies they define, because the migrator cannot create roles. `tenant_runtime` holds each tenant login role, `platform_service` every platform login, and `platform_readonly` a platform login that only reads. Each group holds `CONNECT` on `agent_platform`. It creates `tenant_admin`, the management plane's login, with `CREATEROLE`, `NOSUPERUSER`, membership in `platform_service`, and `tenant_runtime` and `rds_iam` granted `WITH ADMIN OPTION`, so the management plane creates each tenant's login role, grants it `rds_iam` and `tenant_runtime`, and maps it in `agent_platform.tenant_db_roles` with no superuser. `tenant_admin` has no secret, because membership in `rds_iam` limits it to IAM database authentication. Run the bootstrap again on a cluster that predates these roles before the next `inv db-migrate`.
+
+The bootstrap revokes `PUBLIC` access on each of these databases, so a role connects only to its own database. It runs `CREATE EXTENSION pgaudit` in each database. It pre-creates `agent_platform.alembic_version` as the migrator, so the application role never gains write access to it when Alembic later finds and uses the table. The bootstrap expects a cluster on which the platform migrations have not run as another role. It requires PostgreSQL 16 or later, because `tenant_admin` grants roles it holds `WITH ADMIN OPTION`.
 
 ## Restart after a change
 
@@ -95,12 +101,14 @@ Each service reads its secrets once, when its task starts. `restart_services` ma
 
 `restart_eks.external_secrets` restarts the EKS deployments that read a secret of another module, such as a tenant's repository intelligence token. Each entry is keyed by a name of 1 to 32 lowercase letters, digits, and underscores, starting with a letter, that names its rule, and holds the `secret_arn` and the `deployments`, each as `namespace/name`. For each entry, a `restart_eks_external` EventBridge rule starts the same automation on a `RotationSucceeded` event or an operator update of that secret, which runs the task with `restart` and the entry's deployments.
 
+`restart_eks.tenant_secrets` adds the rules `<name_prefix>-tenant-secret-rotated-eks` and `<name_prefix>-tenant-secret-updated-eks`, which match a `RotationSucceeded` event and an operator `PutSecretValue` that stages no pending version for any secret whose ARN starts with `<name_prefix>/tenants/`. Each runs the task with `restart <secret ARN>`, and the deployer maps the secret to its tenant and the deployments that read it, so a tenant needs no rule of its own. The two event shapes carry the ARN at different paths, `detail.additionalEventData.SecretId` and `detail.responseElements.arn`, and an input path that matches nothing is left out of the target input, so each shape has its own rule.
+
 ## Manual rotation runbook
 
 | Secret | Procedure |
 |---|---|
 | Database and cache credentials | `aws secretsmanager rotate-secret --secret-id <arn>`. The restart rule redeploys the consumers when the rotation succeeds. |
-| Generated secrets | Increment the secret's entry in `generated_secret_versions` and apply. Terraform writes a new value as an operator update, so the restart rule redeploys the consumers. Rotating `review_attestation_secret` makes earlier HMAC attestations fail verification, so keep the old value with the evidence it verified. Rotating the Langfuse project keys requires the same keys in the Langfuse project. Rotating `coordination_shared_secret` refuses every coordination call from a client that has not restarted, so every service that reads it belongs under that key in `restart_services`, which the `private-bedrock` root fills from the `container-services` module. |
+| Generated secrets | Increment the secret's entry in `generated_secret_versions` and apply. Terraform writes a new value as an operator update, so the restart rule redeploys the consumers. Rotating the Langfuse project keys requires the same keys in the Langfuse project. |
 | Tokens in `rotated_token_secrets` | `aws secretsmanager rotate-secret --secret-id <arn>`. The external restart rule restarts the deployments `restart_eks.external_secrets` lists for the secret when the rotation succeeds. |
 | External secrets | Issue the new token or webhook secret at GitHub, Jira, or Slack, then `aws secretsmanager put-secret-value`. Revoke the old one at the issuer after the consumers restart. |
 | Signing keys | Add the new public key to the trust root or identity, write the private key with `put-secret-value`, then revoke the old key. |

@@ -1,4 +1,4 @@
-"""Unit tests for the review verdict attestors (HMAC and SSHSIG-over-DSSE)."""
+"""Unit tests for the SSHSIG-over-DSSE review verdict attestor."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import pytest
 from rebar.attest.authorship import allowed_signers_from_keys
 from rebar.attest.sshsig import ssh_keygen_version
 from services.review.attestation import (
-    HmacAttestor,
     ReviewAttestationError,
     SshsigAttestor,
 )
@@ -32,19 +31,6 @@ def _keygen(tmp_path: Path, name: str = "id_ed25519") -> tuple[str, str]:
     )
     public_line = (tmp_path / f"{name}.pub").read_text(encoding="utf-8").strip()
     return str(key_path), public_line
-
-
-def test_hmac_attestor_signs_and_verifies():
-    attestor = HmacAttestor("secret")
-    payload = _payload()
-    attestation = attestor.sign(payload)
-    assert attestor.verify(attestation, payload) is True
-
-
-def test_hmac_attestor_rejects_a_tampered_payload():
-    attestor = HmacAttestor("secret")
-    attestation = attestor.sign(_payload("pass"))
-    assert attestor.verify(attestation, _payload("block")) is False
 
 
 @requires_ssh_keygen

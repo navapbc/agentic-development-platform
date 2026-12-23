@@ -10,9 +10,15 @@ variable "name_prefix" {
 }
 
 variable "kms_key_arn" {
-  description = "Customer-managed KMS key ARN that encrypts the image repositories. Empty creates one key per repository."
+  description = "Customer-managed KMS key ARN that encrypts the image repositories when create_repository_keys is false."
   type        = string
   default     = ""
+}
+
+variable "create_repository_keys" {
+  description = "Create one KMS key per image repository. False encrypts every repository with kms_key_arn."
+  type        = bool
+  default     = true
 }
 
 variable "tags" {
@@ -45,7 +51,7 @@ variable "internal_acm_certificate_arn" {
 }
 
 variable "internal_domain" {
-  description = "Private hosted zone that names each internal service, such as coordination.<internal_domain>."
+  description = "Private hosted zone that names each internal service, such as repo-intelligence.<internal_domain>."
   type        = string
   default     = "platform.internal"
 }
@@ -104,53 +110,32 @@ variable "repo_intelligence_image" {
   default     = ""
 }
 
-variable "environment" {
-  description = "ENVIRONMENT the platform settings report, which names the config/<environment> files the tasks read."
-  type        = string
-  default     = "aws"
-}
-
 variable "environment_config" {
-  description = "Config file name to YAML content, the operator's config/<environment> files, which the platform image writes under /tmp/platform-config at start. Holds no secret."
+  description = "Config file name to YAML content, the platform config files the operator writes into container_config_dir, which the platform image writes under /tmp/platform-config at start. Holds no secret and no tenant-only file."
   type        = map(string)
   default     = {}
 }
 
-variable "tenant_workspaces" {
-  description = "Tenants that receive their own workspace access point, rooted at /tenants/<tenant> on the workspace file system. The review worker, repository intelligence, and the index worker mount /tenants read-only, and the platform and repository intelligence environments carry the list as TENANTS."
-  type        = list(string)
-  default     = []
-
-  validation {
-    condition     = alltrue([for tenant in var.tenant_workspaces : can(regex("^[a-z][a-z0-9]{1,15}$", tenant))])
-    error_message = "A tenant name is 2 to 16 lowercase letters and digits, starting with a letter."
-  }
-}
-
 variable "tenant_config_bucket_arn" {
-  description = "Tenant config bucket, whose tenants/<tenant>/ prefixes repository intelligence, the index worker, and the review worker read for each tenant's repositories.yaml. Its name reaches them as TENANT_CONFIG_BUCKET. Empty grants no read and leaves TENANT_CONFIG_BUCKET unset."
+  description = "Tenant config bucket, whose tenants/<tenant>/ prefixes repository intelligence and the index worker read for each tenant's repositories.yaml. Its name reaches them as TENANT_CONFIG_BUCKET. Empty grants no read and leaves TENANT_CONFIG_BUCKET unset."
   type        = string
   default     = ""
+}
+
+variable "evidence_store" {
+  description = "Object Lock bucket the platform workers write audit events and evidence to, the days each object stays locked, and the KMS key that encrypts it when the bucket uses SSE-KMS. The tenant-admin management plane writes its tenant lifecycle audit events there, so the bucket policy must list its task role, the tenant_admin_role_arn output, as a writer. Null leaves the evidence object store off."
+  type = object({
+    bucket         = string
+    retention_days = number
+    kms_key_arn    = optional(string, "")
+  })
+  default = null
 }
 
 variable "tenant_config_kms_key_arn" {
-  description = "KMS key of the tenant config bucket, which repository intelligence, the index worker, and the review worker decrypt through S3. Empty grants no decrypt."
+  description = "KMS key of the tenant config bucket, which the tenant-admin management plane uses through S3 for the tenant registry. Each tenant's bundle is encrypted with the tenant's own key instead. Empty grants no use."
   type        = string
   default     = ""
-}
-
-variable "repo_intelligence_tokens" {
-  description = "Each tenant's repository intelligence token, keyed by tenant, with the secret ARN and the tenant KMS key that encrypts it. Repository intelligence receives the secret ARNs as the JSON map REPO_INTELLIGENCE_TOKEN_SECRET_ARNS and reads each tenant's current and previous token with its task role."
-  type = map(object({
-    secret_arn  = string
-    kms_key_arn = string
-  }))
-  default = {}
-
-  validation {
-    condition     = alltrue([for tenant in keys(var.repo_intelligence_tokens) : can(regex("^[a-z][a-z0-9]{1,15}$", tenant))])
-    error_message = "A tenant name is 2 to 16 lowercase letters and digits, starting with a letter."
-  }
 }
 
 variable "platform_settings" {
@@ -231,7 +216,7 @@ variable "database_migrator_secret_arn" {
 }
 
 variable "secret_arns" {
-  description = "Secret store secrets by key. coordination_shared_secret, review_signing_key, and review_attestation_secret are required."
+  description = "Secret store secrets by key, for the secrets the platform services read."
   type        = map(string)
   default     = {}
 }
@@ -243,10 +228,9 @@ variable "secret_kms_key_arn" {
 }
 
 variable "temporal" {
-  description = "Temporal client settings from the temporal-control-plane module: endpoint, namespace, server_name, ca_secret_arn (null when the frontend chains to a public root), ca_kms_key_arn, and client_security_group_id."
+  description = "Temporal client settings from the temporal-control-plane module: endpoint, server_name, ca_secret_arn (null when the frontend chains to a public root), ca_kms_key_arn, and client_security_group_id. Each client takes its namespace from its tenant, or the platform namespace without one."
   type = object({
     endpoint                 = string
-    namespace                = string
     server_name              = string
     ca_secret_arn            = optional(string)
     ca_kms_key_arn           = optional(string)
@@ -255,31 +239,11 @@ variable "temporal" {
   default = null
 }
 
-variable "bedrock_invoke_policy_arns" {
-  description = "Policies granting bedrock:InvokeModel, attached to the review worker task role only. A list, so the count is known before the policies exist."
-  type        = list(string)
-  default     = []
-}
-
-variable "evidence_bucket_arn" {
-  description = "Evidence store bucket the review worker writes to. Empty keeps evidence in Postgres only."
-  type        = string
-  default     = ""
-}
-
-variable "evidence_kms_key_arn" {
-  description = "KMS key of the evidence store bucket, when it uses SSE-KMS."
-  type        = string
-  default     = ""
-}
-
 variable "service_counts" {
   description = "Tasks inv platform-deploy runs per service."
   type        = map(number)
   default = {
     workflow-worker   = 1
-    review-worker     = 1
-    coordination      = 1
     repo-intelligence = 1
     repo-index-worker = 1
   }
@@ -331,6 +295,17 @@ variable "collector_exports_enabled" {
   description = "Export the collector's traces to X-Ray, its metrics to a Prometheus workspace the module creates, and its generation spans to Langfuse. False runs the collector with only the debug exporter, for a deployment that sends telemetry elsewhere."
   type        = bool
   default     = true
+}
+
+variable "collector_token_issuers" {
+  description = "OIDC issuer URLs whose tokens with audience telemetry the collector's OTLP receiver accepts, such as the EKS cluster's service account issuer. The collector refuses an export without such a token, fetches each issuer's discovery document and keys at startup, and sets the tenant of a tenant-<tenant> namespace's service account on its telemetry. A collector needs at least one."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for issuer in var.collector_token_issuers : can(regex("^https://[^\\s]+$", issuer))])
+    error_message = "Each collector_token_issuers entry is an https URL."
+  }
 }
 
 variable "xray_encryption_enabled" {
@@ -386,9 +361,9 @@ variable "langfuse_task_sizes" {
   type        = map(object({ cpu = number, memory = number }))
   nullable    = false
   default = {
-    clickhouse      = { cpu = 2048, memory = 8192 }
+    clickhouse      = { cpu = 1024, memory = 4096 }
     langfuse-web    = { cpu = 1024, memory = 2048 }
-    langfuse-worker = { cpu = 1024, memory = 2048 }
+    langfuse-worker = { cpu = 512, memory = 2048 }
   }
 }
 
@@ -419,4 +394,51 @@ variable "internal_operator_security_group_ids" {
   description = "Security groups, such as the jumphost task group, allowed to reach the internal load balancer on 443. The module adds the matching egress rule to each group."
   type        = list(string)
   default     = []
+}
+
+variable "image_push_principal_arns" {
+  description = "IAM principal ARNs that alone may push to the platform image repositories. Null writes no repository policy."
+  type        = list(string)
+  default     = null
+}
+
+variable "tenant_admin" {
+  description = <<-EOT
+    The tenant-admin management plane, which onboards, updates, disables, enables, removes, and purges tenants. Null creates neither the service nor the tenant broker's internal load balancer.
+    - boundary_policy_arn: the tenant permissions boundary, which every role the management plane creates must carry.
+    - role_policy_arns: shared policies the management plane attaches to a tenant role, by its tenant-role class, and the only policies it may attach.
+    - cluster_name and cluster_arn: the EKS cluster its Pod Identity associations bind.
+    - database_resource_id: the Aurora cluster resource ID its tenant_admin login connects to through IAM.
+    - web_identity_audiences: the audiences of the AWS outbound web identity tokens it may request.
+    - deployer: the eks-deployer task family it runs at its latest revision, with the roles it passes to ECS and the log group it reads.
+    - broker_target_security_group_ids: the groups of the EKS pods behind the tenant broker's load balancer, which admit it on the broker port.
+    - mcp_gateway_domain and github_oidc_provider_arn: what a tenant record is validated against.
+    - ticket_bucket_arn and ticket_kms_key_arn: the platform ticket bucket, whose tenants/ folders it lists and deletes without reading an object, and the bucket's key.
+    - secret_readers: the platform role ARNs that read a tenant secret, by secret key such as github_webhook_secret. Each tenant secret's resource policy denies every principal without a tenant tag other than the readers of its key. The module adds its own tenant-admin and repo-intelligence task roles.
+  EOT
+  type = object({
+    boundary_policy_arn    = string
+    role_policy_arns       = optional(map(list(string)), {})
+    cluster_name           = string
+    cluster_arn            = string
+    database_resource_id   = string
+    web_identity_audiences = optional(list(string), ["temporal", "tenant-broker", "slack-posting-service"])
+    deployer = object({
+      cluster            = string
+      family             = string
+      container          = string
+      security_groups    = list(string)
+      task_subnets       = list(string)
+      log_group          = string
+      execution_role_arn = string
+      task_role_arn      = string
+    })
+    broker_target_security_group_ids = list(string)
+    mcp_gateway_domain               = optional(string, "")
+    github_oidc_provider_arn         = optional(string, "")
+    ticket_bucket_arn                = optional(string, "")
+    ticket_kms_key_arn               = optional(string, "")
+    secret_readers                   = optional(map(list(string)), {})
+  })
+  default = null
 }

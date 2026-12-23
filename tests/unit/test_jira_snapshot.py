@@ -18,11 +18,11 @@ from tests.support import hermetic_settings
 def _allowlist_from_config(monkeypatch):
     monkeypatch.setattr(
         "services.integration.jira.snapshot.allowed_projects",
-        lambda settings=None: {"AGENTDEV"},
+        lambda: {"AGENTDEV"},
     )
     monkeypatch.setattr(
         "services.integration.jira.snapshot.acceptance_field",
-        lambda settings=None: "",
+        lambda: "",
     )
 
 
@@ -193,3 +193,44 @@ async def test_capture_rejects_non_allowlisted_project():
             issue, execution_id="exec-1", jira_source=DATACENTER, settings=_settings(), store=store
         )
     assert store.by_execution == {}
+
+
+class _NoRows:
+    def first(self):
+        return None
+
+
+class _CapturingEngine:
+    def __init__(self) -> None:
+        self.params: list[dict] = []
+
+    def begin(self):
+        engine = self
+
+        class _Connection:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+            async def execute(self, statement):
+                engine.params.append(dict(statement.compile().params))
+                return _NoRows()
+
+        return _Connection()
+
+
+async def test_the_postgres_store_writes_the_snapshot_and_its_audit_for_the_process_tenant(
+    monkeypatch,
+):
+    from services.integration.jira.snapshot import PostgresTaskSnapshotStore, SnapshotCandidate
+
+    monkeypatch.setenv("TENANT", "adp")
+    engine = _CapturingEngine()
+    candidate = SnapshotCandidate("exec-1", "AGENTDEV-1", "AGENTDEV", "datacenter", "h", {})
+
+    await PostgresTaskSnapshotStore(engine).persist(candidate)  # pyright: ignore[reportArgumentType]
+
+    _, snapshot, audit = engine.params
+    assert (snapshot["tenant"], audit["tenant"]) == ("adp", "adp")

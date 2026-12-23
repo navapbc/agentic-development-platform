@@ -44,20 +44,29 @@ async def _run_once(apply: bool) -> int:
 
 
 async def install_schedule(client: Any = None) -> int:
-    """Register the reap schedule of this process's tenant and remove the untenanted one."""
+    """Register the reap schedule of this process's tenant and remove the untenanted one.
+
+    The schedule installs paused while the platform administrators have disabled the tenant.
+    """
     from services import temporal_client
     from services.orchestration.task_queues import run_task_queue, tenant_schedule_id
     from services.orchestration.temporal_workflows.reap import ReapInput, ReapWorkflow
+    from services.orchestration.tenant_jobs import PostgresTenantPauses, tenant_disabled_reason
     from temporalio.client import (
         Schedule,
         ScheduleActionStartWorkflow,
         ScheduleIntervalSpec,
         SchedulePolicy,
         ScheduleSpec,
+        ScheduleState,
     )
     from temporalio.service import RPCError, RPCStatusCode
 
     settings = get_settings()
+    disabled = bool(settings.tenant) and (
+        await PostgresTenantPauses().disabled(settings.tenant) is not None
+    )
+    blocker = tenant_disabled_reason(settings.tenant) if disabled else ""
     if client is None:
         client = await temporal_client.connect(settings.temporal_host, settings)
     schedule_id = tenant_schedule_id(settings.reap_schedule_id, settings)
@@ -80,6 +89,7 @@ async def install_schedule(client: Any = None) -> int:
         policy=SchedulePolicy(
             catchup_window=timedelta(minutes=settings.reap_schedule_interval_minutes)
         ),
+        state=ScheduleState(paused=disabled, note=f"paused because {blocker}" if disabled else ""),
     )
     handle = client.get_schedule_handle(schedule_id)
     try:

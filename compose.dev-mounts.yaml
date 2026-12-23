@@ -1,0 +1,12 @@
+# Runs the workflow worker from the working tree. inv applies this overlay only when
+# COMPOSE_DEV_MOUNTS is true. The worker imports passed-through modules once at start and
+# re-reads workflow modules on each task, so an edit while workflows run can mix the two.
+services:
+  workflow-worker:
+    volumes:
+      - ./services:/app/services
+      - ./adapters:/app/adapters
+      - ./schemas:/app/schemas
+      - ./database:/app/database
+      - ./scripts:/app/scripts
+      - ./observability:/app/observability

@@ -106,6 +106,7 @@ class RemoteConversationDriver:
             caching_prompt=True,
             reasoning_effort="none",
             litellm_extra_body=extra_body,
+            extra_headers=_coding_headers(metadata) or None,
         )
         agent = get_default_agent(llm=llm, cli_mode=True)
         suffix = _coding_agent_directive()
@@ -177,6 +178,14 @@ class RemoteConversationDriver:
                 summary=summary,
             )
         except Exception as exc:
+            from services.orchestration.model_path import (
+                classify_exception,
+                model_unavailable_error,
+            )
+
+            hop = classify_exception(exc, gateway_url=self._litellm_base_url)
+            if hop is not None:
+                raise model_unavailable_error(hop, f"{type(exc).__name__}: {exc}") from exc
             return ImplementationOutcome(
                 status=FAILED,
                 terminal_reason=ERROR,
@@ -219,6 +228,13 @@ def _coding_agent_version() -> str:
         return PROMPTS["coding-agent"].version
     except Exception:  # noqa: BLE001 - a version lookup must not break the coding step
         return ""
+
+
+def _coding_headers(metadata: dict[str, str] | None) -> dict[str, str]:
+    """Name the execution as the LiteLLM session, which outranks the session the agent's own
+    client headers name, so the coding generations group with the rest of the run in Langfuse."""
+    execution_id = (metadata or {}).get("execution_id")
+    return {"x-litellm-session-id": execution_id} if execution_id else {}
 
 
 def _coding_extra_body(metadata: dict[str, str] | None) -> dict[str, object]:

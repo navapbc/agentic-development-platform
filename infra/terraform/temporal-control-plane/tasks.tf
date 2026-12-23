@@ -18,6 +18,7 @@ locals {
   }
   after_volume_permissions = [{ containerName = "volume-permissions", condition = "SUCCESS" }]
   endpoint                 = local.deploy ? "${aws_lb.frontend[0].dns_name}:${local.frontend_port}" : ""
+  internal_endpoint        = local.deploy ? "${aws_lb.frontend[0].dns_name}:${local.internal_frontend_port}" : ""
 
   # With an ACM frontend the server's own frontend listener, behind the NLB, presents the
   # internode certificate, so the server's internal frontend client verifies that name.
@@ -36,10 +37,6 @@ locals {
 
   fips_environment = var.fips_140_mode ? [{ name = "GODEBUG", value = "fips140=on" }] : []
 
-  client_secrets = local.client_ca ? [
-    { name = "TEMPORAL_TLS_CA_PEM", valueFrom = try(aws_secretsmanager_secret.tls["ca"].arn, "") },
-  ] : []
-
   database_secrets = [
     { name = "POSTGRES_USER", valueFrom = "${var.database_secret_arn}:username::" },
     { name = "POSTGRES_PWD", valueFrom = "${var.database_secret_arn}:password::" },
@@ -57,7 +54,18 @@ locals {
     ] : [],
   )
 
-  server_environment = concat(local.fips_environment, [
+  token_review_environment = var.token_review.cluster_name == "" ? [] : [
+    { name = "AGENTIC_AUTH_EKS_CLUSTER", value = var.token_review.cluster_name },
+    { name = "AGENTIC_AUTH_EKS_ENDPOINT", value = var.token_review.endpoint },
+    { name = "AGENTIC_AUTH_EKS_CA_DATA", value = var.token_review.certificate_authority_data },
+  ]
+
+  web_identity_environment = var.web_identity_issuer == "" ? [] : [
+    { name = "AGENTIC_AUTH_WEB_IDENTITY_ISSUER", value = var.web_identity_issuer },
+    { name = "AGENTIC_AUTH_PLATFORM_ROLE_ARNS", value = join(",", var.platform_role_arns) },
+  ]
+
+  server_environment = concat(local.fips_environment, local.token_review_environment, local.web_identity_environment, [
     { name = "DB", value = "postgres12" },
     { name = "DB_PORT", value = tostring(var.database_port) },
     { name = "POSTGRES_SEEDS", value = var.database_host },
@@ -83,18 +91,37 @@ locals {
     { name = "SQL_TLS_CA_FILE", value = "/etc/ssl/rds-global-bundle.pem" },
     { name = "DBNAME", value = "temporal" },
     { name = "VISIBILITY_DBNAME", value = "temporal_visibility" },
-    { name = "TEMPORAL_ADDRESS", value = local.endpoint },
-    { name = "TEMPORAL_TLS_SERVER_NAME", value = var.frontend_server_name },
-    { name = "DEFAULT_NAMESPACE", value = var.namespace },
-    { name = "DEFAULT_NAMESPACE_RETENTION", value = var.namespace_retention },
+    { name = "TEMPORAL_ADDRESS", value = local.internal_endpoint },
+    { name = "TEMPORAL_TLS_SERVER_NAME", value = var.internode_server_name },
+    { name = "PLATFORM_NAMESPACE", value = var.namespace },
+    { name = "PLATFORM_NAMESPACE_RETENTION", value = var.namespace_retention },
     { name = "TMPDIR", value = "/tmp" },
   ])
 
+  ui_secrets = [
+    { name = "TEMPORAL_TLS_CA_PEM", valueFrom = try(aws_secretsmanager_secret.tls["ca"].arn, "") },
+    { name = "TEMPORAL_TLS_CLIENT_CERT_PEM", valueFrom = "${try(aws_secretsmanager_secret.tls["internode"].arn, "")}:certificate::" },
+    { name = "TEMPORAL_TLS_CLIENT_KEY_PEM", valueFrom = "${try(aws_secretsmanager_secret.tls["internode"].arn, "")}:private_key::" },
+    { name = "TEMPORAL_UI_TLS_CERT_PEM", valueFrom = "${try(aws_secretsmanager_secret.tls["ui"].arn, "")}:certificate::" },
+    { name = "TEMPORAL_UI_TLS_KEY_PEM", valueFrom = "${try(aws_secretsmanager_secret.tls["ui"].arn, "")}:private_key::" },
+  ]
+
+  admin_tools_secrets = [
+    { name = "SQL_USER", valueFrom = "${var.database_secret_arn}:username::" },
+    { name = "SQL_PASSWORD", valueFrom = "${var.database_secret_arn}:password::" },
+    { name = "TEMPORAL_TLS_CA_PEM", valueFrom = try(aws_secretsmanager_secret.tls["ca"].arn, "") },
+    { name = "TEMPORAL_TLS_CLIENT_CERT_PEM", valueFrom = "${try(aws_secretsmanager_secret.tls["internode"].arn, "")}:certificate::" },
+    { name = "TEMPORAL_TLS_CLIENT_KEY_PEM", valueFrom = "${try(aws_secretsmanager_secret.tls["internode"].arn, "")}:private_key::" },
+  ]
+
+  # The UI calls the internal frontend with the internode certificate, as the admin-tools task
+  # does, because the public frontend admits no operator identity.
   ui_environment = concat(local.fips_environment, [
-    { name = "TEMPORAL_ADDRESS", value = local.endpoint },
-    { name = "TEMPORAL_TLS_SERVER_NAME", value = var.frontend_server_name },
+    { name = "TEMPORAL_ADDRESS", value = local.internal_endpoint },
+    { name = "TEMPORAL_TLS_SERVER_NAME", value = var.internode_server_name },
     { name = "TEMPORAL_TLS_ENABLE_HOST_VERIFICATION", value = "true" },
     { name = "TEMPORAL_UI_PORT", value = tostring(local.ui_port) },
+    { name = "TEMPORAL_UI_SERVER_NAME", value = var.ui_server_name },
     { name = "TEMPORAL_UI_RUNTIME_DIR", value = "/tmp/ui" },
     { name = "TEMPORAL_DEFAULT_NAMESPACE", value = var.namespace },
   ])
@@ -145,12 +172,13 @@ resource "aws_ecs_task_definition" "server" {
       readonlyRootFilesystem = true
       portMappings = [
         { containerPort = local.frontend_port, protocol = "tcp" },
+        { containerPort = local.internal_frontend_port, protocol = "tcp" },
       ]
       environment = local.server_environment
       secrets     = concat(local.database_secrets, local.server_tls_secrets)
       mountPoints = [{ sourceVolume = local.runtime_volume, containerPath = "/tmp" }]
       healthCheck = {
-        command     = ["CMD", "/usr/local/bin/healthprobe", "https://127.0.0.1:7243/api/v1/namespaces/temporal-system"]
+        command     = ["CMD", "/usr/local/bin/healthprobe", "https://127.0.0.1:7243/api/v1/system-info"]
         interval    = 15
         timeout     = 10
         retries     = 10
@@ -196,19 +224,20 @@ resource "aws_ecs_task_definition" "admin_tools" {
       essential              = true
       readonlyRootFilesystem = true
       environment            = local.admin_tools_environment
-      secrets = concat(
-        [
-          { name = "SQL_USER", valueFrom = "${var.database_secret_arn}:username::" },
-          { name = "SQL_PASSWORD", valueFrom = "${var.database_secret_arn}:password::" },
-        ],
-        local.client_secrets,
-      )
-      mountPoints      = [{ sourceVolume = local.runtime_volume, containerPath = "/tmp" }]
-      logConfiguration = local.log_settings["admin_tools"]
+      secrets                = local.admin_tools_secrets
+      mountPoints            = [{ sourceVolume = local.runtime_volume, containerPath = "/tmp" }]
+      logConfiguration       = local.log_settings["admin_tools"]
     },
   ])
 
   tags = var.tags
+}
+
+locals {
+  server_load_balancers = local.deploy ? [
+    { target_group_arn = aws_lb_target_group.frontend[0].arn, container_name = "server", container_port = local.frontend_port },
+    { target_group_arn = aws_lb_target_group.internal_frontend[0].arn, container_name = "server", container_port = local.internal_frontend_port },
+  ] : []
 }
 
 resource "aws_ecs_service" "server" {
@@ -232,10 +261,13 @@ resource "aws_ecs_service" "server" {
     security_groups = [aws_security_group.server[0].id]
   }
 
-  load_balancer {
-    target_group_arn = aws_lb_target_group.frontend[0].arn
-    container_name   = "server"
-    container_port   = local.frontend_port
+  dynamic "load_balancer" {
+    for_each = local.server_load_balancers
+    content {
+      target_group_arn = load_balancer.value.target_group_arn
+      container_name   = load_balancer.value.container_name
+      container_port   = load_balancer.value.container_port
+    }
   }
 
   deployment_circuit_breaker {
@@ -246,10 +278,12 @@ resource "aws_ecs_service" "server" {
   tags = var.tags
 
   # inv temporal-deploy applies the schema before it moves the service to a new task
-  # definition and sets the task count, and the off-hours schedule scales the count.
+  # definition and sets the task count, and the off-hours schedule scales the count. The load
+  # balancers name container ports of the task definition, so the deploy sets them in the same
+  # update.
   lifecycle {
-    ignore_changes = [desired_count, task_definition]
+    ignore_changes = [desired_count, task_definition, load_balancer]
   }
 
-  depends_on = [aws_lb_listener.frontend]
+  depends_on = [aws_lb_listener.frontend, aws_lb_listener.internal_frontend]
 }

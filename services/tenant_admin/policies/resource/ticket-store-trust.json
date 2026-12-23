@@ -1,0 +1,11 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {"AWS": "arn:${partition}:iam::${account_id}:root"},
+      "Action": ["sts:AssumeRole", "sts:TagSession"],
+      "Condition": {"ArnEquals": {"aws:PrincipalArn": "${tenant_worker_role_arn}"}}
+    }
+  ]
+}

@@ -9,6 +9,11 @@ locals {
   # The redaction, memory, and batch processors are the ones the local collector runs.
   local_collector_config = yamldecode(file("${path.module}/../../../observability/otel/otel-collector-config.yaml"))
 
+  # A verified service account of tenant-<tenant>, tenant-<tenant>-review, or
+  # tenant-<tenant>-sandbox names the tenant. Any other caller's telemetry carries no tenant
+  # resource attribute.
+  collector_tenant_name = "[a-z][a-z0-9]{1,15}"
+
   # The direct Langfuse exporter in observability/telemetry.py keeps the spans with a gen_ai.
   # attribute. OTTL cannot match an attribute key by prefix, so this drops the spans that carry
   # none of the gen_ai attributes the platform and pydantic-ai set.
@@ -25,6 +30,10 @@ locals {
     remote_write_endpoint = "${try(aws_prometheus_workspace.telemetry[0].prometheus_endpoint, "")}api/v1/remote_write"
     langfuse_endpoint     = "https://langfuse.${var.internal_domain}/api/public/otel"
     genai_drop_condition  = local.genai_drop_condition
+    token_issuers         = var.collector_token_issuers
+    token_audience        = local.telemetry_audience
+    tenant_subject        = "^system:serviceaccount:tenant-(${local.collector_tenant_name})(-review|-sandbox)?:[a-z0-9-]+$"
+    tenant_name           = "^${local.collector_tenant_name}$"
     shared_processors = yamlencode({
       memory_limiter      = local.local_collector_config.processors.memory_limiter
       batch               = local.local_collector_config.processors.batch
@@ -87,7 +96,26 @@ resource "terraform_data" "collector_guard" {
       condition     = var.tls_sidecar_image != "" && var.platform_ca_pem != ""
       error_message = "The collector needs tls_sidecar_image, which issues its certificate, and platform_ca_pem."
     }
+    precondition {
+      condition     = length(var.collector_token_issuers) > 0
+      error_message = "The collector admits only exports that carry a telemetry token, so it needs collector_token_issuers, such as the EKS cluster's service account issuer."
+    }
   }
+}
+
+# The collector fetches each token issuer's discovery document and signing keys from its public
+# host, such as oidc.eks.<region>.amazonaws.com and the account's outbound web identity issuer,
+# which no VPC endpoint serves. The request leaves through the VPC's egress path, or the
+# organization's proxy, and DNS Firewall limits the names the task resolves.
+resource "aws_vpc_security_group_egress_rule" "collector_to_token_issuers" {
+  count = local.collector_enabled ? 1 : 0
+
+  security_group_id = aws_security_group.workload["otel-collector"].id
+  description       = "HTTPS to the discovery documents and keys of the token issuers through the VPC egress path"
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+  cidr_ipv4         = "0.0.0.0/0"
 }
 
 resource "aws_kms_key" "telemetry" {
@@ -144,8 +172,8 @@ resource "aws_ecs_task_definition" "collector" {
   family                   = "${var.name_prefix}-${each.key}"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
-  cpu                      = 512
-  memory                   = 1024
+  cpu                      = 256
+  memory                   = 512
   execution_role_arn       = aws_iam_role.workload_execution[each.key].arn
   task_role_arn            = aws_iam_role.workload_task[each.key].arn
 
@@ -176,11 +204,14 @@ resource "aws_ecs_task_definition" "collector" {
       essential              = true
       readonlyRootFilesystem = true
       command                = ["--config=env:COLLECTOR_CONFIG"]
-      environment = [
-        { name = "COLLECTOR_CONFIG", value = local.collector_config },
-        { name = "PLATFORM_CA_PEM", value = var.platform_ca_pem },
-        { name = "AWS_REGION", value = local.region },
-      ]
+      environment = concat(
+        [
+          { name = "COLLECTOR_CONFIG", value = local.collector_config },
+          { name = "PLATFORM_CA_PEM", value = var.platform_ca_pem },
+          { name = "AWS_REGION", value = local.region },
+        ],
+        [for name, value in local.proxy_environment : { name = name, value = value }],
+      )
       secrets          = local.workload_secrets[each.key]
       mountPoints      = [{ sourceVolume = "collector-tls", containerPath = "/collector-tls", readOnly = true }]
       portMappings     = [{ containerPort = local.collector_port, protocol = "tcp" }]

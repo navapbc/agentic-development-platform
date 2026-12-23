@@ -1,7 +1,3 @@
-data "aws_elb_service_account" "this" {
-  count = local.deploy ? 1 : 0
-}
-
 locals {
   lb_log_bucket = "${var.name_prefix}-temporal-lb-logs-${local.account_id}"
   lb_log_arn    = "arn:${local.partition}:s3:::${local.lb_log_bucket}"
@@ -16,13 +12,6 @@ locals {
         Action    = "s3:*"
         Resource  = [local.lb_log_arn, "${local.lb_log_arn}/*"]
         Condition = { Bool = { "aws:SecureTransport" = "false" } }
-      },
-      {
-        Sid       = "AllowAlbLogDelivery"
-        Effect    = "Allow"
-        Principal = { AWS = try(data.aws_elb_service_account.this[0].arn, "") }
-        Action    = "s3:PutObject"
-        Resource  = "${local.lb_log_arn}/ui/AWSLogs/${local.account_id}/*"
       },
       {
         Sid       = "AllowNlbLogDelivery"

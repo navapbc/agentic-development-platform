@@ -1,10 +1,10 @@
 #!/bin/sh
-# Install one third-party Go command at /out/$NAME from its upstream release or built from its tag.
+# Install one third-party Go command at /out/$NAME from its upstream release or built from source.
 #
 # MODE release downloads RELEASE_URL, verifies it against the SHA256 for TARGETARCH, and takes
-# RELEASE_MEMBER from it when the release is a tar.gz or a zip. MODE source clones REPOSITORY at VERSION,
-# raises each module in the comma-separated GO_GET to its fixed version, and builds PACKAGE with
-# the image's Go toolchain. {version}, {v} (VERSION without its leading v), and {arch} expand in
+# RELEASE_MEMBER from it when the release is a tar.gz or a zip. MODE source checks out REPOSITORY at
+# VERSION, a tag or the Go pseudo-version of a commit, and builds PACKAGE with the image's Go
+# toolchain against the module versions upstream's go.mod requires. {version}, {v} (VERSION without its leading v), and {arch} expand in
 # RELEASE_URL, RELEASE_MEMBER, and LDFLAGS. {release_arch} expands to the name ARCH_NAMES, such as
 # "amd64=64bit,arm64=ARM64", gives TARGETARCH, for a project that names its assets its own way.
 set -eu
@@ -41,13 +41,20 @@ release)
     fi
     ;;
 source)
-    git clone --quiet --depth 1 --branch "${VERSION}" "${REPOSITORY:?}" /src
+    case "${VERSION}" in
+    v*-*[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-*)
+        commit="${VERSION##*-}"
+        git clone --quiet --filter=blob:none --no-checkout "${REPOSITORY:?}" /src
+        git -C /src checkout --quiet "${commit}"
+        case "$(git -C /src rev-parse HEAD)" in
+        "${commit}"*) ;;
+        *) echo "go-component: ${VERSION} names no commit of ${REPOSITORY}" >&2; exit 1 ;;
+        esac
+        ;;
+    *) git clone --quiet --depth 1 --branch "${VERSION}" "${REPOSITORY:?}" /src ;;
+    esac
     cd "/src/${MODULE_DIR:-.}"
-    if [ -n "${GO_GET:-}" ]; then
-        # shellcheck disable=SC2046
-        GOWORK=off GOFLAGS=-mod=mod go get $(printf '%s' "${GO_GET}" | tr , ' ')
-    fi
-    GOWORK=off GOFLAGS=-mod=mod go build -trimpath -ldflags="-s -w $(expand "${LDFLAGS:-}")" \
+    GOWORK=off go build -trimpath -ldflags="-s -w $(expand "${LDFLAGS:-}")" \
         -o "/out/${NAME}" "${PACKAGE:?}"
     ;;
 *)

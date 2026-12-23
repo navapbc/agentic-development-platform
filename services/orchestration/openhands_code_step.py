@@ -18,7 +18,7 @@ from scripts.config import Settings, get_settings
 from services.orchestration.bounded_task_pipeline import CodeResult
 from services.orchestration.materialization import MaterializedWorkspace
 
-_DEFAULT_LITELLM_URL = "http://host.docker.internal:4000"
+_DEFAULT_LITELLM_URL = "https://litellm.agentic-dev-platform.svc.cluster.local:4443"
 
 
 @dataclass
@@ -56,7 +56,7 @@ def build_openhands_code_step(
     context: str = "",
     in_cluster: bool = False,
 ) -> OpenHandsCodeStep:
-    from services.integration.litellm_admin import ensure_run_model_key
+    from services.integration import model_keys
 
     resolved = settings or get_settings()
     llm_url = litellm_base_url or _DEFAULT_LITELLM_URL
@@ -67,7 +67,7 @@ def build_openhands_code_step(
         )
 
     async def driver_for_run(execution_id: str) -> ConversationDriver:
-        return driver_with_key(await ensure_run_model_key(execution_id, settings=resolved))
+        return driver_with_key(await model_keys.run_key(execution_id))
 
     provisioner = PortForwardSandboxProvisioner(
         KubernetesSandboxProvisioner(

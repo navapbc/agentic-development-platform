@@ -1,8 +1,11 @@
 """LiteLLM admin API client and the per-run virtual keys that sandbox and gate pods present.
 
 A pod that makes model calls receives a virtual key scoped to its run, owned by the tenant's
-LiteLLM team, capped at the run budget, and expiring after the access TTL. The master key stays
-in the worker, which keeps using it for its own planning, review, and classification calls.
+LiteLLM team, capped at the run budget, and expiring after the access TTL. The tenant broker issues
+those keys with issue_run_key, and each tenant's service key with issue_tenant_service_key, and
+derives both from MODEL_KEY_DERIVATION_SECRET, so a master key rotation changes no key. A key the
+broker issues reaches the model routes only. revoke_run_model_key deletes a run key derived from the
+master key.
 """
 
 from __future__ import annotations
@@ -11,10 +14,9 @@ import asyncio
 import hashlib
 import hmac
 import logging
-import time
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any, cast
 
 import httpx
 from observability.gateway import tenant_tag
@@ -26,11 +28,6 @@ MODEL_BUDGET_REASONS = frozenset({RUN_MODEL_BUDGET_EXCEEDED, TENANT_MODEL_BUDGET
 _TIMEOUT_SECONDS = 15.0
 _RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
 _ATTEMPTS = 3
-_TEAM_CACHE_SECONDS = 300.0
-# The proxy writes spend to its database in batches, every 10 seconds by default
-# (general_settings.proxy_batch_write_at), so a refusal can precede the spend that caused it.
-_SPEND_SETTLE_INTERVAL_SECONDS = 5.0
-_SPEND_SETTLE_SECONDS = 20.0
 # Refusal message prefixes from litellm/proxy/auth/auth_checks.py and
 # litellm/proxy/spend_tracking/budget_reservation.py in LiteLLM 1.109.1. Budget scopes the
 # platform does not configure, such as TeamMember= or User=, are left unclassified.
@@ -42,7 +39,13 @@ _REFUSAL_REASONS = (
 )
 _RUN_KEY_PREFIX = "sk-run-"
 _RUN_KEY_CONTEXT = "litellm-run-key:"
+_SERVICE_KEY_PREFIX = "sk-tenant-"
+_SERVICE_KEY_CONTEXT = "litellm-tenant-service-key:"
+LLM_API_ROUTES = ("llm_api_routes",)
+DERIVATION_KEY_SETTING = "MODEL_KEY_DERIVATION_SECRET"
 _REDACTED = "<redacted>"
+_MISSING = object()
+_FAILED_REQUEST = "failure"
 
 log = logging.getLogger("litellm_admin")
 
@@ -132,12 +135,32 @@ class LiteLLMAdminClient:
         missing_ok: bool = False,
         secrets: tuple[str, ...] = (),
     ) -> dict[str, Any] | None:
+        payload = await self._send(
+            method, path, json=json, params=params, missing_ok=missing_ok, secrets=secrets
+        )
+        if payload is _MISSING:
+            return None
+        return payload if isinstance(payload, dict) else {}
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        json: Mapping[str, Any] | None = None,
+        params: Mapping[str, str] | None = None,
+        missing_ok: bool = False,
+        secrets: tuple[str, ...] = (),
+    ) -> Any:
+        from scripts.config import litellm_verify
+
         headers = {"Authorization": f"Bearer {self._master_key}"}
         async with httpx.AsyncClient(
             base_url=self.base_url,
             timeout=self._timeout,
             transport=self._transport,
             headers=headers,
+            verify=litellm_verify(),
         ) as client:
             attempt = 0
             while True:
@@ -157,15 +180,14 @@ class LiteLLMAdminClient:
                     await self._sleep(_retry_delay(response, attempt))
                     continue
                 if response.status_code == httpx.codes.NOT_FOUND and missing_ok:
-                    return None
+                    return _MISSING
                 if response.is_error:
                     detail = _redact(response.text[:500], (self._master_key, *secrets))
                     raise LiteLLMAdminError(
                         f"LiteLLM answered {response.status_code} to {method} {path} ({detail})",
                         response.status_code,
                     )
-                payload = response.json() if response.content else {}
-                return payload if isinstance(payload, dict) else {}
+                return response.json() if response.content else {}
 
     async def key_info(self, key: str) -> dict[str, Any] | None:
         """Return the key's record, or None when no live key has this value.
@@ -186,33 +208,64 @@ class LiteLLMAdminClient:
         key: str,
         alias: str,
         team_id: str,
-        max_budget: float,
-        duration: str,
+        max_budget: float | None,
+        duration: str | None,
         metadata: Mapping[str, Any],
+        allowed_routes: Sequence[str] = (),
+        spend: float = 0.0,
     ) -> None:
-        await self._request(
-            "POST",
-            "/key/generate",
-            json={
-                "key": key,
-                "key_alias": alias,
-                "team_id": team_id,
-                "max_budget": max_budget,
-                "duration": duration,
-                "metadata": dict(metadata),
-            },
-            secrets=(key,),
-        )
+        body: dict[str, Any] = {
+            "key": key,
+            "key_alias": alias,
+            "team_id": team_id,
+            "max_budget": max_budget,
+            "duration": duration,
+            "metadata": dict(metadata),
+        }
+        if allowed_routes:
+            body["allowed_routes"] = list(allowed_routes)
+        if spend:
+            body["spend"] = spend
+        await self._request("POST", "/key/generate", json=body, secrets=(key,))
 
-    async def update_key(self, *, key: str, duration: str) -> None:
-        await self._request(
-            "POST", "/key/update", json={"key": key, "duration": duration}, secrets=(key,)
-        )
+    async def update_key(self, *, key: str, duration: str, max_budget: float | None = None) -> None:
+        body: dict[str, Any] = {"key": key, "duration": duration}
+        if max_budget is not None:
+            body["max_budget"] = max_budget
+        await self._request("POST", "/key/update", json=body, secrets=(key,))
 
     async def delete_key(self, key: str) -> bool:
         """Delete the key and return whether it existed."""
         data = await self._request(
             "POST", "/key/delete", json={"keys": [key]}, missing_ok=True, secrets=(key,)
+        )
+        return data is not None
+
+    async def spend_logs(self, key: str) -> list[dict[str, Any]]:
+        """Return the spend log rows of the key, one per model request it made.
+
+        The proxy stores each row under the key's SHA-256 hash, which the request names, so the
+        key itself never reaches the proxy access log.
+        """
+        token = hashlib.sha256(key.encode()).hexdigest()
+        rows = await self._send("GET", "/spend/logs", params={"api_key": token})
+        return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
+
+    async def key_by_alias(self, alias: str) -> dict[str, Any] | None:
+        """Return the record of the key that holds the alias, or None. The record holds the
+        key's hash, never its value."""
+        data = await self._request(
+            "GET", "/key/list", params={"key_alias": alias, "return_full_object": "true"}
+        )
+        for record in (data or {}).get("keys") or []:
+            if isinstance(record, dict) and record.get("key_alias") == alias:
+                return record
+        return None
+
+    async def delete_key_alias(self, alias: str) -> bool:
+        """Delete the key that holds the alias and return whether one existed."""
+        data = await self._request(
+            "POST", "/key/delete", json={"key_aliases": [alias]}, missing_ok=True
         )
         return data is not None
 
@@ -235,6 +288,13 @@ class LiteLLMAdminClient:
     async def update_team(self, team_id: str, changes: dict[str, Any]) -> None:
         await self._request("POST", "/team/update", json={"team_id": team_id, **changes})
 
+    async def delete_team(self, team_id: str) -> bool:
+        """Delete the team and return whether it existed."""
+        if await self.team_info(team_id) is None:
+            return False
+        await self._request("POST", "/team/delete", json={"team_ids": [team_id]}, missing_ok=True)
+        return True
+
 
 def _retry_delay(response: httpx.Response, attempt: int) -> float:
     retry_after = response.headers.get("Retry-After", "")
@@ -248,20 +308,31 @@ def _redact(text: str, secrets: tuple[str, ...]) -> str:
     return text
 
 
-def derive_run_model_key(master_key: str, execution_id: str) -> str:
-    """Derive the run's virtual key from the master key and the execution id.
+def derive_run_model_key(secret: str, execution_id: str) -> str:
+    """Derive the run's virtual key from a secret and the execution id.
 
     The value is recomputed wherever it is needed rather than stored or passed between
     activities, so it never enters Temporal history, and any activity of the run can rebuild
     it, including the one that deletes it when the run ends.
     """
     message = f"{_RUN_KEY_CONTEXT}{execution_id}".encode()
-    digest = hmac.new(master_key.encode(), message, hashlib.sha256).hexdigest()
+    digest = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
     return f"{_RUN_KEY_PREFIX}{digest}"
+
+
+def derive_tenant_service_key(secret: str, tenant: str) -> str:
+    """Derive the tenant's service key, which makes the model calls that belong to no run."""
+    message = f"{_SERVICE_KEY_CONTEXT}{tenant}".encode()
+    digest = hmac.new(secret.encode(), message, hashlib.sha256).hexdigest()
+    return f"{_SERVICE_KEY_PREFIX}{digest}"
 
 
 def run_key_alias(execution_id: str) -> str:
     return f"run-{execution_id}"
+
+
+def tenant_service_key_alias(tenant: str) -> str:
+    return f"tenant-{tenant}"
 
 
 def run_key_metadata(tenant: str, execution_id: str) -> dict[str, Any]:
@@ -278,38 +349,131 @@ def tenant_team_limits(settings: Any) -> TeamLimits:
     )
 
 
-_team_ready_until: dict[tuple[str, str, TeamLimits], float] = {}
-
-
-async def ensure_tenant_team(
-    client: LiteLLMAdminClient,
-    tenant: str,
-    limits: TeamLimits,
-    *,
-    clock: Callable[[], float] = time.monotonic,
-) -> None:
-    """Create the tenant's team, or bring its limits to the configured values.
-
-    The outcome is cached per process for a few minutes, so a run's pods do not each repeat
-    the team calls.
-    """
-    cache_key = (client.base_url, tenant, limits)
-    if _team_ready_until.get(cache_key, 0.0) > clock():
+async def ensure_team(client: LiteLLMAdminClient, tenant: str, limits: TeamLimits) -> None:
+    """Create the tenant's team with the limits unless it exists. A team that exists keeps the
+    limits the management plane applied."""
+    if await client.team_info(tenant) is not None:
         return
+    try:
+        await client.new_team(tenant, limits)
+    except LiteLLMAdminError as exc:
+        if exc.status != httpx.codes.BAD_REQUEST or await client.team_info(tenant) is None:
+            raise
+
+
+async def apply_team_limits(
+    client: LiteLLMAdminClient, tenant: str, limits: TeamLimits
+) -> dict[str, Any]:
+    """Create the tenant's team with the limits, or bring its limits to them, and return the
+    fields sent."""
     stored = await client.team_info(tenant)
     if stored is None:
-        try:
-            await client.new_team(tenant, limits)
-        except LiteLLMAdminError as exc:
-            # Another worker created the team between the lookup and the create.
-            stored = (
-                await client.team_info(tenant) if exc.status == httpx.codes.BAD_REQUEST else None
-            )
-            if stored is None:
-                raise
-    if stored is not None and (changes := limits.changes_from(stored)):
+        await ensure_team(client, tenant, limits)
+        return limits.body()
+    changes = limits.changes_from(stored)
+    if changes:
         await client.update_team(tenant, changes)
-    _team_ready_until[cache_key] = clock() + _TEAM_CACHE_SECONDS
+    return changes
+
+
+async def _generate_scoped_key(
+    client: LiteLLMAdminClient,
+    *,
+    key: str,
+    alias: str,
+    tenant: str,
+    max_budget: float | None,
+    duration: str | None,
+    metadata: Mapping[str, Any],
+) -> bool:
+    """Generate the key on the tenant's team for the model routes only.
+
+    Return False when a concurrent request generated the key first. A key derived another way,
+    such as a run key the worker derived from the master key, may hold the alias. That key is
+    deleted and the new one starts at its spend, so the budget still counts what the run spent.
+    """
+    scoped = {
+        "key": key,
+        "alias": alias,
+        "team_id": tenant,
+        "max_budget": max_budget,
+        "duration": duration,
+        "metadata": metadata,
+        "allowed_routes": LLM_API_ROUTES,
+    }
+    try:
+        await client.generate_key(**scoped)
+        return True
+    except LiteLLMAdminError as exc:
+        if exc.status != httpx.codes.BAD_REQUEST:
+            raise
+        if await client.key_info(key) is not None:
+            return False
+        held = await client.key_by_alias(alias)
+        if held is None:
+            raise
+    await client.delete_key_alias(alias)
+    await client.generate_key(**scoped, spend=float(held.get("spend") or 0.0))
+    return True
+
+
+def _require_derivation_secret(secret: str) -> str:
+    if not secret:
+        raise RunModelAccessError(
+            f"{DERIVATION_KEY_SETTING} is empty, so no model key can be derived or issued"
+        )
+    return secret
+
+
+async def issue_run_key(
+    client: LiteLLMAdminClient,
+    *,
+    derivation_secret: str,
+    tenant: str,
+    execution_id: str,
+    settings: Any,
+    grants: Any = None,
+) -> str:
+    """Issue or renew the run's key on the tenant's team and return it.
+
+    The caller has checked that the execution belongs to the tenant. ``grants`` is the limit
+    grant store whose active grants raise the run budget and the budget of a team this creates.
+    """
+    key = derive_run_model_key(_require_derivation_secret(derivation_secret), execution_id)
+    run_budget, team_budget = await _granted_budgets(settings, tenant, execution_id, grants)
+    await ensure_team(client, tenant, replace(tenant_team_limits(settings), max_budget=team_budget))
+    duration = f"{settings.run_model_access_ttl_seconds}s"
+    if await client.key_info(key) is None and await _generate_scoped_key(
+        client,
+        key=key,
+        alias=run_key_alias(execution_id),
+        tenant=tenant,
+        max_budget=run_budget,
+        duration=duration,
+        metadata=run_key_metadata(tenant, execution_id),
+    ):
+        return key
+    await client.update_key(key=key, duration=duration, max_budget=run_budget)
+    return key
+
+
+async def issue_tenant_service_key(
+    client: LiteLLMAdminClient, *, derivation_secret: str, tenant: str, settings: Any
+) -> str:
+    """Issue the tenant's service key, which has no expiry and spends against the team budget."""
+    key = derive_tenant_service_key(_require_derivation_secret(derivation_secret), tenant)
+    await ensure_team(client, tenant, tenant_team_limits(settings))
+    if await client.key_info(key) is None:
+        await _generate_scoped_key(
+            client,
+            key=key,
+            alias=tenant_service_key_alias(tenant),
+            tenant=tenant,
+            max_budget=None,
+            duration=None,
+            metadata={"tenant": tenant, "tags": [tenant_tag(tenant)]},
+        )
+    return key
 
 
 def _require_master_key(settings: Any) -> str:
@@ -321,50 +485,29 @@ def _require_master_key(settings: Any) -> str:
     return master_key
 
 
-async def ensure_run_model_key(
-    execution_id: str,
-    *,
-    settings: Any = None,
-    client: LiteLLMAdminClient | None = None,
-) -> str:
-    """Issue or renew the run's virtual key and return it for a pod to present.
+async def _granted_budgets(
+    settings: Any, tenant: str, execution_id: str, grants: Any
+) -> tuple[float, float]:
+    run_budget = float(settings.run_model_budget_usd)
+    team_budget = float(settings.tenant_model_budget_usd)
+    if grants is None:
+        return run_budget, team_budget
+    from services.orchestration.limit_grants import effective_value
 
-    A key that exists has its expiry pushed out again, so a run parked for longer than the
-    access TTL regains model access when it resumes.
-    """
-    from scripts.config import get_settings
-
-    resolved = settings or get_settings()
-    if not execution_id:
-        raise RunModelAccessError("a per-run model key needs the run's execution id")
-    tenant = resolved.tenant.strip()
-    if not tenant:
-        raise RunModelAccessError(
-            "TENANT is empty, so the run has no LiteLLM team to issue its model key under. "
-            "Set TENANT on the activity worker. Pods are never given the master key."
-        )
-    key = derive_run_model_key(_require_master_key(resolved), execution_id)
-    admin = client or LiteLLMAdminClient.from_settings(resolved)
-    await ensure_tenant_team(admin, tenant, tenant_team_limits(resolved))
-    duration = f"{resolved.run_model_access_ttl_seconds}s"
-    if await admin.key_info(key) is not None:
-        await admin.update_key(key=key, duration=duration)
-        return key
-    try:
-        await admin.generate_key(
-            key=key,
-            alias=run_key_alias(execution_id),
-            team_id=tenant,
-            max_budget=resolved.run_model_budget_usd,
-            duration=duration,
-            metadata=run_key_metadata(tenant, execution_id),
-        )
-    except LiteLLMAdminError as exc:
-        # A concurrent activity of the same run issued the key first.
-        if exc.status != httpx.codes.BAD_REQUEST or await admin.key_info(key) is None:
-            raise
-        await admin.update_key(key=key, duration=duration)
-    return key
+    run_read, team_read = await asyncio.gather(
+        effective_value(
+            grants, tenant, "RUN_MODEL_BUDGET_USD", run_budget, execution_id=execution_id
+        ),
+        effective_value(grants, tenant, "TENANT_MODEL_BUDGET_USD", team_budget),
+        return_exceptions=True,
+    )
+    for read in (run_read, team_read):
+        if isinstance(read, Exception):
+            log.warning("could not read the limit grants of run %s (%s)", execution_id, read)
+            return run_budget, team_budget
+        if isinstance(read, BaseException):
+            raise read
+    return cast(float, run_read), cast(float, team_read)
 
 
 async def revoke_run_model_key(
@@ -382,21 +525,41 @@ async def revoke_run_model_key(
     return await admin.delete_key(key)
 
 
-def _spent(info: Mapping[str, Any] | None) -> bool:
-    if not info:
-        return False
-    max_budget = info.get("max_budget")
-    if max_budget is None:
-        return False
-    return float(info.get("spend") or 0.0) >= float(max_budget)
+@dataclass(frozen=True)
+class KeyUsage:
+    spend: float
+    llm_calls: int
+    tokens: int
+    cache_read_tokens: int
 
 
-async def _spent_budget(admin: LiteLLMAdminClient, key: str, tenant: str) -> str:
-    if _spent(await admin.key_info(key)):
-        return RUN_MODEL_BUDGET_EXCEEDED
-    if tenant and _spent(await admin.team_info(tenant)):
-        return TENANT_MODEL_BUDGET_EXCEEDED
-    return ""
+async def key_usage(client: LiteLLMAdminClient, key: str) -> KeyUsage:
+    """Read what the key spent and the model requests it made from the proxy's records.
+
+    A request the proxy logged as failed counts toward the spend only. The spend is the larger of
+    the key's recorded spend and its logged spend, since each is written in its own batch.
+    """
+    info, rows = await asyncio.gather(client.key_info(key), client.spend_logs(key))
+    answered = [row for row in rows if row.get("status") != _FAILED_REQUEST]
+    logged_spend = sum(float(row.get("spend") or 0.0) for row in rows)
+    return KeyUsage(
+        spend=max(float((info or {}).get("spend") or 0.0), logged_spend),
+        llm_calls=len(answered),
+        tokens=sum(int(row.get("total_tokens") or 0) for row in answered),
+        cache_read_tokens=sum(_cache_read_tokens(row) for row in answered),
+    )
+
+
+def _cache_read_tokens(row: Mapping[str, Any]) -> int:
+    metadata = row.get("metadata")
+    usage = metadata.get("usage_object") if isinstance(metadata, dict) else None
+    if not isinstance(usage, dict):
+        return 0
+    details = usage.get("prompt_tokens_details")
+    cached = usage.get("cache_read_input_tokens") or (
+        details.get("cached_tokens") if isinstance(details, dict) else 0
+    )
+    return int(cached or 0)
 
 
 def classify_budget_refusal(failure_text: str) -> str:
@@ -405,59 +568,3 @@ def classify_budget_refusal(failure_text: str) -> str:
         if prefix in failure_text:
             return reason
     return ""
-
-
-async def run_model_budget_stop(
-    execution_id: str,
-    *,
-    failure_text: str = "",
-    settings: Any = None,
-    client: LiteLLMAdminClient | None = None,
-    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-) -> str:
-    """Name the budget that refused the run's model calls, or return an empty string.
-
-    Called after a sandbox conversation or a gate engine fails. A refusal message in the
-    failure text decides it without reading LiteLLM. Otherwise the spend LiteLLM recorded
-    against the run key and the tenant team decides it. While neither reads as spent, the
-    spend is read again every few seconds until the proxy's batched spend write has had time
-    to land. A lookup that fails reports no budget stop at once, so the failure keeps its
-    original reason.
-    """
-    # The proxy refuses a call when the recorded spend plus the reserved worst-case cost of
-    # the calls in flight passes the budget, so a refused run can still read as under budget.
-    refused = classify_budget_refusal(failure_text)
-    if refused:
-        return refused
-    from scripts.config import get_settings
-
-    resolved = settings or get_settings()
-    waited = 0.0
-    try:
-        key = derive_run_model_key(_require_master_key(resolved), execution_id)
-        admin = client or LiteLLMAdminClient.from_settings(resolved)
-        tenant = resolved.tenant.strip()
-        while True:
-            reason = await _spent_budget(admin, key, tenant)
-            if reason or waited >= _SPEND_SETTLE_SECONDS:
-                return reason
-            await sleep(_SPEND_SETTLE_INTERVAL_SECONDS)
-            waited += _SPEND_SETTLE_INTERVAL_SECONDS
-    except (LiteLLMAdminError, RunModelAccessError, httpx.HTTPError, ValueError) as exc:
-        log.warning("could not read the LiteLLM budget of run %s (%s)", execution_id, exc)
-    return ""
-
-
-@dataclass(frozen=True)
-class RunModelAccess:
-    """The per-run key resolution a gate engine pod uses, bound to the worker's settings."""
-
-    settings: Any = None
-
-    async def key_for(self, execution_id: str) -> str:
-        return await ensure_run_model_key(execution_id, settings=self.settings)
-
-    async def budget_stop(self, execution_id: str, failure_text: str = "") -> str:
-        return await run_model_budget_stop(
-            execution_id, failure_text=failure_text, settings=self.settings
-        )

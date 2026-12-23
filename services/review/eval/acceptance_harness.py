@@ -68,7 +68,7 @@ ADEQUACY_BAR = AdequacyBar(
 
 def predicted_outcome(verdict: Verdict) -> str:
     """Map a verdict to a predicted outcome. Only a pass accepts the completion."""
-    return OUTCOME_MET if verdict == Verdict.PASS else OUTCOME_UNMET
+    return OUTCOME_MET if verdict == Verdict.PASSED else OUTCOME_UNMET
 
 
 def build_review_input(case: AcceptanceCase, *, repo_root: str, ref: str) -> ReviewInput:
@@ -236,10 +236,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--set", default=str(_DEFAULT_SET), help="Path to the labeled set dir.")
     args = parser.parse_args(argv)
 
+    from scripts.config import get_settings
+
     from services.review.kernel import RebarReviewKernel
 
     cases = read_acceptance_set(args.set)
-    scorecard = score(cases, RebarReviewKernel())
+    scorecard = score(cases, RebarReviewKernel(get_settings().rebar_llm_api_key))
     passed, reasons = assess(scorecard)
     target = _write_scorecard(scorecard)
     print(json.dumps(scorecard.to_dict()["rates"], sort_keys=True))

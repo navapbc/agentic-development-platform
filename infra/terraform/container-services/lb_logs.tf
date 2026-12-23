@@ -6,9 +6,29 @@ locals {
   lb_log_bucket = "${var.name_prefix}-internal-lb-logs-${local.account_id}"
   lb_log_arn    = "arn:${local.partition}:s3:::${local.lb_log_bucket}"
 
+  nlb_log_prefixes = ["tenant-broker", "slack-poster"]
+  nlb_log_statements = [
+    {
+      Sid       = "AllowNlbLogDelivery"
+      Effect    = "Allow"
+      Principal = { Service = "delivery.logs.amazonaws.com" }
+      Action    = "s3:PutObject"
+      Resource  = [for prefix in local.nlb_log_prefixes : "${local.lb_log_arn}/${prefix}/AWSLogs/${local.account_id}/*"]
+      Condition = { StringEquals = { "aws:SourceAccount" = local.account_id } }
+    },
+    {
+      Sid       = "AllowNlbLogDeliveryAclCheck"
+      Effect    = "Allow"
+      Principal = { Service = "delivery.logs.amazonaws.com" }
+      Action    = "s3:GetBucketAcl"
+      Resource  = local.lb_log_arn
+      Condition = { StringEquals = { "aws:SourceAccount" = local.account_id } }
+    },
+  ]
+
   lb_log_policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [
+    Statement = concat([
       {
         Sid       = "DenyNonTls"
         Effect    = "Deny"
@@ -24,7 +44,7 @@ locals {
         Action    = "s3:PutObject"
         Resource  = "${local.lb_log_arn}/internal/AWSLogs/${local.account_id}/*"
       },
-    ]
+    ], [for statement in local.nlb_log_statements : statement if local.tenant_admin_enabled])
   })
 }
 

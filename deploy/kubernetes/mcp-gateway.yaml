@@ -43,6 +43,12 @@ spec:
             - name: http
               containerPort: 8150
           env:
+            - name: TEMPORAL_TOKEN_FILE
+              value: /var/run/secrets/temporal/token
+            - name: TELEMETRY_TOKEN_FILE
+              value: /var/run/secrets/telemetry/token
+            - name: COORDINATION_TOKEN_FILE
+              value: /var/run/secrets/coordination/token
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -61,6 +67,18 @@ spec:
             - name: MCP_ALLOWED_HOSTS
               value: mcp.internal.example,mcp.internal.example:443
           volumeMounts:
+            - name: tenant-broker-token
+              mountPath: /var/run/secrets/tenant-broker
+              readOnly: true
+            - name: temporal-token
+              mountPath: /var/run/secrets/temporal
+              readOnly: true
+            - name: telemetry-token
+              mountPath: /var/run/secrets/telemetry
+              readOnly: true
+            - name: coordination-token
+              mountPath: /var/run/secrets/coordination
+              readOnly: true
             - name: integration-config
               mountPath: /app/config/local
               readOnly: true
@@ -97,6 +115,34 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
       volumes:
+        - name: tenant-broker-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: tenant-broker
+                  expirationSeconds: 600
+                  path: token
+        - name: temporal-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: temporal
+                  expirationSeconds: 600
+                  path: token
+        - name: telemetry-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: telemetry
+                  expirationSeconds: 600
+                  path: token
+        - name: coordination-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: coordination
+                  expirationSeconds: 600
+                  path: token
         - name: integration-config
           configMap:
             name: integration-config
@@ -128,6 +174,7 @@ metadata:
     app.kubernetes.io/name: mcp-gateway
     app.kubernetes.io/part-of: agentic-dev-platform
   annotations:
+    alb.ingress.kubernetes.io/group.name: agentic-dev-platform-mcp-gateway
     alb.ingress.kubernetes.io/scheme: internal
     alb.ingress.kubernetes.io/inbound-cidrs: 192.0.2.0/24
     alb.ingress.kubernetes.io/target-type: ip

@@ -2,13 +2,15 @@
 
 Every file scanner reads the same staged copy of the tree, which holds the tracked files and the
 untracked files that git does not ignore. A local run and a CI run therefore scan the same file
-set, and ignored files such as a developer's `.env` never reach a report. The gitleaks history
-scan reads the commits reachable from HEAD, and pip-audit reads the dependency set that
+set, and ignored files such as a developer's settings files never reach a report. The gitleaks
+history scan reads the commits reachable from HEAD, and pip-audit reads the dependency set that
 `uv.lock` pins.
 
 The gate fails on any finding that `security/sast-accepted.yaml` does not accept, and on any
 register entry that no longer matches a finding, so the register cannot outlive the code it
-describes.
+describes. `security/dependency-exceptions.yaml` accepts a pip-audit advisory in one locked
+release until an expiry no more than EXCEPTION_WINDOW_DAYS after the entry was created, and the
+gate fails on an expired entry and on an entry that matches no finding.
 """
 
 from __future__ import annotations
@@ -20,10 +22,10 @@ import shutil
 import sys
 import tempfile
 import tomllib
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -31,11 +33,14 @@ from urllib.parse import quote
 import httpx
 import yaml
 from services import process
+from services.integration.image_policy import exception_dates
 
 from scripts.config import Settings
+from scripts.docker_api import Docker, Mount
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTER = ROOT / "security" / "sast-accepted.yaml"
+DEPENDENCY_EXCEPTIONS = ROOT / "security" / "dependency-exceptions.yaml"
 DEFAULT_OUTPUT = ROOT / ".sast"
 LOCK = ROOT / "uv.lock"
 FRESH_RELEASE_WINDOW = timedelta(days=7)
@@ -79,13 +84,44 @@ class Accepted:
 
 
 @dataclass(frozen=True)
+class DependencyException:
+    advisory: str
+    package: str
+    version: str
+    reason: str
+    created: date
+    expires: date
+    requester: str
+    approver: str
+
+    @property
+    def match(self) -> str:
+        return f"{self.package}=={self.version}"
+
+    def describe(self) -> str:
+        return f"{self.advisory} in {self.match}"
+
+    def accepts(self, finding: Finding) -> bool:
+        return (
+            finding.tool == "pip-audit"
+            and finding.rule == self.advisory
+            and normalize(finding.match) == self.match
+        )
+
+
+@dataclass(frozen=True)
 class GateResult:
     unaccepted: list[Finding]
     stale: list[Accepted]
+    excepted: list[tuple[Finding, DependencyException]] = field(default_factory=list)
+    refused_exceptions: list[tuple[DependencyException, str]] = field(default_factory=list)
+    stale_exceptions: list[DependencyException] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return not self.unaccepted and not self.stale
+        return not (
+            self.unaccepted or self.stale or self.refused_exceptions or self.stale_exceptions
+        )
 
 
 def normalize(text: str) -> str:
@@ -238,10 +274,14 @@ def parse_gitleaks(
     return findings
 
 
+NO_FIXED_RELEASE = "fixed in no release"
+
+
 def parse_pip_audit(payload: dict[str, Any]) -> list[Finding]:
     findings = []
     for dependency in payload.get("dependencies", []):
         for vuln in dependency.get("vulns", []):
+            fixes = vuln.get("fix_versions") or []
             findings.append(
                 Finding(
                     tool="pip-audit",
@@ -250,7 +290,7 @@ def parse_pip_audit(payload: dict[str, Any]) -> list[Finding]:
                     line=0,
                     match=f"{dependency['name']}=={dependency['version']}",
                     severity="",
-                    message="fixed in " + ", ".join(vuln.get("fix_versions") or ["no release"]),
+                    message=f"fixed in {', '.join(fixes)}" if fixes else NO_FIXED_RELEASE,
                 )
             )
     return findings
@@ -265,6 +305,11 @@ def load_register(path: Path = REGISTER) -> list[Accepted]:
             raise ValueError(f"register entry {index} is missing {sorted(missing)}")
         if not normalize(str(entry["justification"])):
             raise ValueError(f"register entry {index} has an empty justification")
+        if str(entry["tool"]) == "pip-audit":
+            raise ValueError(
+                f"register entry {index} accepts a pip-audit advisory, which only "
+                "security/dependency-exceptions.yaml accepts, with an expiry and an approver"
+            )
         accepted.append(
             Accepted(
                 tool=str(entry["tool"]),
@@ -277,6 +322,56 @@ def load_register(path: Path = REGISTER) -> list[Accepted]:
     return accepted
 
 
+DEPENDENCY_EXCEPTION_FIELDS = (
+    "advisory",
+    "package",
+    "version",
+    "reason",
+    "created",
+    "expires",
+    "requester",
+    "approver",
+)
+
+
+MALICIOUS_ADVISORY_PREFIX = "MAL-"
+
+
+def load_dependency_exceptions(path: Path = DEPENDENCY_EXCEPTIONS) -> list[DependencyException]:
+    """Load the dependency exceptions, each bounded to EXCEPTION_WINDOW_DAYS after its creation."""
+    if not path.exists():
+        return []
+    entries = yaml.safe_load(path.read_text(encoding="utf-8")) or []
+    exceptions: list[DependencyException] = []
+    for index, entry in enumerate(entries):
+        context = f"dependency exception {index}"
+        missing = [
+            key for key in DEPENDENCY_EXCEPTION_FIELDS if not str(entry.get(key) or "").strip()
+        ]
+        if missing:
+            raise ValueError(f"{context} is missing {missing}")
+        if str(entry["advisory"]).strip().startswith(MALICIOUS_ADVISORY_PREFIX):
+            raise ValueError(
+                f"{context} accepts {entry['advisory']}, a malicious package record, which no "
+                "exception accepts"
+            )
+        created, expires = exception_dates(entry, context)
+        exception = DependencyException(
+            advisory=str(entry["advisory"]).strip(),
+            package=str(entry["package"]).strip(),
+            version=str(entry["version"]).strip(),
+            reason=normalize(str(entry["reason"])),
+            created=created,
+            expires=expires,
+            requester=str(entry["requester"]).strip(),
+            approver=str(entry["approver"]).strip(),
+        )
+        if any((e.advisory, e.match) == (exception.advisory, exception.match) for e in exceptions):
+            raise ValueError(f"{context} accepts {exception.describe()} a second time")
+        exceptions.append(exception)
+    return exceptions
+
+
 def _accepts(entry: Accepted, finding: Finding) -> bool:
     return (
         entry.tool == finding.tool
@@ -286,39 +381,107 @@ def _accepts(entry: Accepted, finding: Finding) -> bool:
     )
 
 
-def evaluate(findings: Iterable[Finding], register: Sequence[Accepted]) -> GateResult:
+def evaluate(
+    findings: Iterable[Finding],
+    register: Sequence[Accepted],
+    exceptions: Sequence[DependencyException] = (),
+    today: date | None = None,
+) -> GateResult:
+    """Match each finding to the register, then to a dependency exception in force on `today`.
+
+    An exception is refused, and fails the gate, once it has expired, while its created date is
+    still ahead, and when the advisory it names has a fixed release.
+    """
+    today = today or datetime.now(UTC).date()
+    refused: list[tuple[DependencyException, str]] = []
+    current: list[DependencyException] = []
+    for exception in exceptions:
+        if exception.expires < today:
+            refused.append((exception, f"expired on {exception.expires}"))
+        elif exception.created > today:
+            refused.append((exception, f"is created on {exception.created}, after {today}"))
+        else:
+            current.append(exception)
     used: set[int] = set()
+    matched: set[int] = set()
     unaccepted = []
+    excepted: list[tuple[Finding, DependencyException]] = []
     for finding in findings:
         matches = [index for index, entry in enumerate(register) if _accepts(entry, finding)]
         if matches:
             used.update(matches)
+            continue
+        exception = next((entry for entry in current if entry.accepts(finding)), None)
+        if exception is None:
+            unaccepted.append(finding)
+            continue
+        matched.add(id(exception))
+        if finding.message == NO_FIXED_RELEASE:
+            excepted.append((finding, exception))
         else:
             unaccepted.append(finding)
+            refused.append((exception, f"names an advisory {finding.message}"))
     stale = [entry for index, entry in enumerate(register) if index not in used]
-    return GateResult(unaccepted=unaccepted, stale=stale)
+    stale_exceptions = [entry for entry in current if id(entry) not in matched]
+    return GateResult(
+        unaccepted=unaccepted,
+        stale=stale,
+        excepted=excepted,
+        refused_exceptions=refused,
+        stale_exceptions=stale_exceptions,
+    )
 
 
 def _docker(
     image: str,
     args: Sequence[str],
-    mounts: Sequence[str],
-    env: Sequence[str] = (),
+    mounts: Sequence[Mount],
+    env: Mapping[str, str] | None = None,
 ) -> process.CompletedProcess:
-    volumes = [part for mount in mounts for part in ("-v", mount)]
-    variables = [part for item in env for part in ("-e", item)]
-    return process.run(
-        ["docker", "run", "--rm", *volumes, *variables, image, *args],
-        timeout=process.LONG_COMMAND_TIMEOUT_SECONDS,
-        capture_output=True,
-        text=True,
-    )
+    with Docker(timeout=process.LONG_COMMAND_TIMEOUT_SECONDS) as docker:
+        ran = docker.run(image, args, env=env, mounts=mounts)
+    return process.CompletedProcess([image, *args], ran.exit_code, ran.stdout, ran.stderr)
+
+
+class ScannerFailed(RuntimeError):
+    """A scanner exited with a refused code or printed no report."""
 
 
 def _json(result: process.CompletedProcess, tool: str, accepted_codes: Iterable[int]) -> Any:
+    """Return the scanner's JSON report, refusing a run that printed none.
+
+    Every scanner prints a JSON document even when it finds nothing, so empty output means the
+    scan did not run, as when pip-audit cannot reach its vulnerability service and exits 1.
+    """
+    stderr = (result.stderr or "").strip()[-2000:]
     if result.returncode not in set(accepted_codes):
-        raise RuntimeError(f"{tool} exited {result.returncode}: {result.stderr.strip()[-2000:]}")
-    return json.loads(result.stdout or "null")
+        raise ScannerFailed(f"{tool} exited {result.returncode}: {stderr}")
+    if not (result.stdout or "").strip():
+        raise ScannerFailed(f"{tool} exited {result.returncode} and printed no report: {stderr}")
+    return json.loads(result.stdout)
+
+
+def _pip_audit(requirements: Path, attempts: int = 2) -> Any:
+    """Run pip-audit, once more when a run prints no report, since it queries OSV online."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return _json(
+                process.run(
+                    [sys.executable, "-m", "pip_audit", "--requirement", str(requirements)]
+                    + ["--require-hashes", "--disable-pip", "--vulnerability-service", "osv"]
+                    + ["--format", "json"]
+                    + ["--progress-spinner", "off"],
+                    timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
+                    capture_output=True,
+                    text=True,
+                ),
+                "pip-audit",
+                (0, 1),
+            )
+        except ScannerFailed:
+            if attempt == attempts:
+                raise
+    raise AssertionError("unreachable")
 
 
 def _git(root: Path, *args: str) -> str:
@@ -341,16 +504,16 @@ def head_commit(root: Path = ROOT) -> str:
     return _git(root, "rev-parse", "HEAD")
 
 
-def history_mounts(root: Path = ROOT) -> list[str]:
+def history_mounts(root: Path = ROOT) -> list[Mount]:
     """Mount the tree and git's object store at their host paths.
 
     A linked worktree's `.git` is a file naming the main repository's git directory by its host
     path, so that directory must resolve inside the container too.
     """
-    mounts = [f"{root}:{root}:ro"]
+    mounts = [Mount(str(root), str(root), read_only=True)]
     common = Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir"))
     if not common.is_relative_to(root):
-        mounts.append(f"{common}:{common}:ro")
+        mounts.append(Mount(str(common), str(common), read_only=True))
     return mounts
 
 
@@ -461,9 +624,10 @@ def run_scanners(stage: Path, output: Path) -> dict[str, list[Finding]]:
     semgrep_args = ["semgrep", "scan", "--metrics=off", "--json", "--quiet"]
     for config in SEMGREP_CONFIGS:
         semgrep_args += ["--config", config]
+    source = Mount(str(stage), "/src", read_only=True)
     raw: dict[str, Any] = {
         "semgrep": _json(
-            _docker(SEMGREP_IMAGE, [*semgrep_args, "/src"], [f"{stage}:/src:ro"]),
+            _docker(SEMGREP_IMAGE, [*semgrep_args, "/src"], [source]),
             "semgrep",
             (0,),
         ),
@@ -471,7 +635,7 @@ def run_scanners(stage: Path, output: Path) -> dict[str, list[Finding]]:
             _docker(
                 TRIVY_IMAGE,
                 ["fs", "--scanners", "misconfig,secret", "--format", "json", "--quiet", "/src"],
-                [f"{stage}:/src:ro", f"{TRIVY_CACHE_VOLUME}:/root/.cache"],
+                [source, Mount(TRIVY_CACHE_VOLUME, "/root/.cache")],
             ),
             "trivy",
             (0,),
@@ -482,7 +646,7 @@ def run_scanners(stage: Path, output: Path) -> dict[str, list[Finding]]:
                 ["dir", "/src", "--config", "/src/.gitleaks.toml", "--redact"]
                 + ["--no-banner", "--exit-code", "0", "--report-format", "json"]
                 + ["--report-path", "-"],
-                [f"{stage}:/src:ro"],
+                [source],
             ),
             "gitleaks",
             (0,),
@@ -496,11 +660,11 @@ def run_scanners(stage: Path, output: Path) -> dict[str, list[Finding]]:
                 history_mounts(),
                 # The mounted repository belongs to the host user, so git inside the container
                 # refuses it as a dubious-ownership repository unless it is marked safe.
-                [
-                    "GIT_CONFIG_COUNT=1",
-                    "GIT_CONFIG_KEY_0=safe.directory",
-                    f"GIT_CONFIG_VALUE_0={ROOT}",
-                ],
+                {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "safe.directory",
+                    "GIT_CONFIG_VALUE_0": str(ROOT),
+                },
             ),
             "gitleaks-history",
             (0,),
@@ -516,19 +680,7 @@ def run_scanners(stage: Path, output: Path) -> dict[str, list[Finding]]:
             "bandit",
             (0, 1),
         ),
-        "pip-audit": _json(
-            process.run(
-                [sys.executable, "-m", "pip_audit", "--requirement", str(export_lock(output))]
-                + ["--require-hashes", "--disable-pip", "--vulnerability-service", "osv"]
-                + ["--format", "json"]
-                + ["--progress-spinner", "off"],
-                timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
-                capture_output=True,
-                text=True,
-            ),
-            "pip-audit",
-            (0, 1),
-        ),
+        "pip-audit": _pip_audit(export_lock(output)),
     }
     for name, payload in raw.items():
         (output / f"{name}.json").write_text(json.dumps(payload, indent=1), encoding="utf-8")
@@ -558,26 +710,46 @@ def main(argv: Sequence[str] | None = None) -> int:
     output: Path = args.output
     output.mkdir(parents=True, exist_ok=True)
     register = load_register()
+    exceptions = load_dependency_exceptions()
 
     with tempfile.TemporaryDirectory(prefix="sast-stage-") as staging:
         stage = Path(staging)
         print(f"[sast] staged {stage_tree(stage)} files")
-        by_tool = run_scanners(stage, output)
+        try:
+            by_tool = run_scanners(stage, output)
+        except ScannerFailed as exc:
+            print(f"[sast] FAIL: {exc}")
+            return 1
 
     findings = [finding for name in by_tool for finding in by_tool[name]]
-    result = evaluate(findings, register)
+    result = evaluate(findings, register, exceptions)
     (output / "findings.json").write_text(
         json.dumps([asdict(finding) for finding in findings], indent=1), encoding="utf-8"
     )
     for name, tool_findings in by_tool.items():
         print(f"[sast] {name}: {len(tool_findings)} findings")
-    print(f"[sast] accepted by the register: {len(findings) - len(result.unaccepted)}")
+    accepted = len(findings) - len(result.unaccepted) - len(result.excepted)
+    print(f"[sast] accepted by the register: {accepted}")
+    print(f"[sast] accepted by a dependency exception: {len(result.excepted)}")
+    for finding, entry in result.excepted:
+        print(
+            f"  {finding.rule} {finding.match} until {entry.expires}, "
+            f"requested by {entry.requester}, approved by {entry.approver}"
+        )
     if result.unaccepted:
         _print_findings("Findings the register does not accept", result.unaccepted)
     if result.stale:
         print(f"\nRegister entries that match no finding ({len(result.stale)})")
         for entry in result.stale:
             print(f"  {entry.tool} {entry.rule} {entry.path} match: {entry.match}")
+    if result.refused_exceptions:
+        print(f"\nDependency exceptions the gate refuses ({len(result.refused_exceptions)})")
+        for exception, reason in result.refused_exceptions:
+            print(f"  {exception.describe()} {reason}")
+    if result.stale_exceptions:
+        print(f"\nDependency exceptions that match no finding ({len(result.stale_exceptions)})")
+        for exception in result.stale_exceptions:
+            print(f"  {exception.describe()}")
     fresh = fresh_release_report()
     (output / "fresh-releases.json").write_text(
         json.dumps([asdict(release) for release in fresh], indent=1), encoding="utf-8"

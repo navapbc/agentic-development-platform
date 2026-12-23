@@ -119,7 +119,20 @@ async def test_install_propagates_an_error_other_than_not_found(rebar_settings):
 
 
 @pytest.fixture
-def tenant_settings(monkeypatch):
+def disables(monkeypatch):
+    from services.orchestration.tenant_jobs import PostgresTenantPauses, TenantDisable
+
+    marked: dict[str, TenantDisable] = {}
+
+    async def disabled(self, tenant: str) -> TenantDisable | None:
+        return marked.get(tenant)
+
+    monkeypatch.setattr(PostgresTenantPauses, "disabled", disabled)
+    return marked
+
+
+@pytest.fixture
+def tenant_settings(monkeypatch, disables):
     settings = hermetic_settings(ticket_backend="rebar", tenant="adp")
     monkeypatch.setattr(intake, "get_settings", lambda: settings)
     return settings
@@ -184,3 +197,38 @@ async def test_a_source_that_authenticates_installs_its_schedule_running(tenant_
     await install_schedule("rebar", client=client)
 
     assert not client.states[0].paused
+
+
+async def test_a_worker_start_for_a_disabled_tenant_installs_its_schedule_paused(
+    tenant_settings, disables
+):
+    from datetime import UTC, datetime
+
+    from services.orchestration.tenant_jobs import TenantDisable
+
+    disables["adp"] = TenantDisable("adp", "platform-admin", datetime(2026, 12, 14, tzinfo=UTC))
+    client = _Client()
+
+    await install_schedule("rebar", client=client)
+
+    assert client.states[0].paused
+    assert client.states[0].note == "paused because the platform administrators disabled tenant adp"
+
+
+async def test_a_worker_start_for_a_disabled_tenant_installs_its_reap_schedule_paused(
+    monkeypatch, disables
+):
+    from datetime import UTC, datetime
+
+    import scripts.reap as reap
+    from services.orchestration.tenant_jobs import TenantDisable
+
+    settings = hermetic_settings(tenant="adp")
+    monkeypatch.setattr(reap, "get_settings", lambda: settings)
+    disables["adp"] = TenantDisable("adp", "platform-admin", datetime(2026, 12, 14, tzinfo=UTC))
+    client = _Client()
+
+    await reap.install_schedule(client=client)
+
+    assert client.states[0].paused
+    assert client.states[0].note == "paused because the platform administrators disabled tenant adp"

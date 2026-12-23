@@ -1,0 +1,67 @@
+name: sign-provenance
+description: Attach and sign one in-toto provenance statement per pushed image, from the checked-out sign-provenance workflow repository.
+
+inputs:
+  digests:
+    description: JSON array of the image references, as registry/repository:tag@digest, that the calling run pushed.
+    required: true
+  role-arn:
+    description: IAM role whose trust accepts the sign-provenance workflow on a v tag.
+    required: true
+  signing-profile-arn:
+    description: AWS Signer profile that signs each provenance statement.
+    required: true
+  region:
+    description: Region of the registry and the signing profile.
+    required: true
+  arch:
+    description: Architecture of the builder image that runs notation.
+    required: true
+  builder-image:
+    description: Image that runs notation. Empty uses the buildah image among the digests.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version-file: .python-version
+    - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      with:
+        version: "0.13.3"
+    - shell: bash
+      run: uv sync --locked --all-extras
+    - name: Refuse to sign unless a ruleset restricts the v tags
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: uv run --no-sync python -m scripts.github_release_guards --check-ruleset --repo "$GITHUB_REPOSITORY"
+    - name: Request the OIDC token the signing role is assumed with
+      shell: bash
+      run: |
+        set -euo pipefail
+        token=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | jq -r .value)
+        echo "::add-mask::$token"
+        umask 077
+        printf '%s' "$token" > "$RUNNER_TEMP/oidc-token"
+    - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      with:
+        role-to-assume: ${{ inputs.role-arn }}
+        aws-region: ${{ inputs.region }}
+        web-identity-token-file: ${{ runner.temp }}/oidc-token
+        role-session-name: sign-provenance-${{ github.run_id }}
+    - name: Attach and sign one provenance statement per pushed image
+      shell: bash
+      env:
+        DIGESTS: ${{ inputs.digests }}
+        SIGNING_PROFILE_ARN: ${{ inputs.signing-profile-arn }}
+        REGION: ${{ inputs.region }}
+        ARCH: ${{ inputs.arch }}
+        BUILDER: ${{ inputs.builder-image }}
+      run: uv run --no-sync python -m scripts.provenance --token-file "$RUNNER_TEMP/oidc-token" --images "$DIGESTS" --signing-profile "$SIGNING_PROFILE_ARN" --region "$REGION" --arch "$ARCH" --builder "$BUILDER" --server-url "$GITHUB_SERVER_URL"
+    - name: Remove the OIDC token
+      if: ${{ always() }}
+      shell: bash
+      run: rm -f "$RUNNER_TEMP/oidc-token"

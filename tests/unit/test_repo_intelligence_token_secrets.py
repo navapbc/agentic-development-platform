@@ -8,15 +8,18 @@ import logging
 import boto3
 import pytest
 from botocore.stub import Stubber
+from scripts.tenant_registry import State
 from services.integration.credentials import ConfigError
 from services.repository_intelligence.tenant_tokens import derive_token, tenant_for_token
 from services.repository_intelligence.token_secrets import (
     ARN_MAP_ENV,
+    NAME_PREFIX_ENV,
     SecretTokens,
     StaticTokens,
     secret_arns,
     token_source,
 )
+from tests.registry_fakes import RegistryBucket, platform_settings, record, serve_registry
 from tests.support import hermetic_settings
 
 SECRETS = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/tenants"
@@ -199,3 +202,25 @@ def test_secret_arns_select_secrets_manager_for_the_served_tenants(client, caplo
     assert isinstance(source, SecretTokens)
     assert source.accepted() == {"adp": ("adp-1",)}
     assert "maps no ARN for tenants beta" in caplog.text
+
+
+def test_a_tenant_whose_record_is_removed_has_its_token_refused_after_one_refresh(
+    client, monkeypatch
+):
+    secrets_client, stubber = client
+    bucket = RegistryBucket(record("beta"))
+    serve_registry(monkeypatch, bucket)
+    settings = platform_settings(tenants="adp", tenant_config_refresh_seconds=0)
+    environ = {ARN_MAP_ENV: json.dumps({"adp": ADP_ARN}), NAME_PREFIX_ENV: "agentic-platform"}
+    beta_secret = "agentic-platform/tenants/beta/repo-intelligence-token"
+    source = token_source(settings, environ=environ, client_factory=lambda _s: secrets_client)
+    for arn, token in ((ADP_ARN, "adp-1"), (beta_secret, "beta-1")):
+        _value(stubber, arn, "AWSCURRENT", token)
+        _error(stubber, arn, "AWSPREVIOUS", "ResourceNotFoundException")
+    assert source.accepted() == {"adp": ("adp-1",), "beta": ("beta-1",)}
+
+    bucket.put(record("beta", State.REMOVED))
+    _value(stubber, ADP_ARN, "AWSCURRENT", "adp-1")
+    _error(stubber, ADP_ARN, "AWSPREVIOUS", "ResourceNotFoundException")
+
+    assert source.accepted() == {"adp": ("adp-1",)}

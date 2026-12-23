@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import Iterator
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import ThreadingHTTPServer
 
 import pytest
@@ -19,13 +19,33 @@ from services.coordination import (
     SideEffectRef,
     WorkUnit,
 )
+from services.coordination.auth import SERVICE_ACCOUNT_AUDIENCE, CallerIdentity
 from services.coordination.service import build_handler
+from services.identity.kubernetes import POD_UID_EXTRA
 from services.integration.jira import IdempotentJiraWriter
 from services.orchestration.coordination_client import CoordinationClient
 
 TASK_ID = "AGENTDEV-1"
 EXECUTION_ID = "exec-1"
-SHARED_SECRET = "coordination-test-secret"
+TENANT = "adp"
+TOKEN = "adp-activity-worker-token"
+
+
+def _review(token: str) -> dict[str, object]:
+    if token != TOKEN:
+        return {"authenticated": False}
+    return {
+        "authenticated": True,
+        "audiences": [SERVICE_ACCOUNT_AUDIENCE],
+        "user": {
+            "username": f"system:serviceaccount:tenant-{TENANT}:activity-worker",
+            "extra": {POD_UID_EXTRA: ["pod"]},
+        },
+    }
+
+
+def _client(url: str) -> CoordinationClient:
+    return CoordinationClient(url, token=lambda: TOKEN)
 
 
 @pytest.fixture
@@ -38,7 +58,7 @@ def coordination_url() -> Iterator[str]:
         InMemorySequenceGate(),
         InMemoryWorkClaimStore(),
         loop,
-        shared_secret=SHARED_SECRET,
+        identity=CallerIdentity(review=_review, tenants=lambda: {TENANT}),
     )
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -72,7 +92,7 @@ class _FakeWriteClient:
 
 
 async def test_idempotency_reserve_record_and_network_replay_is_a_noop(coordination_url: str):
-    client = CoordinationClient(coordination_url, token=SHARED_SECRET)
+    client = _client(coordination_url)
     ref = SideEffectRef(TASK_ID, EXECUTION_ID, "jira_comment", TASK_ID)
 
     reserved = await client.reserve_side_effect(ref)
@@ -90,7 +110,7 @@ async def test_idempotency_reserve_record_and_network_replay_is_a_noop(coordinat
 
 
 async def test_run_once_over_the_network_runs_the_effect_exactly_once(coordination_url: str):
-    client = CoordinationClient(coordination_url, token=SHARED_SECRET)
+    client = _client(coordination_url)
     ref = SideEffectRef(TASK_ID, EXECUTION_ID, "jira_comment", TASK_ID)
     writer = IdempotentJiraWriter(_FakeWriteClient())
     calls = {"n": 0}
@@ -111,7 +131,7 @@ async def test_run_once_over_the_network_runs_the_effect_exactly_once(coordinati
 
 
 async def test_sequence_gate_admits_then_discards_stale_over_the_network(coordination_url: str):
-    client = CoordinationClient(coordination_url, token=SHARED_SECRET)
+    client = _client(coordination_url)
 
     first = await client.admit_sequence(SequencedAction(TASK_ID, EXECUTION_ID, 1))
     second = await client.admit_sequence(SequencedAction(TASK_ID, EXECUTION_ID, 2))
@@ -123,7 +143,7 @@ async def test_sequence_gate_admits_then_discards_stale_over_the_network(coordin
 
 
 async def test_claim_is_won_once_and_next_batch_defers_file_collisions(coordination_url: str):
-    client = CoordinationClient(coordination_url, token=SHARED_SECRET)
+    client = _client(coordination_url)
     unit_a = WorkUnit(TASK_ID, "agent-a", EXECUTION_ID, "agent-a", ("src/client.py",))
     unit_b = WorkUnit(TASK_ID, "agent-b", EXECUTION_ID, "agent-b", ("src/client.py",))
 
@@ -136,3 +156,23 @@ async def test_claim_is_won_once_and_next_batch_defers_file_collisions(coordinat
     schedule = await client.next_batch([unit_a, unit_b])
     assert {u.work_unit for u in schedule.admitted} == {"agent-a"}
     assert {u.work_unit for u in schedule.deferred} == {"agent-b"}
+
+
+async def test_the_claims_of_other_units_covering_a_path_round_trip(coordination_url: str):
+    client = _client(coordination_url)
+    holder = WorkUnit("AGENTDEV-2", "unit-1", "exec-2", "agent-b", ("src",), "wf-2", repo="org/app")
+    await client.try_claim(holder)
+
+    held = await client.active_claims_covering(
+        "src/store.ts", task_id=TASK_ID, work_unit="unit-1", repo="org/app"
+    )
+    other_repository = await client.active_claims_covering(
+        "src/store.ts", task_id=TASK_ID, work_unit="unit-1", repo="org/api"
+    )
+    free = await client.active_claims_covering(
+        "README.md", task_id=TASK_ID, work_unit="unit-1", repo="org/app"
+    )
+
+    assert held == [replace(holder, tenant=TENANT)]
+    assert other_repository == []
+    assert free == []

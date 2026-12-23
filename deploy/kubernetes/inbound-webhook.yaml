@@ -43,38 +43,44 @@ spec:
             - name: http
               containerPort: 8140
           env:
+            - name: TEMPORAL_TOKEN_FILE
+              value: /var/run/secrets/temporal/token
+            - name: TELEMETRY_TOKEN_FILE
+              value: /var/run/secrets/telemetry/token
             - name: TEMPORAL_HOST
               valueFrom:
                 configMapKeyRef:
                   name: agentic-platform
                   key: temporal_host
-            - name: TEMPORAL_NAMESPACE
-              valueFrom:
-                configMapKeyRef:
-                  name: agentic-platform
-                  key: temporal_namespace
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: agentic-platform
                   key: database_url
-            - name: GITHUB_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: agentic-platform
-                  key: github_webhook_secret
-            - name: JIRA_WEBHOOK_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: agentic-platform
-                  key: jira_webhook_secret
-                  optional: true
+            - name: SLACK_POSTING_URL
+              value: https://slack-poster:8160
+            - name: SLACK_POSTING_TOKEN_FILE
+              value: /var/run/secrets/slack-posting/token
+            - name: SLACK_POSTING_CA_FILE
+              value: /etc/slack-poster-ca/ca.pem
           volumeMounts:
+            - name: temporal-token
+              mountPath: /var/run/secrets/temporal
+              readOnly: true
+            - name: telemetry-token
+              mountPath: /var/run/secrets/telemetry
+              readOnly: true
             - name: integration-config
               mountPath: /app/config/local
               readOnly: true
             - name: tmp
               mountPath: /tmp
+            - name: slack-posting-token
+              mountPath: /var/run/secrets/slack-posting
+              readOnly: true
+            - name: slack-poster-ca
+              mountPath: /etc/slack-poster-ca
+              readOnly: true
           resources:
             requests:
               cpu: 100m
@@ -106,11 +112,36 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
       volumes:
+        - name: temporal-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: temporal
+                  expirationSeconds: 600
+                  path: token
+        - name: telemetry-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: telemetry
+                  expirationSeconds: 600
+                  path: token
         - name: integration-config
           configMap:
             name: integration-config
         - name: tmp
           emptyDir: {}
+        - name: slack-posting-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: slack-posting-service
+                  expirationSeconds: 600
+                  path: token
+        - name: slack-poster-ca
+          configMap:
+            name: slack-poster-ca
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -156,6 +187,13 @@ spec:
                 port:
                   name: http
           - path: /webhook/jira
+            pathType: Prefix
+            backend:
+              service:
+                name: inbound-webhook
+                port:
+                  name: http
+          - path: /webhook/slack
             pathType: Prefix
             backend:
               service:

@@ -1,9 +1,13 @@
 locals {
   deploy = local.enabled && var.server_image != "" && var.admin_tools_image != ""
-  ui     = local.deploy && var.ui_image != "" && var.ui_acm_certificate_arn != ""
+  ui     = local.deploy && var.ui_image != ""
 
   frontend_port = 7233
-  ui_port       = 8080
+  # The server's own system worker, and the admin-tools and UI tasks with the internode
+  # certificate, call the internal frontend, which skips the authorizer that the public frontend
+  # applies.
+  internal_frontend_port = 7236
+  ui_port                = 8080
   # Every Temporal service runs in each server task. Membership gossip uses 6933-6939, and the
   # frontend, history, matching, internal frontend, and worker gRPC ports are 7233-7239.
   internode_port_ranges = [[6933, 6939], [7233, 7239]]
@@ -21,10 +25,6 @@ resource "terraform_data" "inputs_guard" {
         length(var.database_cidr_blocks) > 0 && var.access_log_bucket != ""
       )
       error_message = "Deploying the server needs cluster_arn, vpc_id, the application and management subnets, endpoints_security_group_id, the database host, CIDRs, secret, and secret key, and access_log_bucket."
-    }
-    precondition {
-      condition     = !local.ui || length(var.management_subnet_ids) >= 2
-      error_message = "The UI load balancer needs two management subnets in different Availability Zones."
     }
     precondition {
       condition     = !var.enable_execute_command || var.exec_task_policy_arn != ""
@@ -147,6 +147,87 @@ resource "aws_vpc_security_group_egress_rule" "server_internode" {
   referenced_security_group_id = aws_security_group.server[0].id
 }
 
+resource "aws_vpc_security_group_ingress_rule" "nlb_from_admin_tools" {
+  count = local.deploy ? 1 : 0
+
+  security_group_id            = aws_security_group.nlb[0].id
+  description                  = "Temporal internal frontend gRPC from the admin-tools task"
+  from_port                    = local.internal_frontend_port
+  to_port                      = local.internal_frontend_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = aws_security_group.admin_tools[0].id
+}
+
+resource "aws_vpc_security_group_egress_rule" "admin_tools_to_internal_frontend" {
+  count = local.deploy ? 1 : 0
+
+  security_group_id            = aws_security_group.admin_tools[0].id
+  description                  = "Temporal internal frontend gRPC through the NLB"
+  from_port                    = local.internal_frontend_port
+  to_port                      = local.internal_frontend_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = aws_security_group.nlb[0].id
+}
+
+resource "aws_vpc_security_group_egress_rule" "nlb_to_internal_frontend" {
+  count = local.deploy ? 1 : 0
+
+  security_group_id            = aws_security_group.nlb[0].id
+  description                  = "Temporal internal frontend gRPC to the server tasks"
+  from_port                    = local.internal_frontend_port
+  to_port                      = local.internal_frontend_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = aws_security_group.server[0].id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "server_internal_frontend_from_nlb" {
+  count = local.deploy ? 1 : 0
+
+  security_group_id            = aws_security_group.server[0].id
+  description                  = "Temporal internal frontend gRPC from the NLB"
+  from_port                    = local.internal_frontend_port
+  to_port                      = local.internal_frontend_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = aws_security_group.nlb[0].id
+}
+
+resource "aws_vpc_security_group_ingress_rule" "nlb_from_ui" {
+  count = local.ui ? 1 : 0
+
+  security_group_id            = aws_security_group.nlb[0].id
+  description                  = "Temporal internal frontend gRPC from the UI tasks"
+  from_port                    = local.internal_frontend_port
+  to_port                      = local.internal_frontend_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = aws_security_group.ui[0].id
+}
+
+resource "aws_vpc_security_group_egress_rule" "ui_to_internal_frontend" {
+  count = local.ui ? 1 : 0
+
+  security_group_id            = aws_security_group.ui[0].id
+  description                  = "Temporal internal frontend gRPC through the NLB"
+  from_port                    = local.internal_frontend_port
+  to_port                      = local.internal_frontend_port
+  ip_protocol                  = "tcp"
+  referenced_security_group_id = aws_security_group.nlb[0].id
+}
+
+# The server fetches the web identity issuer's signing keys from its public host, which no VPC
+# endpoint serves, so the request leaves through the VPC's egress path. DNS Firewall limits the
+# names the task resolves. The count does not depend on web_identity_issuer, because a root that
+# creates the outbound federation in the same apply knows the issuer only after it.
+resource "aws_vpc_security_group_egress_rule" "server_to_web_identity_issuer" {
+  count = local.deploy ? 1 : 0
+
+  security_group_id = aws_security_group.server[0].id
+  description       = "HTTPS to the keys of the web identity issuer through the VPC egress path"
+  from_port         = 443
+  to_port           = 443
+  ip_protocol       = "tcp"
+  cidr_ipv4         = "0.0.0.0/0"
+}
+
 resource "aws_security_group" "admin_tools" {
   count = local.deploy ? 1 : 0
 
@@ -267,7 +348,7 @@ resource "aws_lb_listener" "frontend" {
   port              = local.frontend_port
   protocol          = local.frontend_from_secrets ? "TCP" : "TLS"
   certificate_arn   = local.frontend_from_secrets ? null : var.frontend_acm_certificate_arn
-  ssl_policy        = local.frontend_from_secrets ? null : "ELBSecurityPolicy-TLS13-1-2-FIPS-2023-04"
+  ssl_policy        = local.frontend_from_secrets ? null : "ELBSecurityPolicy-TLS13-1-2-Res-FIPS-2023-04"
   alpn_policy       = local.frontend_from_secrets ? null : "HTTP2Only"
 
   default_action {
@@ -281,4 +362,42 @@ resource "aws_lb_listener" "frontend" {
   lifecycle {
     replace_triggered_by = [terraform_data.frontend_mode]
   }
+}
+
+resource "aws_lb_target_group" "internal_frontend" {
+  count = local.deploy ? 1 : 0
+
+  name                 = "${var.name_prefix}-temporal-int"
+  port                 = local.internal_frontend_port
+  protocol             = "TCP"
+  target_type          = "ip"
+  vpc_id               = var.vpc_id
+  deregistration_delay = 30
+
+  health_check {
+    protocol            = "TCP"
+    port                = "traffic-port"
+    healthy_threshold   = 3
+    unhealthy_threshold = 3
+    interval            = 10
+  }
+
+  tags = var.tags
+}
+
+# The internal frontend requires the internode client certificate, so the NLB passes its TLS
+# through to the server.
+resource "aws_lb_listener" "internal_frontend" {
+  count = local.deploy ? 1 : 0
+
+  load_balancer_arn = aws_lb.frontend[0].arn
+  port              = local.internal_frontend_port
+  protocol          = "TCP"
+
+  default_action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.internal_frontend[0].arn
+  }
+
+  tags = var.tags
 }

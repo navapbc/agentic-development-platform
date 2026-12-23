@@ -81,10 +81,18 @@ run "the_task_runs_the_image_with_the_inputs_and_no_aws_permission" {
 
   assert {
     condition = (
-      jsondecode(aws_iam_role_policy.execution[0].policy).Statement[1].Resource == var.repository_arn &&
-      length(jsondecode(aws_iam_role_policy.execution[0].policy).Statement) == 3
+      one([for s in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : s.Resource if s.Sid == "PullTheImage"]) == var.repository_arn &&
+      length(jsondecode(aws_iam_role_policy.execution[0].policy).Statement) == 4
     )
     error_message = "The execution role pulls beyond its repository or holds more than pull and logs."
+  }
+
+  assert {
+    condition = (
+      jsonencode(one([for s in jsondecode(aws_iam_role_policy.execution[0].policy).Statement : s if s.Sid == "OnlyInTheDeploymentRegion"])) ==
+      jsonencode({ Sid = "OnlyInTheDeploymentRegion", Effect = "Deny", Action = "ecr:GetAuthorizationToken", Resource = "*", Condition = { StringNotEquals = { "aws:RequestedRegion" = "us-east-1" } } })
+    )
+    error_message = "The execution role can request an ECR token outside the deployment region."
   }
 
   assert {

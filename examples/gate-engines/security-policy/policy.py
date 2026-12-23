@@ -1,9 +1,10 @@
 """Apply an organization's security rules to the lines a change adds, and write SARIF 2.1.0.
 
-The platform runs `bin/scan --against <ref> --json-out <file>` in the checkout. Each rule in the
-TOML rules file is a regular expression matched against every line the change adds to a file its
-path patterns select. The exit status is 0 with or without findings and 2 for a rules file the
-engine cannot load.
+The platform runs `bin/scan --against <ref> --json-out <file>` in the checkout and names the
+unified diff of the change in `GATE_CHANGES_FILE`, so the engine reads the change without running
+git. Each rule in the TOML rules file is a regular expression matched against every line the change
+adds to a file its path patterns select. The exit status is 0 with or without findings and 2 for a
+rules file the engine cannot load or a missing change file.
 """
 
 from __future__ import annotations
@@ -13,11 +14,10 @@ import fnmatch
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 
 TOOL = "security-policy"
@@ -30,7 +30,8 @@ SEVERITY = {
     "medium": ("warning", "5.5"),
     "low": ("note", "2.0"),
 }
-_HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+CHANGES_ENV = "GATE_CHANGES_FILE"
 
 
 class RulesError(ValueError):
@@ -85,61 +86,72 @@ def load_rules(path: Path) -> list[Rule]:
     return rules
 
 
-def _git(args: list[str], cwd: Path) -> str:
-    git = shutil.which("git")
-    if git is None:
-        raise RuntimeError("git is not on PATH")
-    return subprocess.run(
-        [git, "-c", "core.quotePath=false", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=GIT_TIMEOUT_SECONDS,
-        env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
-    ).stdout
+class ChangeError(Exception):
+    """The platform supplied no readable change file."""
 
 
-def change_base(against: str, cwd: Path) -> str:
-    """Return the merge base of the change, so later commits on the base branch are not counted."""
+@dataclass
+class FileChange:
+    """One file of the change: its first changed line, its added lines, and its diff text."""
+
+    first_line: int = 0
+    added: list[tuple[int, str]] = field(default_factory=list)
+    text: list[str] = field(default_factory=list)
+
+
+def read_change(env: Mapping[str, str]) -> str:
+    """Return the unified diff of the change from the file GATE_CHANGES_FILE names."""
+    path = env.get(CHANGES_ENV, "")
+    if not path:
+        raise ChangeError(f"{CHANGES_ENV} is not set, so the change under review is unknown")
     try:
-        return _git(["merge-base", against, "HEAD"], cwd).strip()
-    except subprocess.CalledProcessError:
-        return against
+        return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise ChangeError(f"cannot read the change file {path}: {exc}") from exc
 
 
-def added_lines(against: str, cwd: Path) -> dict[str, list[tuple[int, str]]]:
-    """Return each file's added lines with their line numbers, untracked files included."""
-    added: dict[str, list[tuple[int, str]]] = {}
-    path, line = "", 0
-    diff = _git(
-        ["diff", "--unified=0", "--no-color", "--no-ext-diff", change_base(against, cwd)], cwd
-    )
+def parse_change(diff: str) -> dict[str, FileChange]:
+    """Return each file the change adds or modifies, keyed by its path after the change.
+
+    Hunk line counts decide where a hunk ends, so a content line that starts with `+++ ` is never
+    read as a file header.
+    """
+    files: dict[str, FileChange] = {}
+    current: FileChange | None = None
+    old_left = new_left = line = 0
     for text in diff.splitlines():
-        if text.startswith("+++ "):
+        if old_left > 0 or new_left > 0:
+            if current is not None:
+                current.text.append(text)
+            if text.startswith("+"):
+                if current is not None:
+                    current.added.append((line, text[1:]))
+                line += 1
+                new_left -= 1
+            elif text.startswith("-"):
+                old_left -= 1
+            elif not text.startswith("\\"):
+                line += 1
+                old_left -= 1
+                new_left -= 1
+            continue
+        if text.startswith("diff --git "):
+            current = None
+        elif text.startswith("+++ "):
             path = text[6:] if text.startswith("+++ b/") else ""
+            current = files.setdefault(path, FileChange()) if path else None
         elif hunk := _HUNK.match(text):
-            line = int(hunk.group(1))
-        elif text.startswith("+") and path:
-            added.setdefault(path, []).append((line, text[1:]))
-            line += 1
-    untracked = _git(["ls-files", "--others", "--exclude-standard", "-z"], cwd)
-    for name in filter(None, untracked.split("\0")):
-        content = _text_of(cwd / name)
-        if content is not None:
-            added[name] = list(enumerate(content.splitlines(), start=1))
-    return added
-
-
-def _text_of(path: Path) -> str | None:
-    try:
-        if path.stat().st_size > MAX_UNTRACKED_BYTES:
-            return None
-        data = path.read_bytes()
-    except OSError:
-        return None
-    return None if b"\0" in data[:8192] else data.decode("utf-8", "replace")
+            line = int(hunk.group(3))
+            old_left = 1 if hunk.group(2) is None else int(hunk.group(2))
+            new_left = 1 if hunk.group(4) is None else int(hunk.group(4))
+            if current is not None and not current.first_line:
+                current.first_line = max(line, 1)
+        if current is not None:
+            current.text.append(text)
+    for change in files.values():
+        if change.added:
+            change.first_line = change.added[0][0]
+    return files
 
 
 def scan(rules: list[Rule], added: dict[str, list[tuple[int, str]]]) -> list[Finding]:
@@ -213,7 +225,12 @@ def main(argv: list[str] | None = None) -> int:
     except RulesError as exc:
         print(f"{TOOL}: {exc}", file=sys.stderr)
         return 2
-    findings = scan(rules, added_lines(args.against, Path.cwd()))
+    try:
+        change = parse_change(read_change(os.environ))
+    except ChangeError as exc:
+        print(f"{TOOL}: {exc}", file=sys.stderr)
+        return 2
+    findings = scan(rules, {path: entry.added for path, entry in change.items()})
     Path(args.json_out).write_text(json.dumps(sarif(rules, findings), indent=2), encoding="utf-8")
     print(f"{TOOL}: {len(findings)} finding(s) from {len(rules)} rule(s)", file=sys.stderr)
     return 0

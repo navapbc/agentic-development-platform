@@ -1,4 +1,4 @@
-"""The source-control repositories an environment works on, from config/<env>/repositories.yaml.
+"""The source-control repositories an environment works on, from config/local/repositories.yaml.
 
 Each repository names its source-control backend, its default branch, whether repository
 intelligence indexes it, and the runtime profile whose containers its runs use. A GitHub
@@ -7,13 +7,20 @@ github.yaml. A local repository names the checkout on the host that
 the platform reads and pushes branches into. Inside a container, every repository's checkout
 appears at ``<REPOSITORY_ROOT>/<name>``. On the host, a repository with a path is located at
 that path, so operator commands work on the same checkouts the containers mount.
+
+A GitHub repository marked ci_only carries the tenant's CI bindings and nothing else. The registry
+keeps it apart from the repositories the tenant works on, so no intake, clone, index, push, pull
+request, sandbox template, or repository intelligence path sees it, and require names the reason
+when one asks for it. Only the CI bindings read it, through binding_registry. A ci_only entry
+takes the GitHub host, owner, and token_ref overrides and refuses the fields that apply only to a
+repository the tenant works on.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -33,9 +40,9 @@ CONFIG_NAME = "repositories"
 _PLATFORM_ROOT = Path(__file__).resolve().parents[2]
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _GITHUB_FIELDS = ("host", "owner", "token_ref")
-_FIELDS = frozenset(
-    {"backend", "default_branch", "index", "index_ref", "path", "profile", *_GITHUB_FIELDS}
-)
+_CI_ONLY = "ci_only"
+_CODING_FIELDS = ("default_branch", "index", "index_ref", "path", "profile")
+_FIELDS = frozenset({"backend", _CI_ONLY, *_CODING_FIELDS, *_GITHUB_FIELDS})
 _DEFAULT_FIELDS = frozenset({"backend", "default_branch", "index", "profile"})
 
 
@@ -45,6 +52,21 @@ class UnknownRepositoryError(ConfigError):
     def __init__(self, repo: str) -> None:
         super().__init__(f"repository {repo!r} is not configured in repositories.yaml")
         self.repo = repo
+
+
+class CiOnlyRepositoryError(UnknownRepositoryError):
+    """Raised when a repository repositories.yaml marks ci_only is asked for as a coding target."""
+
+    def __init__(self, repo: str) -> None:
+        ConfigError.__init__(self, ci_only_reason(repo))
+        self.repo = repo
+
+
+def ci_only_reason(repo: str) -> str:
+    return (
+        f"repository {repo!r} is ci_only in repositories.yaml, so it carries CI bindings and the "
+        "platform does not work on it"
+    )
 
 
 @dataclass(frozen=True)
@@ -59,6 +81,7 @@ class Repository:
     owner: str | None = None
     token_ref: str | None = None
     profile: str | None = None
+    ci_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,6 +89,7 @@ class RepositoryRegistry:
     repositories: Mapping[str, Repository]
     root: str
     host_base: Path | None = None
+    ci_only: Mapping[str, Repository] = field(default_factory=dict)
 
     def names(self, backend: str | None = None) -> set[str]:
         return {
@@ -80,8 +104,19 @@ class RepositoryRegistry:
     def require(self, name: str) -> Repository:
         repository = self.repositories.get(name)
         if repository is None:
+            if name in self.ci_only:
+                raise CiOnlyRepositoryError(name)
             raise UnknownRepositoryError(name)
         return repository
+
+    def binding_registry(self) -> RepositoryRegistry:
+        """Return the registry the CI bindings resolve against, which also holds the ci_only
+        repositories."""
+        return RepositoryRegistry(
+            repositories={**self.repositories, **self.ci_only},
+            root=self.root,
+            host_base=self.host_base,
+        )
 
     def backend_for(self, name: str) -> str:
         return self.require(name).backend
@@ -159,6 +194,35 @@ def _unknown(fields: Mapping[str, Any], allowed: frozenset[str], context: str) -
         raise ConfigError(f"repositories.yaml {context} has unknown fields: {', '.join(unknown)}")
 
 
+def _ci_only_repository(key: str, entry: Mapping[str, Any], context: str) -> Repository:
+    """Parse an entry marked ci_only, which takes only the GitHub identity overrides."""
+    coding = [
+        name
+        for name in _CODING_FIELDS
+        if entry.get(name) is not None and not (name == "index" and entry[name] is False)
+    ]
+    if coding:
+        raise ConfigError(
+            f"repositories.yaml {context} is ci_only and sets {', '.join(coding)}, which apply "
+            "only to a repository the tenant works on"
+        )
+    backend = _backend(entry.get("backend"), context) or GITHUB
+    if backend != GITHUB:
+        raise ConfigError(
+            f"repositories.yaml {context} is ci_only and uses the {backend} backend, and only a "
+            "GitHub repository carries CI bindings"
+        )
+    return Repository(
+        name=key,
+        backend=GITHUB,
+        default_branch="",
+        host=_text(entry.get("host"), "host", context),
+        owner=_text(entry.get("owner"), "owner", context),
+        token_ref=_text(entry.get("token_ref"), "token_ref", context),
+        ci_only=True,
+    )
+
+
 def parse_repositories(
     raw: Mapping[str, Any], *, root: str, host_base: Path | None = None
 ) -> RepositoryRegistry:
@@ -170,6 +234,7 @@ def parse_repositories(
     default_profile = _text(defaults.get("profile"), "profile", "defaults")
 
     repositories: dict[str, Repository] = {}
+    ci_only: dict[str, Repository] = {}
     for name, fields in _mapping(raw.get("repositories"), "repositories").items():
         key = str(name)
         if not _NAME.match(key):
@@ -177,6 +242,9 @@ def parse_repositories(
         context = f"repository {key}"
         entry = _mapping(fields, f"repositories.{key}")
         _unknown(entry, _FIELDS, context)
+        if _flag(entry.get(_CI_ONLY), _CI_ONLY, context):
+            ci_only[key] = _ci_only_repository(key, entry, context)
+            continue
         backend = _backend(entry.get("backend"), context) or default_backend
         github = {field: _text(entry.get(field), field, context) for field in _GITHUB_FIELDS}
         path = _text(entry.get("path"), "path", context)
@@ -201,24 +269,28 @@ def parse_repositories(
             index_ref=_text(entry.get("index_ref"), "index_ref", context),
             path=path,
             profile=_text(entry.get("profile"), "profile", context) or default_profile,
-            **github,
+            host=github["host"],
+            owner=github["owner"],
+            token_ref=github["token_ref"],
         )
-    return RepositoryRegistry(repositories=repositories, root=root, host_base=host_base)
+    return RepositoryRegistry(
+        repositories=repositories, root=root, host_base=host_base, ci_only=ci_only
+    )
 
 
 def load_repository_registry(
     settings: Settings | None = None,
     *,
-    environment: str | None = None,
     root: Path | None = None,
+    directory: Path | None = None,
 ) -> RepositoryRegistry:
-    """Load config/<env>/repositories.yaml, the repositories this environment works on.
+    """Load the tenant's repositories.yaml, the repositories the tenant works on.
 
-    Outside the platform image the registry locates each repository at its host path.
+    An explicit directory reads that directory's file. Outside the platform image the registry
+    locates each repository at its host path.
     """
     resolved = settings or get_settings()
-    env = environment or resolved.environment
-    require_current_config(CONFIG_NAME, environment=env, root=root)
-    raw = load_env_config(CONFIG_NAME, environment=env, root=root)
+    require_current_config(CONFIG_NAME, root=root, directory=directory)
+    raw = load_env_config(CONFIG_NAME, root=root, directory=directory)
     host_base = None if in_platform_image() else _PLATFORM_ROOT
     return parse_repositories(raw, root=resolved.repository_root, host_base=host_base)

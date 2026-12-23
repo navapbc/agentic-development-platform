@@ -185,13 +185,18 @@ def _credentials() -> dict[str, dict[str, str]]:
     return {key: {"username": key, "password": f"{key}-pw"} for key in rotation.ROLE_KEYS}
 
 
-def _plan(existing: frozenset[str] = frozenset(), roles: frozenset[str] = frozenset()) -> list[Any]:
+def _plan(
+    existing: frozenset[str] = frozenset(),
+    roles: frozenset[str] = frozenset(),
+    management_login_configured: bool = False,
+) -> list[Any]:
     return rotation.bootstrap_plan(
         _credentials(),
         existing_roles=roles,
         existing_databases=existing,
         platform_database="agent_platform",
         platform_schema="agent_platform",
+        management_login_configured=management_login_configured,
     )
 
 
@@ -223,6 +228,60 @@ def test_bootstrap_makes_the_monitor_role_a_member_of_pg_monitor_after_creating_
     grant = statements.index('GRANT pg_monitor TO "monitor"')
     assert grant > statements.index('CREATE ROLE "monitor" LOGIN')
     assert not any("pg_monitor" in sql for sql in statements[:grant] + statements[grant + 1 :])
+
+
+def test_bootstrap_creates_the_absent_group_roles_without_login():
+    role_step = _plan(roles=frozenset({"platform_readonly"}))[0]
+
+    assert 'CREATE ROLE "tenant_runtime" NOLOGIN' in role_step.statements
+    assert 'CREATE ROLE "platform_service" NOLOGIN' in role_step.statements
+    assert not any('"platform_readonly" NOLOGIN' in sql for sql in role_step.statements)
+
+
+def test_bootstrap_makes_every_platform_login_on_the_platform_tables_a_platform_service_member():
+    statements = list(_plan()[0].statements)
+    granted = {
+        match[1]
+        for sql in statements
+        if (match := re.fullmatch(r'GRANT "platform_service" TO "(\w+)"', sql))
+    }
+
+    assert granted == {"platform_migrator", "platform_app", "tenant_admin"}
+    for role in granted:
+        assert statements.index(f'GRANT "platform_service" TO "{role}"') > statements.index(
+            'CREATE ROLE "platform_service" NOLOGIN'
+        )
+
+
+def test_bootstrap_lets_platform_admin_onboard_tenant_roles_without_a_superuser():
+    statements = list(_plan()[0].statements)
+
+    assert 'CREATE ROLE "tenant_admin" LOGIN CREATEROLE NOSUPERUSER' in statements
+    assert 'GRANT "tenant_runtime" TO "tenant_admin" WITH ADMIN OPTION' in statements
+    assert 'GRANT "rds_iam" TO "tenant_admin" WITH ADMIN OPTION' in statements
+    assert not any("tenant_admin" in sql and "PASSWORD" in sql for sql in statements)
+    existing = _plan(roles=frozenset({"tenant_admin"}))[0].statements
+    assert 'ALTER ROLE "tenant_admin" WITH LOGIN CREATEROLE NOSUPERUSER' in existing
+    assert not any(sql.startswith('CREATE ROLE "tenant_admin"') for sql in existing)
+
+
+def test_bootstrap_leaves_a_management_login_that_has_its_attributes_unaltered():
+    statements = _plan(roles=frozenset({"tenant_admin"}), management_login_configured=True)[
+        0
+    ].statements
+
+    assert not any('ROLE "tenant_admin"' in sql for sql in statements)
+    assert 'GRANT "tenant_runtime" TO "tenant_admin" WITH ADMIN OPTION' in statements
+    assert 'GRANT "rds_iam" TO "tenant_admin" WITH ADMIN OPTION' in statements
+
+
+def test_bootstrap_lets_the_group_roles_connect_to_the_platform_database():
+    statements = [sql for step in _plan() for sql in step.statements]
+
+    assert (
+        'GRANT CONNECT ON DATABASE "agent_platform" TO '
+        '"tenant_runtime", "platform_service", "platform_readonly"'
+    ) in statements
 
 
 def test_bootstrap_installs_pgaudit_in_every_service_database():
@@ -270,9 +329,18 @@ def test_bootstrap_requires_every_service_credential(key):
 
 
 class FakeRdsData:
-    def __init__(self, *, resuming: int = 0, fail_on: str = "") -> None:
+    def __init__(
+        self,
+        *,
+        resuming: int = 0,
+        fail_on: str = "",
+        roles: tuple[str, ...] = (),
+        management_login: tuple[bool, bool] = (False, False),
+    ) -> None:
         self.resuming = resuming
         self.fail_on = fail_on
+        self.roles = roles
+        self.management_login = management_login
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     def _record(self, operation: str, kwargs: dict[str, Any]) -> None:
@@ -286,7 +354,14 @@ class FakeRdsData:
         self._record("execute_statement", kwargs)
         if self.fail_on and kwargs["sql"] == self.fail_on:
             raise RuntimeError("statement failed")
+        if kwargs["sql"] == "SELECT rolname FROM pg_roles":
+            return {"records": [[{"stringValue": role}] for role in self.roles]}
+        if kwargs["sql"] == rotation.MANAGEMENT_LOGIN_ATTRIBUTES:
+            return {"records": [[{"booleanValue": flag} for flag in self.management_login]]}
         return {"records": [[{"booleanValue": True}]]}
+
+    def statements(self) -> list[str]:
+        return [request["sql"] for operation, request in self.calls if "sql" in request]
 
     def begin_transaction(self, **kwargs: Any) -> dict[str, str]:
         self._record("begin_transaction", kwargs)
@@ -327,6 +402,94 @@ def test_postgres_set_secret_sends_the_verifier_through_the_master_secret():
     _, request = client.calls[0]
     assert request["secretArn"] == "master-arn"
     assert request["sql"].startswith('ALTER ROLE "temporal" WITH LOGIN PASSWORD \'SCRAM-SHA-256$')
+
+
+@pytest.mark.parametrize("promoted", [True, False])
+def test_bootstrap_runs_once_no_role_secret_holds_an_unpromoted_pending_version(promoted):
+    secrets = FakeSecrets({"username": "monitor", "password": "old"})
+    if promoted:
+        secrets.stage("v2", {"username": "monitor", "password": "new"})
+        secrets.update_secret_version_stage(RemoveFromVersionId="v1", MoveToVersionId="v2")
+    client = FakeRdsData()
+
+    rotation.run_bootstrap(
+        _data_api(client),
+        secrets,
+        {key: f"arn:aws:secretsmanager:r:1:secret:db/{key}" for key in rotation.ROLE_KEYS},
+        platform_database="agent_platform",
+        platform_schema="agent_platform",
+    )
+
+    assert client.calls
+
+
+def _bootstrap(client: FakeRdsData) -> dict[str, Any]:
+    return rotation.run_bootstrap(
+        _data_api(client),
+        FakeSecrets({"username": "monitor", "password": "pw"}),
+        {key: f"arn:aws:secretsmanager:r:1:secret:db/{key}" for key in rotation.ROLE_KEYS},
+        platform_database="agent_platform",
+        platform_schema="agent_platform",
+    )
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_bootstrap_alters_the_management_login_only_while_it_lacks_its_attributes(configured):
+    client = FakeRdsData(roles=("tenant_admin",), management_login=(configured, False))
+
+    _bootstrap(client)
+
+    statements = client.statements()
+    altered = [sql for sql in statements if sql.startswith('ALTER ROLE "tenant_admin"')]
+    assert bool(altered) is not configured
+    for role in ("tenant_runtime", "rds_iam"):
+        assert f'GRANT "{role}" TO "tenant_admin" WITH ADMIN OPTION' in statements
+
+
+def test_bootstrap_refuses_a_management_login_that_bypasses_row_level_security():
+    client = FakeRdsData(roles=("tenant_admin",), management_login=(True, True))
+
+    with pytest.raises(rotation.RotationError, match="row-level security"):
+        _bootstrap(client)
+
+    assert not any(sql.startswith("GRANT") for sql in client.statements())
+
+
+def test_bootstrap_refuses_while_a_role_secret_is_rotating():
+    secrets = FakeSecrets({"username": "monitor", "password": "old"})
+    secrets.stage("v2", {"username": "monitor", "password": "new"})
+    client = FakeRdsData()
+
+    with pytest.raises(rotation.RotationError, match="monitor role secret") as refused:
+        rotation.run_bootstrap(
+            _data_api(client),
+            secrets,
+            {"monitor": "arn:aws:secretsmanager:r:1:secret:db/monitor-x"},
+            platform_database="agent_platform",
+            platform_schema="agent_platform",
+        )
+    remedy = "aws secretsmanager rotate-secret --secret-id arn:aws:secretsmanager:r:1:secret:db/"
+    assert f"{remedy}monitor-x" in str(refused.value)
+    assert client.calls == []
+
+
+def test_bootstrap_refuses_a_master_user_named_like_the_management_plane_login():
+    class MasterNamedTenantAdmin(FakeRdsData):
+        def execute_statement(self, **kwargs: Any) -> dict[str, Any]:
+            self._record("execute_statement", kwargs)
+            return {"records": [[{"stringValue": rotation.PLATFORM_ADMIN}]]}
+
+    client = MasterNamedTenantAdmin()
+
+    with pytest.raises(rotation.RotationError, match="master user"):
+        rotation.run_bootstrap(
+            _data_api(client),
+            FakeSecrets({"username": "monitor", "password": "old"}),
+            {"monitor": "arn:aws:secretsmanager:r:1:secret:db/monitor-x"},
+            platform_database="agent_platform",
+            platform_schema="agent_platform",
+        )
+    assert [request["sql"] for _, request in client.calls] == ["SELECT current_user"]
 
 
 class FakeElastiCache:

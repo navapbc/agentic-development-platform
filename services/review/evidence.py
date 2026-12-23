@@ -26,6 +26,7 @@ from services.review.classification import (
 PLAN_COMPONENT = "plan"
 PULL_REQUEST_SUMMARY_COMPONENT = "pull-request-summary"
 APPROVAL_COMPONENT = "approval"
+DECISION_COMPONENT = "decision"
 PROMPT_REFERENCE_COMPONENT = "prompt-reference"
 BUILD_AND_TEST_COMPONENT = "build-and-test"
 
@@ -129,7 +130,8 @@ class ObjectStoreWriter:
 
     A repeated write of the same key is idempotent, and each written object carries an
     Object Lock retention that a delete or an overwrite cannot bypass within the window.
-    Shared by the evidence sink and the audit path so both write the same way.
+    Shared by the evidence sink and the audit path so both write the same way. Every call it
+    makes is one PutObject or GetObjectLockConfiguration, so a writer needs no s3:ListBucket.
     """
 
     def __init__(self, settings: Settings | None = None) -> None:
@@ -153,56 +155,62 @@ class ObjectStoreWriter:
             )
         return self._client
 
+    def _encryption(self) -> dict[str, str]:
+        key = self._settings.tenant_kms_key_arn
+        return {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": key} if key else {}
+
     def put_locked(self, key: str, body: bytes, *, retention_days: int) -> str:
-        """Write ``body`` at ``key`` under Object Lock, skipping a re-put of the same key."""
+        """Write ``body`` at ``key`` under Object Lock unless the key already holds an object.
+
+        The write is conditional on the key being absent, so a repeated write answers 412 and
+        leaves the first object in place. A tenant process encrypts with its tenant's key, and a
+        process without one leaves the encryption to the bucket's default.
+        """
         from botocore.exceptions import ClientError
 
         client = self._get_client()
         bucket = self.bucket
-        location = f"s3://{bucket}/{key}"
-        try:
-            client.head_object(Bucket=bucket, Key=key)
-            return location
-        except ClientError as exc:
-            if exc.response.get("Error", {}).get("Code") not in ("404", "NoSuchKey", "NotFound"):
-                raise
         retain_until = datetime.now(UTC) + timedelta(days=retention_days)
-        client.put_object(
-            Bucket=bucket,
-            Key=key,
-            Body=body,
-            ContentType="application/json",
-            ObjectLockMode=self._settings.evidence_object_lock_mode,
-            ObjectLockRetainUntilDate=retain_until,
-        )
-        return location
+        try:
+            client.put_object(
+                Bucket=bucket,
+                Key=key,
+                Body=body,
+                ContentType="application/json",
+                ObjectLockMode=self._settings.evidence_object_lock_mode,
+                ObjectLockRetainUntilDate=retain_until,
+                IfNoneMatch="*",
+                **self._encryption(),
+            )
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "PreconditionFailed":
+                raise
+        return f"s3://{bucket}/{key}"
 
     def check_reachable_and_locked(self) -> None:
-        """Raise EvidenceObjectStoreConfigError when the bucket is unreachable or unlocked."""
+        """Raise EvidenceObjectStoreConfigError when the bucket is unreachable or unlocked.
+
+        Reading the lock configuration reaches the bucket, so one call answers both.
+        """
         from botocore.exceptions import BotoCoreError, ClientError
 
         client = self._get_client()
         try:
-            client.head_bucket(Bucket=self.bucket)
-        except (ClientError, BotoCoreError) as exc:
-            raise EvidenceObjectStoreConfigError(
-                f"evidence bucket {self.bucket!r} is not reachable"
-            ) from exc
-        try:
             client.get_object_lock_configuration(Bucket=self.bucket)
         except (ClientError, BotoCoreError) as exc:
             raise EvidenceObjectStoreConfigError(
-                f"evidence bucket {self.bucket!r} does not have Object Lock enabled"
+                f"evidence bucket {self.bucket!r} is unreachable or does not have Object Lock "
+                f"enabled: {exc}"
             ) from exc
 
 
 class ObjectStoreEvidenceSink:
     """Persist each evidence object to an S3-compatible store under Object Lock.
 
-    The object is keyed by the record's execution and content hash, so a repeated write of
-    the same content for one execution is idempotent, and each execution's index row locates
-    an object whose body names that execution. The object location is then recorded on the
-    Postgres index so a reader resolves the object by id.
+    The object is keyed by the process's tenant and the record's execution and content hash, so
+    a repeated write of the same content for one execution is idempotent, and each execution's
+    index row locates an object whose body names that execution. The object location is then
+    recorded on the Postgres index so a reader resolves the object by id.
     """
 
     def __init__(
@@ -223,7 +231,7 @@ class ObjectStoreEvidenceSink:
 
     async def persist(self, record: EvidenceRecord) -> str:
         record = resolve_retention(record, self._settings)
-        key = evidence_object_key(record)
+        key = evidence_object_key(self._settings.tenant, record)
         body = json.dumps(_serialize(record), sort_keys=True).encode("utf-8")
         location = await asyncio.to_thread(
             self._writer.put_locked, key, body, retention_days=self._retention_days(record)
@@ -231,8 +239,18 @@ class ObjectStoreEvidenceSink:
         return await self._index.persist(replace(record, location=location))
 
 
-def evidence_object_key(record: EvidenceRecord) -> str:
-    return f"evidence/{record.execution_id}/{record.content_hash}"
+def evidence_object_key(tenant: str, record: EvidenceRecord) -> str:
+    return f"tenants/{tenant}/evidence/{record.execution_id}/{record.content_hash}"
+
+
+def _audit_object_key(event: dict[str, Any]) -> str:
+    """Key an audit event under its tenant's prefix, or the platform's for an event of no tenant.
+
+    Only platform roles write the platform prefix.
+    """
+    tenant = str(event.get("tenant") or "")
+    prefix = f"tenants/{tenant}" if tenant else "platform"
+    return f"{prefix}/audit/{event['event_id']}"
 
 
 def _serialize(record: EvidenceRecord) -> dict[str, Any]:
@@ -252,17 +270,16 @@ async def persist_audit_object(
     settings: Settings | None = None,
     writer: ObjectStoreWriter | None = None,
 ) -> str | None:
-    """Write an audit event to the object store under Object Lock, keyed by its event id.
+    """Write an audit event to the object store under Object Lock and return its location.
 
-    A no-op when the object store is disabled. The object is content-addressed by the
-    event id, which is unique, so the Postgres row remains the queryable index and a
-    reader resolves the object at ``audit/<event_id>`` without an extra column.
+    A no-op that returns None when the object store is disabled. The object is keyed by the
+    event's tenant and id, and the audit row stores the returned location, which a reader
+    resolves the object through.
     """
     resolved = settings or get_settings()
     if not resolved.evidence_object_store_enabled:
         return None
-    event_id = str(event["event_id"])
-    key = f"audit/{event_id}"
+    key = _audit_object_key(event)
     body = json.dumps(event, sort_keys=True, default=str).encode("utf-8")
     store = writer or ObjectStoreWriter(resolved)
     retention_days = resolved.evidence_retention_classification_days.get(

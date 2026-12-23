@@ -63,6 +63,19 @@ def test_a_comment_is_posted_as_an_adf_document() -> None:
     assert "Draft pull request opened" in json.dumps(body)
 
 
+def test_a_markdown_comment_posts_headings_and_links_as_adf_nodes() -> None:
+    jira = _Jira()
+    jira.queue(httpx.Response(201, json={"id": "11"}))
+
+    jira.client().add_comment("ADP-1", "## Pull request opened\n\n[PR #3](https://gh/pr/3)")
+
+    nodes = [node for node in _body(jira.requests[0])["body"]["content"] if node["content"]]
+    assert nodes[0]["type"] == "heading"
+    link = nodes[1]["content"][0]
+    assert link["text"] == "PR #3"
+    assert link["marks"] == [{"type": "link", "attrs": {"href": "https://gh/pr/3"}}]
+
+
 def test_comments_are_read_across_pages() -> None:
     jira = _Jira()
     jira.queue(

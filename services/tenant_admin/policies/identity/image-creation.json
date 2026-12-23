@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "CreateAndTagTheTenantRepositories",
+      "Effect": "Allow",
+      "Action": ["ecr:CreateRepository", "ecr:TagResource"],
+      "Resource": "arn:${partition}:ecr:${region}:${account_id}:repository/${name_prefix}/tenants/${tenant}/*"
+    },
+    {
+      "Sid": "EncryptWithTheTenantKey",
+      "Effect": "Allow",
+      "Action": ["kms:CreateGrant", "kms:RetireGrant", "kms:DescribeKey"],
+      "Resource": "${tenant_kms_key_arn}"
+    },
+    {
+      "Sid": "OnlyInTheDeploymentRegion",
+      "Effect": "Deny",
+      "Action": ["kms:CreateGrant", "kms:RetireGrant", "kms:DescribeKey"],
+      "Resource": "*",
+      "Condition": {"StringNotEquals": {"aws:RequestedRegion": "${region}"}}
+    }
+  ]
+}

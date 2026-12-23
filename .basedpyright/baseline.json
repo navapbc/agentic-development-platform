@@ -94,16 +94,6 @@
                 }
             }
         ],
-        "./services/orchestration/langgraph/service.py": [
-            {
-                "code": "reportIncompatibleMethodOverride",
-                "range": {
-                    "startColumn": 8,
-                    "endColumn": 19,
-                    "lineCount": 1
-                }
-            }
-        ],
         "./services/repository_intelligence/context_builder/context_service.py": [
             {
                 "code": "reportArgumentType",

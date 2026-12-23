@@ -4,6 +4,9 @@
 # by a different model family. Each deployment declares its per-token price, the
 # us-east-1 regional on-demand rate, because the pinned LiteLLM image's cost map
 # predates the Claude 5.5 models and would otherwise record every call at zero.
+# rebar's gateway path sends no cache_control, so LiteLLM marks the system prompt of
+# each review tier as a Bedrock cache point, and those tiers declare the cache write
+# and read rates, 1.25 and 0.1 times the input rate.
 
 model_list:
   - model_name: planning-model
@@ -26,6 +29,11 @@ model_list:
       aws_region_name: us-east-1
       input_cost_per_token: 2.20e-06
       output_cost_per_token: 1.10e-05
+      cache_creation_input_token_cost: 2.75e-06
+      cache_read_input_token_cost: 2.20e-07
+      cache_control_injection_points:
+        - location: message
+          role: system
 
   - model_name: security-review-model
     litellm_params:
@@ -33,6 +41,11 @@ model_list:
       aws_region_name: us-east-1
       input_cost_per_token: 4.40e-06
       output_cost_per_token: 2.20e-05
+      cache_creation_input_token_cost: 5.50e-06
+      cache_read_input_token_cost: 4.40e-07
+      cache_control_injection_points:
+        - location: message
+          role: system
 
   - model_name: evaluation-model
     litellm_params:
@@ -40,6 +53,11 @@ model_list:
       aws_region_name: us-east-1
       input_cost_per_token: 4.40e-06
       output_cost_per_token: 2.20e-05
+      cache_creation_input_token_cost: 5.50e-06
+      cache_read_input_token_cost: 4.40e-07
+      cache_control_injection_points:
+        - location: message
+          role: system
 
   - model_name: classification-summary
     litellm_params:
@@ -76,4 +94,7 @@ router_settings:
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY
+  # Refuse a call whose budget reservation or spend read fails, so concurrent calls cannot pass
+  # a run or team budget while the spend store is unavailable.
+  fail_closed_budget_enforcement: true
   store_prompts_in_spend_logs: false

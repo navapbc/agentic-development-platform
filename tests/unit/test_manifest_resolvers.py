@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import httpx
+import pytest
 from services.orchestration.temporal_activities.bedrock import resolve_logical_models
 from services.orchestration.temporal_activities.review import review_prompt_versions
+from tests.support import SERVICE_MODEL_KEY, broker_model_keys
 
 
 def test_prompt_versions_map_enabled_review_gates():
@@ -25,13 +27,17 @@ def test_prompt_versions_ignore_unknown_gate_names():
 
 class _Settings:
     litellm_base_url = "http://litellm:4000"
-    litellm_master_key = "test-key"
+
+
+@pytest.fixture(autouse=True)
+def _tenant_broker(monkeypatch):
+    broker_model_keys(monkeypatch)
 
 
 async def test_resolve_logical_models_maps_logical_to_concrete():
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/model/info"
-        assert request.headers["Authorization"] == "Bearer test-key"
+        assert request.headers["Authorization"] == f"Bearer {SERVICE_MODEL_KEY}"
         return httpx.Response(
             200,
             json={
@@ -75,14 +81,16 @@ async def test_resolve_logical_models_skips_unmapped_names():
     assert resolved == {}
 
 
-def test_litellm_auth_headers_are_shared_across_planner_calls():
-    from dataclasses import dataclass
+async def test_an_unreachable_litellm_fails_the_model_lookup_as_a_litellm_model_path_outage():
+    import httpx
+    from services.orchestration.model_path import model_unavailable_hop
 
-    from services.orchestration.temporal_activities.bedrock import _litellm_auth_headers
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("timed out", request=request)
 
-    @dataclass
-    class _Settings:
-        litellm_master_key: str
+    with pytest.raises(Exception) as raised:
+        await resolve_logical_models(
+            ["planning"], settings=_Settings(), transport=httpx.MockTransport(refuse)
+        )
 
-    headers = _litellm_auth_headers(_Settings(litellm_master_key="k-123"))
-    assert headers == {"Authorization": "Bearer k-123"}
+    assert model_unavailable_hop(raised.value) == "litellm"

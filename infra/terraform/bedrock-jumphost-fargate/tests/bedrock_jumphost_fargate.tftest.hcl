@@ -142,3 +142,16 @@ run "the_secrets_statement_names_only_the_injected_secrets" {
     error_message = "The Secrets statement reaches beyond the injected secret."
   }
 }
+
+run "the_cluster_runs_the_container_insights_level_it_is_given" {
+  command = plan
+
+  variables {
+    container_insights = "enhanced"
+  }
+
+  assert {
+    condition     = one([for s in aws_ecs_cluster.this[0].setting : s.value if s.name == "containerInsights"]) == "enhanced"
+    error_message = "The jumphost cluster does not run the Container Insights level container_insights names."
+  }
+}

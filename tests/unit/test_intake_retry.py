@@ -180,7 +180,7 @@ async def test_temporal_probe_reports_unknown_when_the_connection_fails(monkeypa
         raise OSError("connect call failed")
 
     monkeypatch.setattr(Client, "connect", _boom)
-    settings = hermetic_settings(temporal_host="temporal:7233", temporal_namespace="default")
+    settings = hermetic_settings(temporal_host="temporal:7233")
 
     probe = temporal_workflow_liveness(settings)
 
@@ -491,13 +491,14 @@ async def test_failing_stale_executions_touches_only_the_tenant_s_executions():
     assert engine.params["tenant_1"] == "alpha"
 
 
-async def test_the_untenanted_store_fails_only_executions_without_a_tenant():
+async def test_the_untenanted_store_fails_only_executions_recorded_with_the_empty_tenant():
     engine = _StatementCapturingEngine(rowcount=1)
     store = PostgresIntakeRetryStore(cast(AsyncEngine, engine), tenant="")
 
     await store.mark_non_terminal_failed("ADEV-1")
 
-    assert "agent_platform.executions.tenant IS NULL" in engine.sql
+    assert "agent_platform.executions.tenant = %(tenant_1)s" in engine.sql
+    assert engine.params["tenant_1"] == ""
 
 
 async def test_clearing_intake_dedup_spares_another_tenant_s_record():

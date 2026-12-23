@@ -9,10 +9,24 @@ from pathlib import Path
 import pytest
 from scripts import clickhouse_certs
 from scripts import temporal_certs as certs
+from services import process
 
 pytestmark = pytest.mark.skipif(shutil.which("openssl") is None, reason="needs the openssl CLI")
 
 NAME = "clickhouse.data.platform.internal"
+
+
+def _certificate_text(path: Path) -> str:
+    """Return the certificate as the openssl CLI prints it, an oracle independent of the issuer."""
+    return process.run(
+        ["openssl", "x509", "-in", str(path), "-noout", "-text"],
+        timeout=process.SHORT_COMMAND_TIMEOUT_SECONDS,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
 OUTPUT = {"tls_secret_arn": "arn:clickhouse-tls", "server_name": NAME}
 
 
@@ -55,7 +69,7 @@ def test_the_certificate_comes_from_the_ca_already_in_the_directory(tmp_path) ->
     _issue(directory)
 
     assert (directory / certs.CA).read_text() == ca_before
-    text = certs._certificate_text(directory / clickhouse_certs.CERTIFICATE)
+    text = _certificate_text(directory / clickhouse_certs.CERTIFICATE)
     assert f"DNS:{NAME}" in text and "IP Address:127.0.0.1" in text
     secrets = _Secrets()
     clickhouse_certs.put(directory, OUTPUT, secrets)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import pytest
 import yaml
 from observability import (
@@ -19,7 +20,12 @@ from observability import (
     token_cost_usd,
 )
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from tests.support import capture_evidence
+from tests.support import (
+    RUN_MODEL_KEY,
+    SERVICE_MODEL_KEY,
+    broker_model_keys,
+    capture_evidence,
+)
 
 _LITELLM_CONFIG = (
     Path(__file__).resolve().parents[2] / "config" / "platform" / "litellm-config.yaml"
@@ -73,6 +79,17 @@ class _FakeResponse:
         return self._data
 
 
+class _Httpx:
+    """The httpx module as the activity sees it, with the gateway client replaced, so the broker
+    client keeps the module's own."""
+
+    def __init__(self, client) -> None:
+        self.AsyncClient = client
+
+    def __getattr__(self, name: str):
+        return getattr(httpx, name)
+
+
 class _FakeClient:
     def __init__(self, captured: dict, data: dict) -> None:
         self._captured = captured
@@ -86,7 +103,41 @@ class _FakeClient:
 
     async def post(self, url: str, json: dict, headers: dict) -> _FakeResponse:
         self._captured["json"] = json
+        self._captured["headers"] = headers
         return _FakeResponse(self._data)
+
+
+@pytest.fixture(autouse=True)
+def _tenant_broker(monkeypatch) -> list[tuple[str, dict]]:
+    requests: list[tuple[str, dict]] = []
+    broker_model_keys(monkeypatch, requests)
+    return requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("execution_id", "key", "broker_request"),
+    [
+        ("exec-7", RUN_MODEL_KEY, ("/v1/run-keys", {"execution_id": "exec-7"})),
+        (None, SERVICE_MODEL_KEY, ("/v1/service-key", {})),
+    ],
+)
+async def test_invoke_model_presents_the_run_key_with_an_execution_and_the_service_key_without(
+    monkeypatch, _tenant_broker, execution_id, key, broker_request
+) -> None:
+    from services.orchestration.temporal_activities import bedrock
+
+    captured: dict = {}
+    answer = {"choices": [{"message": {"content": "ok"}}], "model": "m", "usage": {}}
+    monkeypatch.setattr(bedrock, "httpx", _Httpx(lambda **_: _FakeClient(captured, answer)))
+    capture_evidence(monkeypatch)
+
+    await bedrock.invoke_model(
+        bedrock.ModelRequest(logical_model="planning-model", prompt="hi", execution_id=execution_id)
+    )
+
+    assert captured["headers"] == {"Authorization": f"Bearer {key}"}
+    assert _tenant_broker == [broker_request]
 
 
 @pytest.mark.asyncio
@@ -103,11 +154,7 @@ async def test_invoke_model_sends_metadata_and_stamps_the_span(monkeypatch) -> N
         "model": "bedrock/claude-x",
         "usage": {"prompt_tokens": 11, "completion_tokens": 4},
     }
-    monkeypatch.setattr(
-        bedrock.httpx,
-        "AsyncClient",
-        lambda **_: _FakeClient(captured, response_data),
-    )
+    monkeypatch.setattr(bedrock, "httpx", _Httpx(lambda **_: _FakeClient(captured, response_data)))
     capture_evidence(monkeypatch)
 
     result = await bedrock.invoke_model(
@@ -137,6 +184,33 @@ async def test_invoke_model_sends_metadata_and_stamps_the_span(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
+async def test_invoke_model_refuses_an_answer_cut_off_at_max_tokens(monkeypatch) -> None:
+    from services.orchestration.temporal_activities import bedrock
+    from temporalio.exceptions import ApplicationError
+
+    response_data = {
+        "choices": [{"message": {"content": "# Plan\n\n1. **"}, "finish_reason": "length"}],
+        "model": "bedrock/claude-x",
+        "usage": {"prompt_tokens": 60, "completion_tokens": 2048},
+    }
+    monkeypatch.setattr(bedrock, "httpx", _Httpx(lambda **_: _FakeClient({}, response_data)))
+    capture_evidence(monkeypatch)
+
+    with pytest.raises(ApplicationError, match="max_tokens 2048") as raised:
+        await bedrock.invoke_model(
+            bedrock.ModelRequest(
+                logical_model="planning-model", prompt="plan", max_tokens=2048, stage="plan"
+            )
+        )
+
+    assert raised.value.non_retryable
+    assert raised.value.type == "ModelOutputTruncated"
+    assert "Raise PLAN_MAX_TOKENS in services/orchestration/temporal_workflows/review.py" in str(
+        raised.value
+    )
+
+
+@pytest.mark.asyncio
 async def test_invoke_model_resolves_a_system_prompt(monkeypatch) -> None:
     from services.orchestration.temporal_activities import bedrock
     from services.prompts import StaticPromptStore, set_store
@@ -152,11 +226,7 @@ async def test_invoke_model_resolves_a_system_prompt(monkeypatch) -> None:
         "model": "bedrock/claude-x",
         "usage": {"prompt_tokens": 3, "completion_tokens": 2},
     }
-    monkeypatch.setattr(
-        bedrock.httpx,
-        "AsyncClient",
-        lambda **_: _FakeClient(captured, response_data),
-    )
+    monkeypatch.setattr(bedrock, "httpx", _Httpx(lambda **_: _FakeClient(captured, response_data)))
     capture_evidence(monkeypatch)
 
     await bedrock.invoke_model(
@@ -183,23 +253,28 @@ async def test_invoke_model_resolves_a_system_prompt(monkeypatch) -> None:
     reset_for_testing()
 
 
-@pytest.mark.asyncio
-async def test_invoke_model_names_the_gateway_when_it_cannot_be_reached(monkeypatch) -> None:
-    """A bare ConnectError names a port, not the service the operator has to start."""
-    import httpx
+def _refusing_gateway(monkeypatch, error: Exception):
     from services.orchestration.temporal_activities import bedrock
-    from temporalio.exceptions import ApplicationError
 
     class _RefusingClient(_FakeClient):
         async def post(self, url: str, json: dict, headers: dict) -> _FakeResponse:
-            raise httpx.ConnectError("[Errno 61] Connection refused")
+            raise error
 
-    monkeypatch.setattr(bedrock.httpx, "AsyncClient", lambda **_: _RefusingClient({}, {}))
+    monkeypatch.setattr(bedrock, "httpx", _Httpx(lambda **_: _RefusingClient({}, {})))
     monkeypatch.setattr(
         bedrock,
         "get_settings",
-        lambda: SimpleNamespace(litellm_base_url="http://localhost:4000", litellm_master_key=""),
+        lambda: SimpleNamespace(litellm_base_url="http://localhost:4000"),
     )
+    return bedrock
+
+
+@pytest.mark.asyncio
+async def test_invoke_model_names_the_gateway_when_its_answer_breaks_off(monkeypatch) -> None:
+    import httpx
+    from temporalio.exceptions import ApplicationError
+
+    bedrock = _refusing_gateway(monkeypatch, httpx.ReadError("connection reset by peer"))
 
     with pytest.raises(ApplicationError) as caught:
         await bedrock.invoke_model(
@@ -210,8 +285,37 @@ async def test_invoke_model_names_the_gateway_when_it_cannot_be_reached(monkeypa
     assert "LiteLLM model gateway" in message
     assert "http://localhost:4000" in message
     assert "inv local-up" in message
-    assert "Connection refused" in message
+    assert "connection reset by peer" in message
     assert caught.value.type == "LiteLLMUnreachable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        "[Errno 61] Connection refused",
+        "[Errno 8] nodename nor servname provided, or not known",
+    ],
+)
+async def test_invoke_model_fails_at_once_when_it_cannot_connect_to_the_gateway(
+    monkeypatch, error: str
+) -> None:
+    import httpx
+    from services.orchestration.model_path import model_unavailable_hop
+    from temporalio.exceptions import ApplicationError
+
+    bedrock = _refusing_gateway(monkeypatch, httpx.ConnectError(error))
+
+    with pytest.raises(ApplicationError) as caught:
+        await bedrock.invoke_model(
+            bedrock.ModelRequest(logical_model="planning-model", prompt="hello")
+        )
+
+    assert caught.value.type == "ModelUnavailable"
+    assert caught.value.non_retryable is True
+    assert model_unavailable_hop(caught.value) == "litellm"
+    assert "http://localhost:4000" in str(caught.value)
+    assert error in str(caught.value)
 
 
 def test_token_cost_discounts_cached_tokens():
@@ -284,3 +388,27 @@ def test_review_gate_metadata_carries_usage():
     assert result.metadata["llm_calls"] == 1
     assert result.metadata["cost_usd"] == 0.25
     assert result.metadata["model_id"] == "bedrock/us.amazon.nova-lite-v1:0"
+
+
+def test_the_plan_stage_max_tokens_source_names_the_constant_the_plan_stage_sends() -> None:
+    import ast
+    import inspect
+
+    from services.orchestration.temporal_activities.bedrock import STAGE_MAX_TOKENS_SOURCES
+    from services.orchestration.temporal_workflows import review
+
+    name, path = STAGE_MAX_TOKENS_SOURCES["plan"].split(" in ")
+    assert review.__file__.endswith(path)
+    plan_requests = [
+        {keyword.arg: keyword.value for keyword in node.keywords}
+        for node in ast.walk(ast.parse(inspect.getsource(review)))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "id", "") == "ModelRequest"
+        and any(
+            keyword.arg == "stage" and getattr(keyword.value, "value", "") == "plan"
+            for keyword in node.keywords
+        )
+    ]
+
+    assert plan_requests
+    assert all(getattr(request.get("max_tokens"), "id", "") == name for request in plan_requests)

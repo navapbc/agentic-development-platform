@@ -24,6 +24,14 @@ locals {
       useFipsEndpoint = var.use_fips_endpoints
     })
   }
+
+  # In strict mode the kubelet probes reach a pod only through a NetworkPolicy that selects it,
+  # and kube-system holds no platform object, so the add-ons whose pods are not host-networked run
+  # in namespaces of their own. EKS sets an add-on's namespace only when it creates the add-on.
+  addon_namespaces = {
+    coredns            = "coredns"
+    aws-efs-csi-driver = "aws-efs-csi-driver"
+  }
 }
 
 resource "aws_eks_addon" "before_nodes" {
@@ -58,6 +66,13 @@ resource "aws_eks_addon" "after_nodes" {
   configuration_values        = each.value
   resolve_conflicts_on_create = "OVERWRITE"
   resolve_conflicts_on_update = "OVERWRITE"
+
+  dynamic "namespace_config" {
+    for_each = contains(keys(local.addon_namespaces), each.key) ? [local.addon_namespaces[each.key]] : []
+    content {
+      namespace = namespace_config.value
+    }
+  }
 
   dynamic "pod_identity_association" {
     for_each = { for name, identity in local.pod_identities : name => identity if identity.addon == each.key }

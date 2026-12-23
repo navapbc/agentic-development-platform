@@ -1,30 +1,41 @@
 """Generate, check, and store the Temporal TLS certificates.
 
-`generate` issues a self-signed CA with a frontend and an internode certificate into a
-directory outside the repository. `put` checks a directory, generated or supplied by the
-organization's PKI under the same file names, and writes it to the Secrets Manager secrets the
-`temporal-control-plane` module creates. With `--import-to-acm` it also imports the internode
-certificate into ACM, re-importing into the tracked ARN on rotation, so ACM reports its expiry.
-ACM never returns the key of an imported certificate, so the server always reads the
-certificates from Secrets Manager. Certificate material never passes through Terraform.
+`generate` issues a self-signed CA with a frontend and an internode certificate, and a UI
+certificate on request, into a directory outside the repository. `put` checks a directory,
+generated or supplied by the organization's PKI under the same file names, and writes it to the
+Secrets Manager secrets the `temporal-control-plane` module creates. With `--import-to-acm` it
+also imports the internode certificate into ACM, re-importing into the tracked ARN on rotation,
+so ACM reports its expiry. ACM never returns the key of an imported certificate, so the server
+always reads the certificates from Secrets Manager. Certificate material never passes through
+Terraform.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
+import ipaddress
 import json
 import os
 import secrets
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cryptography import x509
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.types import (
+    CertificateIssuerPublicKeyTypes,
+    CertificatePublicKeyTypes,
+    PrivateKeyTypes,
+)
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from services import process
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 COMPOSITION_ROOT = REPO_ROOT / "infra" / "terraform" / "examples" / "private-bedrock"
-OPENSSL_TIMEOUT_SECONDS = process.SHORT_COMMAND_TIMEOUT_SECONDS
 
 CA = "ca.pem"
 CA_KEY = "ca-key.pem"
@@ -39,73 +50,134 @@ INTERNAL_KEY = "internal-key.pem"
 
 SERVER_AUTH = "TLS Web Server Authentication"
 CLIENT_AUTH = "TLS Web Client Authentication"
-
-_EXTENSIONS = """\
-[req]
-distinguished_name = dn
-prompt = no
-
-[dn]
-CN = Temporal
-
-[ca]
-basicConstraints = critical,CA:TRUE
-keyUsage = critical,keyCertSign,cRLSign
-subjectKeyIdentifier = hash
-
-[frontend]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth
-subjectAltName = {frontend_sans}
-authorityKeyIdentifier = keyid
-subjectKeyIdentifier = hash
-
-[ui]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth
-subjectAltName = {ui_sans}
-authorityKeyIdentifier = keyid
-subjectKeyIdentifier = hash
-
-[internal]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth
-subjectAltName = {internal_sans}
-authorityKeyIdentifier = keyid
-subjectKeyIdentifier = hash
-
-[internode]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,digitalSignature
-extendedKeyUsage = serverAuth,clientAuth
-subjectAltName = {internode_sans}
-authorityKeyIdentifier = keyid
-subjectKeyIdentifier = hash
-"""
+_USAGES = {
+    SERVER_AUTH: ExtendedKeyUsageOID.SERVER_AUTH,
+    CLIENT_AUTH: ExtendedKeyUsageOID.CLIENT_AUTH,
+}
+_PROFILES = {
+    "frontend": (SERVER_AUTH,),
+    "ui": (SERVER_AUTH,),
+    "internal": (SERVER_AUTH,),
+    "internode": (SERVER_AUTH, CLIENT_AUTH),
+}
+_CHAIN_DEPTH = 10
 
 
 class CertificateError(Exception):
     """A certificate directory or an operation on it cannot be used."""
 
 
-def _openssl(*args: str) -> str:
-    result = process.run(
-        ["openssl", *args], timeout=OPENSSL_TIMEOUT_SECONDS, capture_output=True, text=True
-    )
-    if result.returncode != 0:
-        raise CertificateError(f"openssl {args[0]} failed: {result.stderr.strip()}")
-    return result.stdout
-
-
-def _sans(names: list[str]) -> str:
-    return ",".join(f"DNS:{name}" for name in names)
-
-
 def _inside(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
+
+
+def _now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _read_certificates(path: Path) -> list[x509.Certificate]:
+    try:
+        certificates = x509.load_pem_x509_certificates(path.read_bytes())
+    except (OSError, ValueError) as exc:
+        raise CertificateError(f"{path.name} holds no readable PEM certificate: {exc}") from exc
+    return certificates
+
+
+def _read_certificate(path: Path) -> x509.Certificate:
+    return _read_certificates(path)[0]
+
+
+def _read_key(path: Path) -> PrivateKeyTypes:
+    try:
+        return serialization.load_pem_private_key(path.read_bytes(), password=None)
+    except (OSError, ValueError, TypeError) as exc:
+        raise CertificateError(f"{path.name} holds no readable unencrypted PEM key: {exc}") from exc
+
+
+def _new_key(path: Path) -> ec.EllipticCurvePrivateKey:
+    key = ec.generate_private_key(ec.SECP384R1())
+    path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return key
+
+
+def _builder(
+    subject: str, issuer: x509.Name, public_key: CertificateIssuerPublicKeyTypes, days: int
+) -> x509.CertificateBuilder:
+    now = _now()
+    return (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)]))
+        .issuer_name(issuer)
+        .public_key(public_key)
+        .serial_number(int(secrets.token_hex(16), 16) or 1)
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=days))
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(public_key), critical=False)
+    )
+
+
+def _leaf(
+    builder: x509.CertificateBuilder,
+    usages: tuple[str, ...],
+    names: list[str],
+    ip_addresses: tuple[str, ...] = (),
+) -> x509.CertificateBuilder:
+    alternatives: list[x509.GeneralName] = [x509.DNSName(name) for name in names]
+    alternatives += [x509.IPAddress(ipaddress.ip_address(a)) for a in ip_addresses]
+    return (
+        builder.add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(_key_usage(certificate_signing=False), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([_USAGES[u] for u in usages]), critical=False)
+        .add_extension(x509.SubjectAlternativeName(alternatives), critical=False)
+    )
+
+
+def _key_usage(*, certificate_signing: bool) -> x509.KeyUsage:
+    return x509.KeyUsage(
+        digital_signature=not certificate_signing,
+        content_commitment=False,
+        key_encipherment=False,
+        data_encipherment=False,
+        key_agreement=False,
+        key_cert_sign=certificate_signing,
+        crl_sign=certificate_signing,
+        encipher_only=False,
+        decipher_only=False,
+    )
+
+
+def _write(path: Path, certificate: x509.Certificate) -> None:
+    path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+
+
+def _issue_leaf(
+    directory: Path,
+    cert: str,
+    key: str,
+    profile: str,
+    names: list[str],
+    days: int,
+    ip_addresses: tuple[str, ...] = (),
+) -> None:
+    authority = _read_certificate(directory / CA)
+    authority_key = _read_key(directory / CA_KEY)
+    leaf_key = _new_key(directory / key)
+    builder = _leaf(
+        _builder(names[0], authority.subject, leaf_key.public_key(), days),
+        _PROFILES[profile],
+        names,
+        ip_addresses,
+    ).add_extension(
+        x509.AuthorityKeyIdentifier.from_issuer_public_key(authority_key.public_key()),
+        critical=False,
+    )
+    _write(directory / cert, builder.sign(authority_key, hashes.SHA256()))
 
 
 def generate(
@@ -145,44 +217,26 @@ def generate(
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
     previous_umask = os.umask(0o077)
     try:
-        _issue(out, leaves, days, ca_days)
+        _issue_authority(out, ca_days)
+        for cert, key, profile, names in leaves:
+            _issue_leaf(out, cert, key, profile, names, days)
     finally:
         os.umask(previous_umask)
-    _openssl("verify", "-CAfile", str(out / CA), *(str(out / leaf[0]) for leaf in leaves))
+    for cert, _, _, _ in leaves:
+        _verify(out / CA, out / cert)
     return targets
 
 
-def _issue(
-    out: Path, leaves: list[tuple[str, str, str, list[str]]], days: int, ca_days: int
-) -> None:
-    # Every section must render a valid SAN, including those of leaves not issued.
-    sans = {
-        f"{section}_sans": "DNS:unused.invalid"
-        for section in ("frontend", "internode", "ui", "internal")
-    }
-    sans.update({f"{section}_sans": _sans(names) for _, _, section, names in leaves})
-    with tempfile.TemporaryDirectory() as scratch:
-        config = Path(scratch) / "extensions.cnf"
-        config.write_text(_EXTENSIONS.format(**sans), encoding="utf-8")
-        _new_key(out / CA_KEY)
-        _openssl(
-            "req", "-x509", "-new", "-config", str(config), "-extensions", "ca",
-            "-key", str(out / CA_KEY), "-sha256", "-days", str(ca_days),
-            "-subj", "/CN=Temporal CA", "-out", str(out / CA),
-        )  # fmt: skip
-        for cert, key, section, names in leaves:
-            _new_key(out / key)
-            request = Path(scratch) / f"{section}.csr"
-            _openssl(
-                "req", "-new", "-config", str(config), "-key", str(out / key),
-                "-subj", f"/CN={names[0]}", "-out", str(request),
-            )  # fmt: skip
-            _openssl(
-                "x509", "-req", "-in", str(request), "-CA", str(out / CA),
-                "-CAkey", str(out / CA_KEY), "-set_serial", f"0x{secrets.token_hex(16)}",
-                "-days", str(days), "-sha256", "-extfile", str(config),
-                "-extensions", section, "-out", str(out / cert),
-            )  # fmt: skip
+def _issue_authority(out: Path, days: int) -> None:
+    key = _new_key(out / CA_KEY)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Temporal CA")])
+    certificate = (
+        _builder("Temporal CA", name, key.public_key(), days)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(_key_usage(certificate_signing=True), critical=True)
+        .sign(key, hashes.SHA256())
+    )
+    _write(out / CA, certificate)
 
 
 def issue_server_certificate(
@@ -195,6 +249,7 @@ def issue_server_certificate(
     days: int = 397,
     force: bool = False,
     repo_root: Path = REPO_ROOT,
+    profile: str = "internal",
 ) -> list[Path]:
     """Issue one server certificate for `names` and `ip_addresses` from the CA in `directory`."""
     directory = directory.expanduser().resolve()
@@ -212,38 +267,104 @@ def issue_server_certificate(
         raise CertificateError(
             f"{', '.join(existing)} already exist in {directory}. Pass --force to replace them."
         )
-    sans = {
-        f"{section}_sans": "DNS:unused.invalid"
-        for section in ("frontend", "internode", "ui", "internal")
-    }
-    sans["internal_sans"] = ",".join([_sans(names), *(f"IP:{address}" for address in ip_addresses)])
     previous_umask = os.umask(0o077)
     try:
-        with tempfile.TemporaryDirectory() as scratch:
-            config = Path(scratch) / "extensions.cnf"
-            config.write_text(_EXTENSIONS.format(**sans), encoding="utf-8")
-            _new_key(directory / key)
-            request = Path(scratch) / "server.csr"
-            _openssl(
-                "req", "-new", "-config", str(config), "-key", str(directory / key),
-                "-subj", f"/CN={names[0]}", "-out", str(request),
-            )  # fmt: skip
-            _openssl(
-                "x509", "-req", "-in", str(request), "-CA", str(directory / CA),
-                "-CAkey", str(directory / CA_KEY), "-set_serial", f"0x{secrets.token_hex(16)}",
-                "-days", str(days), "-sha256", "-extfile", str(config),
-                "-extensions", "internal", "-out", str(directory / cert),
-            )  # fmt: skip
+        _issue_leaf(directory, cert, key, profile, names, days, ip_addresses)
     finally:
         os.umask(previous_umask)
-    _openssl("verify", "-CAfile", str(directory / CA), str(directory / cert))
+    _verify(directory / CA, directory / cert)
     return targets
 
 
-def _new_key(path: Path) -> None:
-    _openssl(
-        "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", str(path)
-    )
+def issue_self_signed(cert_path: Path, key_path: Path, name: str, days: int) -> None:
+    """Write a self-signed server certificate for `name` and its new P-384 key."""
+    key = _new_key(key_path)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    certificate = _leaf(
+        _builder(name, subject, key.public_key(), days), (SERVER_AUTH,), [name]
+    ).sign(key, hashes.SHA256())
+    _write(cert_path, certificate)
+
+
+def _verify(ca_path: Path, cert_path: Path) -> None:
+    """Refuse a certificate that does not chain to a certificate of the CA file.
+
+    The file's further certificates may serve as intermediates. Any certificate of the CA file
+    ends the chain, as it does for the Go and Python TLS clients that trust the file.
+    """
+    anchors = _read_certificates(ca_path)
+    leaf, *intermediates = _read_certificates(cert_path)
+    pool = [*anchors, *intermediates]
+    current = leaf
+    for _ in range(_CHAIN_DEPTH):
+        _require_valid(current, cert_path.name)
+        if current in anchors:
+            return
+        issuer = next((c for c in pool if c != current and _issued(current, c)), None)
+        if issuer is None:
+            raise CertificateError(f"{cert_path.name} does not chain to the CA in {ca_path.name}.")
+        constraints = _extension(issuer, x509.BasicConstraints)
+        if constraints is None or not constraints.ca:
+            raise CertificateError(
+                f"{cert_path.name} is issued by {issuer.subject.rfc4514_string()}, which is not "
+                "a certificate authority."
+            )
+        current = issuer
+    raise CertificateError(f"{cert_path.name} has a chain longer than {_CHAIN_DEPTH}.")
+
+
+def _issued(certificate: x509.Certificate, issuer: x509.Certificate) -> bool:
+    try:
+        certificate.verify_directly_issued_by(issuer)
+    except ValueError, TypeError, InvalidSignature:
+        return False
+    return True
+
+
+def _require_valid(certificate: x509.Certificate, name: str) -> None:
+    now = _now()
+    if certificate.not_valid_before_utc > now:
+        raise CertificateError(f"{name} is not valid until {certificate.not_valid_before_utc}.")
+    if certificate.not_valid_after_utc <= now:
+        raise CertificateError(f"{name} has expired.")
+
+
+def _extension[T: x509.ExtensionType](certificate: x509.Certificate, kind: type[T]) -> T | None:
+    try:
+        return certificate.extensions.get_extension_for_class(kind).value
+    except x509.ExtensionNotFound:
+        return None
+
+
+def extended_key_usages(path: Path) -> set[str]:
+    """Return the certificate's extended key usages, as SERVER_AUTH and CLIENT_AUTH name them."""
+    usage = _extension(_read_certificate(path), x509.ExtendedKeyUsage)
+    held = set(usage) if usage is not None else set()
+    return {label for label, oid in _USAGES.items() if oid in held}
+
+
+def dns_names(path: Path) -> list[str]:
+    alternatives = _extension(_read_certificate(path), x509.SubjectAlternativeName)
+    return alternatives.get_values_for_type(x509.DNSName) if alternatives is not None else []
+
+
+def _names_host(certificate: x509.Certificate, host: str) -> bool:
+    """Match a host the way a TLS client does, against the DNS names, or the CN without them."""
+    alternatives = _extension(certificate, x509.SubjectAlternativeName)
+    names = alternatives.get_values_for_type(x509.DNSName) if alternatives is not None else []
+    if not names:
+        names = [
+            str(attribute.value)
+            for attribute in certificate.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        ]
+    host = host.lower().rstrip(".")
+    for name in (n.lower().rstrip(".") for n in names):
+        if name == host:
+            return True
+        label, _, rest = host.partition(".")
+        if name.startswith("*.") and rest and label and name[2:] == rest:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -253,54 +374,47 @@ class Material:
     internode_key: str
     frontend_certificate: str = ""
     frontend_key: str = ""
+    ui_certificate: str = ""
+    ui_key: str = ""
 
 
-def _certificate_text(path: Path) -> str:
-    return _openssl("x509", "-in", str(path), "-noout", "-text")
+def _public(key: CertificatePublicKeyTypes) -> bytes:
+    return key.public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
 
 
 def _check_leaf(
     directory: Path, cert: str, key: str, usages: tuple[str, ...], name: str = ""
 ) -> None:
     cert_path, key_path = directory / cert, directory / key
-    _openssl("verify", "-CAfile", str(directory / CA), "-untrusted", str(cert_path), str(cert_path))
-    certificate_key = _openssl("x509", "-in", str(cert_path), "-noout", "-pubkey")
-    private_key = _openssl("pkey", "-in", str(key_path), "-pubout")
-    if certificate_key.strip() != private_key.strip():
+    _verify(directory / CA, cert_path)
+    certificate = _read_certificate(cert_path)
+    if _public(certificate.public_key()) != _public(_read_key(key_path).public_key()):
         raise CertificateError(f"{key} is not the private key of {cert}.")
-    text = _certificate_text(cert_path)
-    missing = [usage for usage in usages if usage not in text]
+    missing = [usage for usage in usages if usage not in extended_key_usages(cert_path)]
     if missing:
         raise CertificateError(f"{cert} lacks the extended key usage {', '.join(missing)}.")
-    if name:
-        named = process.run(
-            ["openssl", "x509", "-in", str(cert_path), "-noout", "-checkhost", name],
-            timeout=OPENSSL_TIMEOUT_SECONDS,
-            capture_output=True,
-            text=True,
+    if name and not _names_host(certificate, name):
+        raise CertificateError(
+            f"{cert} does not name {name}, the server name private-bedrock configures. Issue "
+            "it for that name, or set the matching temporal_*_server_name and apply first."
         )
-        # OpenSSL 3.0 exits 0 from -checkhost on a mismatch, so the verdict is read from stdout.
-        if named.returncode != 0 or "does match certificate" not in named.stdout:
-            raise CertificateError(
-                f"{cert} does not name {name}, the server name private-bedrock configures. Issue "
-                "it for that name, or set the matching temporal_*_server_name and apply first."
-            )
-    result = process.run(
-        ["openssl", "x509", "-in", str(cert_path), "-noout", "-checkend", "0"],
-        timeout=OPENSSL_TIMEOUT_SECONDS,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise CertificateError(f"{cert} has expired.")
 
 
 def load(
-    directory: Path, *, frontend: bool, frontend_name: str = "", internode_name: str = ""
+    directory: Path,
+    *,
+    frontend: bool,
+    frontend_name: str = "",
+    internode_name: str = "",
+    ui: bool = False,
+    ui_name: str = "",
 ) -> Material:
     """Read and check a certificate directory, refusing a file the frontend source excludes.
 
-    A non-empty name must be on the matching certificate.
+    A non-empty name must be on the matching certificate. With `ui` the directory must hold the
+    UI certificate and key.
     """
     directory = directory.expanduser().resolve()
     present = {name for name in (FRONTEND, FRONTEND_KEY) if (directory / name).exists()}
@@ -311,13 +425,16 @@ def load(
             "clear that variable to serve them from Secrets Manager."
         )
     required = [CA, INTERNODE, INTERNODE_KEY] + ([FRONTEND, FRONTEND_KEY] if frontend else [])
+    required += [UI, UI_KEY] if ui else []
     missing = [name for name in required if not (directory / name).exists()]
     if missing:
-        raise CertificateError(f"{directory} is missing {', '.join(missing)}.")
+        raise CertificateError(f"{directory} is missing {', '.join(missing)}.{_ui_hint(missing)}")
 
     _check_leaf(directory, INTERNODE, INTERNODE_KEY, (SERVER_AUTH, CLIENT_AUTH), internode_name)
     if frontend:
         _check_leaf(directory, FRONTEND, FRONTEND_KEY, (SERVER_AUTH,), frontend_name)
+    if ui:
+        _check_leaf(directory, UI, UI_KEY, (SERVER_AUTH,), ui_name)
 
     def read(name: str) -> str:
         return (directory / name).read_text(encoding="utf-8")
@@ -328,17 +445,27 @@ def load(
         internode_key=read(INTERNODE_KEY),
         frontend_certificate=read(FRONTEND) if frontend else "",
         frontend_key=read(FRONTEND_KEY) if frontend else "",
+        ui_certificate=read(UI) if ui else "",
+        ui_key=read(UI_KEY) if ui else "",
+    )
+
+
+def _ui_hint(missing: list[str]) -> str:
+    if UI not in missing and UI_KEY not in missing:
+        return ""
+    return (
+        " The control plane runs the UI, which serves a certificate from the same CA. Issue it "
+        "with inv temporal-certs generate --ui-name NAME, or from the organization's PKI, for "
+        "the name in temporal_ui_server_name."
     )
 
 
 def fingerprint(pem: str) -> str:
-    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as handle:
-        handle.write(pem)
     try:
-        output = _openssl("x509", "-in", handle.name, "-noout", "-fingerprint", "-sha256")
-    finally:
-        os.unlink(handle.name)
-    return output.strip().partition("=")[2].replace(":", "").lower()
+        certificate = x509.load_pem_x509_certificate(pem.encode())
+    except ValueError as exc:
+        raise CertificateError(f"the certificate is not readable PEM: {exc}") from exc
+    return certificate.fingerprint(hashes.SHA256()).hex()
 
 
 def put(
@@ -355,6 +482,7 @@ def put(
     names the secrets already written.
     """
     frontend = tls.get("frontend_certificate_source") == "secrets"
+    ui = bool(tls.get("ui_secret_arn"))
     required = ["ca_secret_arn", "internode_secret_arn"] + (
         ["frontend_secret_arn"] if frontend else []
     )
@@ -369,6 +497,8 @@ def put(
         frontend=frontend,
         frontend_name=tls.get("frontend_server_name") or "",
         internode_name=tls.get("internode_server_name") or "",
+        ui=ui,
+        ui_name=tls.get("ui_server_name") or "",
     )
     actions: list[str] = []
 
@@ -415,6 +545,14 @@ def put(
                 },
             )
         )
+    if ui:
+        writes.append(
+            (
+                "the UI certificate and key",
+                tls["ui_secret_arn"],
+                {"certificate": material.ui_certificate, "private_key": material.ui_key},
+            )
+        )
     written: list[str] = []
     for label, secret_arn, value in [*writes, ("the CA bundle", tls["ca_secret_arn"], material.ca)]:
         try:
@@ -433,17 +571,21 @@ def put(
     return actions
 
 
-def _terraform_tls(env: dict[str, str]) -> dict[str, Any]:
+def terraform_output(name: str, env: dict[str, str], error: type[Exception]) -> str:
     result = process.run(
-        ["terraform", f"-chdir={COMPOSITION_ROOT}", "output", "-json", "temporal_tls"],
+        ["terraform", f"-chdir={COMPOSITION_ROOT}", "output", "-json", name],
         timeout=process.MEDIUM_COMMAND_TIMEOUT_SECONDS,
         capture_output=True,
         text=True,
         env=env,
     )
     if result.returncode != 0:
-        raise CertificateError(f"terraform output failed: {result.stderr.strip()}")
-    return json.loads(result.stdout)
+        raise error(f"terraform output failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def _terraform_tls(env: dict[str, str]) -> dict[str, Any]:
+    return json.loads(terraform_output("temporal_tls", env, CertificateError))
 
 
 def _names(values: list[str] | None, default: str) -> list[str]:
@@ -467,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     generate_parser.add_argument(
         "--ui-name",
         action="append",
-        help="Also issue a UI load balancer certificate with this SAN, repeatable.",
+        help="Also issue a UI server certificate with this SAN, repeatable.",
     )
     generate_parser.add_argument(
         "--internal-name",
@@ -477,6 +619,16 @@ def main(argv: list[str] | None = None) -> int:
     generate_parser.add_argument("--days", type=int, default=397)
     generate_parser.add_argument("--no-frontend", action="store_true")
     generate_parser.add_argument("--force", action="store_true")
+
+    issue_ui_parser = commands.add_parser(
+        "issue-ui", help="Issue the UI server certificate from the CA already in a directory."
+    )
+    issue_ui_parser.add_argument("--dir", required=True, type=Path)
+    issue_ui_parser.add_argument(
+        "--ui-name", action="append", required=True, help="UI SAN, repeatable. The first is the CN."
+    )
+    issue_ui_parser.add_argument("--days", type=int, default=397)
+    issue_ui_parser.add_argument("--force", action="store_true")
 
     put_parser = commands.add_parser("put", help="Check a directory and write it to the secrets.")
     put_parser.add_argument("--dir", required=True, type=Path)
@@ -498,6 +650,12 @@ def main(argv: list[str] | None = None) -> int:
             )
             names = ", ".join(path.name for path in written)
             print(f"[temporal-certs] wrote {names} to {written[0].parent}")
+            return 0
+        if args.command == "issue-ui":
+            written = issue_server_certificate(
+                args.dir, UI, UI_KEY, args.ui_name, days=args.days, force=args.force, profile="ui"
+            )
+            print(f"[temporal-certs] wrote {', '.join(p.name for p in written)} to {args.dir}")
             return 0
 
         from scripts.aws_clients import configure_aws_fips

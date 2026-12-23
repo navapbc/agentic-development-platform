@@ -10,9 +10,15 @@ variable "repository_name" {
 }
 
 variable "kms_key_arn" {
-  description = "Customer-managed KMS key ARN for repository encryption. Empty creates a key owned by this module."
+  description = "Customer-managed KMS key ARN for repository encryption when create_kms_key is false."
   type        = string
   default     = ""
+}
+
+variable "create_kms_key" {
+  description = "Create a key owned by this module. False encrypts with kms_key_arn, which may be unknown until apply."
+  type        = bool
+  default     = true
 }
 
 variable "force_delete" {
@@ -29,6 +35,17 @@ variable "retained_image_count" {
   validation {
     condition     = var.retained_image_count >= 1 && floor(var.retained_image_count) == var.retained_image_count
     error_message = "retained_image_count must be a whole number of at least 1."
+  }
+}
+
+variable "retained_deployed_image_count" {
+  description = "Number of most recently tagged deployed-<tag> images the repository keeps, ahead of the newest-image counts, so the images a deployment runs and the releases before it stay pullable."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.retained_deployed_image_count >= 2 && floor(var.retained_deployed_image_count) == var.retained_deployed_image_count
+    error_message = "retained_deployed_image_count must be a whole number of at least 2, the running release and the one before it."
   }
 }
 
@@ -59,4 +76,15 @@ variable "tags" {
   description = "Tags applied to all created resources."
   type        = map(string)
   default     = {}
+}
+
+variable "push_principal_arns" {
+  description = "IAM principal ARNs, which may hold wildcards, that alone may push to the repository. Null writes no repository policy, so any principal IAM grants push may push."
+  type        = list(string)
+  default     = null
+
+  validation {
+    condition     = var.push_principal_arns == null || (length(coalesce(var.push_principal_arns, [])) > 0 && alltrue([for arn in coalesce(var.push_principal_arns, []) : can(regex("^arn:[^:]+:(iam|sts)::([0-9]{12}|\\*):", arn))]))
+    error_message = "push_principal_arns must be null or a non-empty list of IAM principal ARNs."
+  }
 }

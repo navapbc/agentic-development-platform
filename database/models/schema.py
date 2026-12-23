@@ -10,6 +10,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     Numeric,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 
 SCHEMA = "agent_platform"
@@ -70,6 +72,7 @@ executions = Table(
             "COMPLETED",
             "FAILED",
             "CANCELLED",
+            "TENANT_REMOVED",
             name="execution_state",
             schema=SCHEMA,
         ),
@@ -77,7 +80,7 @@ executions = Table(
         server_default="TASK_RECEIVED",
     ),
     Column("repository", String(255), nullable=True),
-    Column("tenant", String(32), nullable=True, index=True),
+    Column("tenant", String(32), nullable=False, index=True),
     Column("repository_sha", String(64), nullable=True),
     Column("policy_bundle_version", String(64), nullable=True),
     Column("resolved_models", JSON, nullable=True),
@@ -99,34 +102,42 @@ task_snapshots = Table(
     Column("content_hash", String(128), nullable=False),
     Column("payload", JSON, nullable=False),
     _created_at(),
+    Column("tenant", String(32), nullable=False, index=True),
     UniqueConstraint("execution_id", "version", name="execution_version"),
 )
 
 
-audit_events = Table(
-    "audit_events",
-    metadata,
-    Column("event_id", String(64), primary_key=True),
-    Column("task_id", String(64), nullable=False, index=True),
-    Column("execution_id", String(64), nullable=False, index=True),
-    Column("workflow_id", String(255), nullable=True),
-    Column("event_type", String(64), nullable=False),
-    Column("stage", String(64), nullable=True),
-    Column("actor_type", String(32), nullable=True),
-    Column("actor_id", String(128), nullable=True),
-    Column("prev_state", String(64), nullable=True),
-    Column("new_state", String(64), nullable=True),
-    Column("decision", String(64), nullable=True),
-    Column("reason", Text, nullable=True),
-    Column("remedy", Text, nullable=True),
-    Column("alert_channels", JSON, nullable=True),
-    Column("prompt_version", String(64), nullable=True),
-    Column("model_id", String(128), nullable=True),
-    Column("policy_version", String(64), nullable=True),
-    Column("correlation_ids", JSON, nullable=True),
-    Column("artifact_hashes", JSON, nullable=True),
-    _created_at(),
-)
+def _audit_columns() -> list[Column]:
+    return [
+        Column("event_id", String(255), primary_key=True),
+        Column("task_id", String(64), nullable=False, index=True),
+        Column("execution_id", String(64), nullable=False, index=True),
+        Column("workflow_id", String(255), nullable=True),
+        Column("event_type", String(64), nullable=False),
+        Column("stage", String(64), nullable=True),
+        Column("actor_type", String(32), nullable=True),
+        Column("actor_id", String(128), nullable=True),
+        Column("prev_state", String(64), nullable=True),
+        Column("new_state", String(64), nullable=True),
+        Column("decision", String(64), nullable=True),
+        Column("reason", Text, nullable=True),
+        Column("remedy", Text, nullable=True),
+        Column("alert_channels", JSON, nullable=True),
+        Column("prompt_version", String(64), nullable=True),
+        Column("model_id", String(128), nullable=True),
+        Column("policy_version", String(64), nullable=True),
+        Column("correlation_ids", JSON, nullable=True),
+        Column("artifact_hashes", JSON, nullable=True),
+        _created_at(),
+        Column("tenant", String(32), nullable=False, index=True),
+        Column("location", Text, nullable=True),  # object store location of the event's object
+    ]
+
+
+audit_events = Table("audit_events", metadata, *_audit_columns())
+
+
+platform_audit_events = Table("platform_audit_events", metadata, *_audit_columns())
 
 
 evidence_artifacts = Table(
@@ -163,6 +174,7 @@ work_claims = Table(
     _created_at(),
     Column("released_at", DateTime(timezone=True), nullable=True),
     Column("tenant", String(32), nullable=False, server_default=""),
+    Column("repo", String(255), nullable=False, server_default=""),
     UniqueConstraint("tenant", "task_id", "work_unit", name="uq_work_claims_tenant_task_work_unit"),
 )
 
@@ -197,7 +209,7 @@ orphan_artifacts = Table(
 side_effects = Table(
     "side_effects",
     metadata,
-    Column("side_effect_key", String(64), primary_key=True),
+    Column("side_effect_key", String(64), nullable=False),
     Column("task_id", String(64), nullable=False, index=True),
     Column("execution_id", String(64), nullable=False, index=True),
     Column("operation", String(64), nullable=False),
@@ -206,6 +218,8 @@ side_effects = Table(
     Column("result", JSON, nullable=True),
     _created_at(),
     Column("updated_at", DateTime(timezone=True), server_default=func.now(), onupdate=func.now()),
+    Column("tenant", String(32), nullable=False),
+    PrimaryKeyConstraint("tenant", "side_effect_key"),
 )
 
 
@@ -219,6 +233,7 @@ suspended_flows = Table(
     Column("stage", String(64), nullable=False, server_default=""),
     Column("detail", Text, nullable=True),
     Column("suspended_at", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("tenant", String(32), nullable=False, index=True),
 )
 
 
@@ -241,17 +256,149 @@ usage_metrics = Table(
     Column("elapsed_seconds", Numeric(12, 3), nullable=False, server_default="0"),
     _created_at(),
     Column("updated_at", DateTime(timezone=True), server_default=func.now(), onupdate=func.now()),
+    Column("tenant", String(32), nullable=False, index=True),
 )
 
 
 run_file_impact = Table(
     "run_file_impact",
     metadata,
-    Column("task_id", String(64), primary_key=True),
+    Column("task_id", String(64), nullable=False),
     Column("execution_id", String(64), nullable=False),
     Column("paths", JSON, nullable=False),
     Column("updated_at", DateTime(timezone=True), server_default=func.now(), onupdate=func.now()),
+    Column("tenant", String(32), nullable=False),
+    PrimaryKeyConstraint("tenant", "task_id"),
 )
+
+
+slack_approver_groups = Table(
+    "slack_approver_groups",
+    metadata,
+    Column("tenant", String(32), nullable=False),
+    Column("group_id", String(32), nullable=False),
+    Column("members", JSON, nullable=False),
+    Column("refreshed_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint("tenant", "group_id"),
+)
+
+
+model_path_health = Table(
+    "model_path_health",
+    metadata,
+    Column("tenant", String(32), primary_key=True),
+    Column("state", String(16), nullable=False),
+    Column("hop", String(32), nullable=False, server_default=""),
+    Column("episode", String(64), nullable=False),
+    Column("since", DateTime(timezone=True), server_default=func.now(), nullable=False),
+    Column("updated_at", DateTime(timezone=True), server_default=func.now(), onupdate=func.now()),
+    Column("slack_channel", String(32), nullable=False, server_default=""),
+    Column("slack_ts", String(32), nullable=False, server_default=""),
+    Column("slack_blocks", Text, nullable=False, server_default=""),
+    Column("acknowledged_by", String(128), nullable=False, server_default=""),
+    Column("acknowledged_at", DateTime(timezone=True)),
+    Column("resolved_by", String(128), nullable=False, server_default=""),
+    Column("resolved_at", DateTime(timezone=True)),
+    Column("host_action", String(500), nullable=False, server_default=""),
+    Column("host_action_at", DateTime(timezone=True)),
+    Column("host_action_posted_at", DateTime(timezone=True)),
+)
+
+
+limit_grants = Table(
+    "limit_grants",
+    metadata,
+    Column("request_id", String(64), primary_key=True),
+    Column("tenant", String(32), nullable=False),
+    Column("limit_name", String(64), nullable=False),
+    Column("scope", String(16), nullable=False),
+    Column("execution_id", String(64), nullable=False, server_default=""),
+    Column("period_start", DateTime(timezone=True)),
+    Column("amount", Numeric(20, 4), nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("requester", String(128), nullable=False),
+    Column("approver", String(128), nullable=False, server_default=""),
+    _created_at(),
+    Column("decided_at", DateTime(timezone=True)),
+    Column("expires_at", DateTime(timezone=True)),
+    Column("tenant_slack_channel", String(32), nullable=False, server_default=""),
+    Column("tenant_slack_ts", String(32), nullable=False, server_default=""),
+    Column("tenant_slack_blocks", Text, nullable=False, server_default=""),
+    Index("ix_limit_grants_tenant_limit_name", "tenant", "limit_name"),
+)
+
+
+tenant_pauses = Table(
+    "tenant_pauses",
+    metadata,
+    Column("pause_id", String(64), primary_key=True),
+    Column("tenant", String(32), nullable=False),
+    Column("paused_by", String(128), nullable=False),
+    Column("paused_at", DateTime(timezone=True), nullable=False),
+    Column("cleared_by", String(128), nullable=False, server_default=""),
+    Column("cleared_at", DateTime(timezone=True)),
+    Index(
+        "uq_tenant_pauses_active_tenant",
+        "tenant",
+        unique=True,
+        postgresql_where=text("cleared_at IS NULL"),
+    ),
+)
+
+
+tenant_disables = Table(
+    "tenant_disables",
+    metadata,
+    Column("tenant", String(32), primary_key=True),
+    Column("disabled_by", String(128), nullable=False),
+    Column("disabled_at", DateTime(timezone=True), nullable=False),
+)
+
+
+parked_run_caps = Table(
+    "parked_run_caps",
+    metadata,
+    Column("tenant", String(32), primary_key=True),
+    Column("episode", String(32), nullable=False),
+    Column("reached_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
+
+tenant_bundle_activations = Table(
+    "tenant_bundle_activations",
+    metadata,
+    Column("tenant", String(32), primary_key=True),
+    Column("bundle", JSON, nullable=False),
+    Column("escalation", JSON, nullable=True),
+    Column("activated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+)
+
+
+admin_posts = Table(
+    "admin_posts",
+    metadata,
+    Column("tenant", String(32), nullable=False),
+    Column("subject_kind", String(32), nullable=False),
+    Column("subject_id", String(64), nullable=False),
+    Column("slack_channel", String(32), nullable=False, server_default=""),
+    Column("slack_ts", String(32), nullable=False, server_default=""),
+    Column("slack_token", String(64), nullable=False, server_default=""),
+    Column("slack_blocks", Text, nullable=False, server_default=""),
+    _created_at(),
+    Column("updated_at", DateTime(timezone=True), server_default=func.now(), onupdate=func.now()),
+    PrimaryKeyConstraint("tenant", "subject_kind", "subject_id"),
+)
+"""The administrator channel post of a tenant's limit grant request or model path episode."""
+
+
+tenant_db_roles = Table(
+    "tenant_db_roles",
+    metadata,
+    Column("role_name", String(63), primary_key=True),
+    Column("tenant", String(32), nullable=False, index=True),
+    _created_at(),
+)
+"""The tenant each tenant login role acts for, which every row-level security policy reads."""
 
 
 __all__ = [
@@ -268,4 +415,14 @@ __all__ = [
     "suspended_flows",
     "usage_metrics",
     "run_file_impact",
+    "slack_approver_groups",
+    "model_path_health",
+    "limit_grants",
+    "tenant_pauses",
+    "tenant_disables",
+    "parked_run_caps",
+    "tenant_bundle_activations",
+    "platform_audit_events",
+    "admin_posts",
+    "tenant_db_roles",
 ]
