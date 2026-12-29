@@ -195,7 +195,7 @@ def _published_names() -> list[str]:
 
 
 def main(argv: Sequence[str] | None = None, clients: Mapping[str, Any] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--report-dir", type=Path, default=Path("image-report"))
     parser.add_argument("--arch", required=True)
     parser.add_argument("--name-prefix", default="agentic-platform")

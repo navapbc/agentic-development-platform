@@ -138,7 +138,7 @@ def deployments(settings: Settings, *, root: Path | None = None) -> list[tuple[s
     from scripts.webhook_eks_render import SLACK_POSTER, environment_runs_slack_poster
 
     root = root or env_file.CHECKOUT_ROOT
-    platform = list(DEPLOYMENTS)
+    platform: list[str] = list(DEPLOYMENTS)
     if environment_runs_slack_poster(env_config_dir(root=root)):
         platform.append(SLACK_POSTER)
     return [(settings.k8s_namespace, name) for name in platform] + [

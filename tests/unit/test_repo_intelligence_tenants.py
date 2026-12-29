@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import cast
 
 import pytest
 from services.integration.credentials import ConfigError
@@ -12,6 +13,7 @@ from services.repository_intelligence import tenants
 from services.repository_intelligence.indexing.reindex import IndexRoots
 from services.repository_intelligence.tenant_tokens import derive_token
 from services.repository_intelligence.tenants import (
+    SourceFactory,
     TenantRegistries,
     configured_tokens,
     served_tenants,
@@ -170,7 +172,7 @@ def test_registries_that_read_the_tenant_registry_start_before_the_first_onboard
     configure_repositories(monkeypatch, tmp_path / "env", ENV_REPOSITORIES)
     settings = hermetic_settings(tenants="", tenant="", tenant_config_bucket="tenant-config")
 
-    registries = TenantRegistries(settings, source_factory=lambda name: None)
+    registries = TenantRegistries(settings, source_factory=cast(SourceFactory, lambda name: None))
 
     assert registries is not None
 

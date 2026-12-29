@@ -132,7 +132,7 @@ class Kube:
 
         ca = Path(tempfile.mkdtemp(prefix="kube-ca-")) / "ca.crt"
         ca.write_bytes(base64.b64decode(certificate_authority))
-        configuration = client.Configuration()
+        configuration: Any = client.Configuration()
         configuration.host = server
         configuration.ssl_ca_cert = str(ca)
 

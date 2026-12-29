@@ -23,6 +23,7 @@ from services.review.types import (
     Finding,
     ModelProvenance,
     RawReview,
+    ReviewInput,
     ReviewStage,
     Verdict,
 )
@@ -52,8 +53,8 @@ class _CapturingKernel:
         self._raw = raw
         self.seen: list = []
 
-    def run(self, review_input) -> RawReview:
-        self.seen.append(review_input)
+    def run(self, review: ReviewInput) -> RawReview:
+        self.seen.append(review)
         return self._raw
 
 

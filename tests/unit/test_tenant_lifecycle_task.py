@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -83,7 +84,7 @@ class _Temporal:
 
     def __init__(
         self,
-        executions: list[_Execution] = (),  # type: ignore[assignment]
+        executions: Sequence[_Execution] = (),
         *,
         closes_on_removal: tuple[str, ...] = (),
         schedules: dict[str, tuple[bool, str]] | None = None,

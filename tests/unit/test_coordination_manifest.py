@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 from types import SimpleNamespace
+from typing import cast
 
 from services.coordination.manifest import (
     DeterminismManifest,
@@ -12,6 +13,7 @@ from services.coordination.manifest import (
     manifest_event_id,
     recorded_pin,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 DIGEST = "sha256:" + "b" * 64
 
@@ -125,7 +127,7 @@ class _Engine:
 async def test_a_recorded_pin_carries_the_image_digests_its_run_resolved():
     payload = _manifest().to_dict()
 
-    pin = await recorded_pin("exec-1", _Engine(payload))
+    pin = await recorded_pin("exec-1", cast(AsyncEngine, _Engine(payload)))
 
     assert pin == RecordedPin(
         tenant="adp",
@@ -138,11 +140,11 @@ async def test_a_manifest_recorded_without_image_digests_reads_as_none_resolved(
     payload = _manifest().to_dict()
     del payload["image_digests"]
 
-    pin = await recorded_pin("exec-1", _Engine(payload))
+    pin = await recorded_pin("exec-1", cast(AsyncEngine, _Engine(payload)))
 
     assert pin is not None
     assert pin.image_digests == {}
-    assert await recorded_pin("exec-1", _Engine(None)) is None
+    assert await recorded_pin("exec-1", cast(AsyncEngine, _Engine(None))) is None
 
 
 async def test_the_postgres_store_audits_the_manifest_for_the_run_s_tenant():
@@ -164,7 +166,7 @@ async def test_the_postgres_store_audits_the_manifest_for_the_run_s_tenant():
         def begin(self):
             return _Connection()
 
-    await PostgresManifestStore(_Engine()).record(_manifest(tenant="beta"))  # pyright: ignore[reportArgumentType]
+    await PostgresManifestStore(cast(AsyncEngine, _Engine())).record(_manifest(tenant="beta"))
 
     audit = executed[-1].compile().params
     assert (audit["event_id"], audit["tenant"]) == (manifest_event_id("exec-1"), "beta")

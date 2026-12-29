@@ -333,6 +333,7 @@ async def test_a_slack_outage_at_startup_does_not_stop_the_worker(
             if len(attempts) >= 2:
                 break
             await asyncio.sleep(0.01)
+        assert transport is not None
         transport.close()
 
     assert len(attempts) >= 2

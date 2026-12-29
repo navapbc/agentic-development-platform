@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from openhands.runtime import provisioner as provisioner_module
@@ -20,7 +21,7 @@ from openhands.runtime.provisioner import (
 )
 from openhands.runtime.sandbox_contract import SANDBOX_TMP
 from services import process
-from services.orchestration.sandbox_claims import ClaimState
+from services.orchestration.sandbox_claims import ClaimState, SandboxClaims
 from tests.support import TLS_SIDECAR_IMAGE
 
 PROJECT = "/workspace/project"
@@ -80,7 +81,9 @@ class _LocalWorkspace:
 
 
 def _provisioner(monkeypatch, workspace: _LocalWorkspace) -> KubernetesSandboxProvisioner:
-    provisioner = KubernetesSandboxProvisioner(in_cluster=False, claims=object())
+    provisioner = KubernetesSandboxProvisioner(
+        in_cluster=False, claims=cast(SandboxClaims, object())
+    )
     monkeypatch.setattr(provisioner, "_workspace", lambda handle, working_dir: workspace)
     return provisioner
 
@@ -252,7 +255,9 @@ class _Claims:
 
 
 def _claiming(claims: _Claims, **kwargs) -> KubernetesSandboxProvisioner:
-    return KubernetesSandboxProvisioner(claims=claims, poll_interval_seconds=0.0, **kwargs)
+    return KubernetesSandboxProvisioner(
+        claims=cast(SandboxClaims, claims), poll_interval_seconds=0.0, **kwargs
+    )
 
 
 def _ready(execution_id: str) -> ClaimState:

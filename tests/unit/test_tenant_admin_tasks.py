@@ -6,14 +6,15 @@ import base64
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 import tasks as tasks_module
 from botocore.credentials import Credentials
-from invoke import Context, Exit
-from services.integration.slack.dispatcher import ApproverGroup
+from invoke.context import Context
+from invoke.exceptions import Exit
+from services.integration.slack.dispatcher import ApproverGroup, DecisionRecords
 from services.orchestration.escalation import REPAIR_KIND, Approvers, SlackUser
 from services.orchestration.platform_escalation import AdminDestination
 from services.orchestration.webhook.admin_actions import AdminActions, TemporalPlatformOperations
@@ -215,7 +216,7 @@ async def test_one_administrator_approving_a_removal_in_slack_and_through_the_fa
     ):
         slack = AdminActions(
             action_key=b"platform-action-key",
-            records=_Records(),
+            records=cast(DecisionRecords, _Records()),
             platform=TemporalPlatformOperations(env.client, lambda trigger, view: True),
         )
         await slack.command(
@@ -232,10 +233,11 @@ async def test_one_administrator_approving_a_removal_in_slack_and_through_the_fa
             args, ALICE_ARN, registry=_registry(tmp_path / "plane"), client=env.client
         )
         handle = env.client.get_workflow_handle("tenant-beta-remove")
-        for _ in range(200):
-            state = await handle.query(TenantRemoveWorkflow.approval_state)
+        state = await handle.query(TenantRemoveWorkflow.approval_state)
+        for _ in range(199):
             if state.required == 2 and state.approvers == ["alice"]:
                 break
+            state = await handle.query(TenantRemoveWorkflow.approval_state)
         status = (await handle.describe()).status
         await handle.terminate("test done")
 

@@ -78,7 +78,7 @@ def _serve(tmp_path: Path, names: list[str], ca=None) -> Iterator[_Service]:
             self.end_headers()
             self.wfile.write(encoded)
 
-        def log_message(self, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)

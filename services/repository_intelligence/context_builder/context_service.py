@@ -312,11 +312,12 @@ class RepositoryIntelligenceService:
         )
 
     def _candidate_files(self, repo: RepoRef, terms: list[str]) -> list[str]:
-        if not self._cbm_ready():
+        cbm = self._cbm
+        if cbm is None or not self._cbm_ready():
             return []
         found: set[str] = set()
         for term in terms:
-            refs = self._safe(lambda t=term: self._cbm.candidate_references(repo, t), [])
+            refs = self._safe(lambda t=term: cbm.candidate_references(repo, t), [])
             found.update(ref.location.path for ref in refs if ref.location.path)
             if len(found) >= _CANDIDATE_FILE_BUDGET:
                 break

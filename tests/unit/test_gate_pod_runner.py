@@ -1,5 +1,6 @@
 import json
 import subprocess
+from typing import Any
 
 import pytest
 from services.operator_remedy import NEXT_STEP_PREFIX
@@ -65,7 +66,7 @@ class _FakePodOps:
 
 
 def _spec(**over):
-    base = dict(
+    base: dict[str, Any] = dict(
         name="ai-security-review",
         execution_id="exec-1",
         checkout_dir="/tmp/checkout",

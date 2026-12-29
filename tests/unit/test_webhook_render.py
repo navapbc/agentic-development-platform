@@ -291,6 +291,7 @@ def test_the_shared_apps_bot_token_reaches_only_the_slack_poster(tmp_path: Path)
     container = poster["spec"]["template"]["spec"]["containers"][0]
     assert {"name": "TENANTS", "value": "adp,beta"} in container["env"]
     token = _in(documents, "Secret", "agentic-dev-platform", webhook_render.SLACK_POSTER)
+    assert token is not None
     assert _decoded(token) == {"slack_shared_bot_token": "xoxb-shared"}
     for document in documents:
         if document["kind"] != "Secret" or document is token:
@@ -303,6 +304,7 @@ def test_the_slack_poster_rolls_on_its_own_token_hash(tmp_path: Path) -> None:
     documents = _shared_tenants(tmp_path)
 
     poster = _in(documents, "Deployment", "agentic-dev-platform", webhook_render.SLACK_POSTER)
+    assert poster is not None
     annotations = poster["spec"]["template"]["metadata"]["annotations"]
     assert "agentic-dev-platform/slack-poster-token-hash" in annotations
     assert webhook_render.WEBHOOK_TENANT_ENV_HASH not in annotations
@@ -314,6 +316,7 @@ def test_the_shared_apps_signing_secret_reaches_only_the_webhook(tmp_path: Path)
     webhook_secret = _in(
         documents, "Secret", "agentic-dev-platform", webhook_render.WEBHOOK_TENANT_ENV
     )
+    assert webhook_secret is not None
     assert _decoded(webhook_secret)["SLACK_SHARED_SIGNING_SECRET"] == "shared-signing"
     for document in documents:
         if document["kind"] == "Secret" and document is not webhook_secret:
@@ -335,6 +338,7 @@ def test_the_shared_apps_app_token_reaches_only_the_webhook(tmp_path: Path) -> N
     webhook_secret = _in(
         documents, "Secret", "agentic-dev-platform", webhook_render.WEBHOOK_TENANT_ENV
     )
+    assert webhook_secret is not None
     assert _decoded(webhook_secret)["SLACK_SHARED_APP_TOKEN"] == "xapp-shared"
     for document in documents:
         if document["kind"] == "Secret" and document is not webhook_secret:
@@ -353,6 +357,7 @@ def test_the_webhook_and_the_slack_poster_read_the_shared_app_and_each_escalatio
 
     for name in (webhook_render.WEBHOOK, webhook_render.SLACK_POSTER):
         deployment = _in(documents, "Deployment", "agentic-dev-platform", name)
+        assert deployment is not None
         volume = next(
             v
             for v in deployment["spec"]["template"]["spec"]["volumes"]
@@ -376,6 +381,7 @@ def test_every_tenant_worker_can_reach_the_slack_poster_with_a_projected_token(
 
     for tenant in ("adp", "beta"):
         worker = _in(documents, "Deployment", f"tenant-{tenant}", "activity-worker")
+        assert worker is not None
         spec = worker["spec"]["template"]["spec"]
         volume = next(v for v in spec["volumes"] if v["name"] == "slack-posting-token")
         assert volume["projected"]["sources"] == [
@@ -407,10 +413,13 @@ def test_the_slack_poster_receives_each_action_key_fingerprint_and_no_key(
     adp = {**ADP_SETTINGS, "ESCALATION_ACTION_KEY": "adp-action-key"}
     documents = _rendered(tmp_path, files, SHARED_ENV, adp=adp)
 
-    webhook_secrets = _decoded(
-        _in(documents, "Secret", "agentic-dev-platform", webhook_render.WEBHOOK_TENANT_ENV)
+    webhook_secret = _in(
+        documents, "Secret", "agentic-dev-platform", webhook_render.WEBHOOK_TENANT_ENV
     )
+    assert webhook_secret is not None
+    webhook_secrets = _decoded(webhook_secret)
     poster = _in(documents, "Deployment", "agentic-dev-platform", webhook_render.SLACK_POSTER)
+    assert poster is not None
     env = {
         e["name"]: e.get("value")
         for e in poster["spec"]["template"]["spec"]["containers"][0]["env"]
@@ -422,6 +431,7 @@ def test_the_slack_poster_receives_each_action_key_fingerprint_and_no_key(
         for tenant in ("ADP", "BETA")
     }
     poster_secret = _in(documents, "Secret", "agentic-dev-platform", webhook_render.SLACK_POSTER)
+    assert poster_secret is not None
     assert set(_decoded(poster_secret)) == {webhook_render.SHARED_BOT_CREDENTIAL_KEY}
 
 
@@ -493,17 +503,20 @@ def test_every_tenant_worker_verifies_the_slack_poster_against_the_local_ca(
     ca = _in(documents, "ConfigMap", "tenant-beta", "slack-poster-ca")
     assert ca is not None
     worker = _in(documents, "Deployment", "tenant-beta", "activity-worker")
+    assert worker is not None
     container = worker["spec"]["template"]["spec"]["containers"][0]
     assert {"name": "SLACK_POSTING_CA_FILE", "value": "/etc/slack-poster-ca/ca.pem"} in (
         container["env"]
     )
     poster = _in(documents, "Deployment", "agentic-dev-platform", webhook_render.SLACK_POSTER)
+    assert poster is not None
     spec = poster["spec"]["template"]["spec"]
     assert {
         "name": "slack-poster-tls",
         "secret": {"secretName": "slack-poster-tls", "defaultMode": 0o440},
     } in spec["volumes"]
     tls = _in(documents, "Secret", "agentic-dev-platform", "slack-poster-tls")
+    assert tls is not None
     leaf = x509.load_pem_x509_certificate(_decoded(tls)["tls.crt"].encode())
     sans = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert [str(name.value) for name in sans] == [
@@ -608,6 +621,7 @@ def test_compose_reaches_the_slack_posters_management_listener_which_verifies_th
     assert service["spec"]["type"] == "LoadBalancer"
     assert [port["port"] for port in service["spec"]["ports"]] == [MANAGEMENT_PORT]
     poster = _in(documents, "Deployment", "agentic-dev-platform", webhook_render.SLACK_POSTER)
+    assert poster is not None
     container = poster["spec"]["template"]["spec"]["containers"][0]
     assert {
         "name": "LOCAL_IDENTITY_ISSUER_KEY",

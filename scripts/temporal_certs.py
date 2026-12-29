@@ -27,9 +27,9 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.types import (
+    CertificateIssuerPrivateKeyTypes,
     CertificateIssuerPublicKeyTypes,
     CertificatePublicKeyTypes,
-    PrivateKeyTypes,
 )
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from services import process
@@ -87,11 +87,14 @@ def _read_certificate(path: Path) -> x509.Certificate:
     return _read_certificates(path)[0]
 
 
-def _read_key(path: Path) -> PrivateKeyTypes:
+def _read_key(path: Path) -> CertificateIssuerPrivateKeyTypes:
     try:
-        return serialization.load_pem_private_key(path.read_bytes(), password=None)
+        key = serialization.load_pem_private_key(path.read_bytes(), password=None)
     except (OSError, ValueError, TypeError) as exc:
         raise CertificateError(f"{path.name} holds no readable unencrypted PEM key: {exc}") from exc
+    if not isinstance(key, CertificateIssuerPrivateKeyTypes):
+        raise CertificateError(f"{path.name} holds a key type that cannot sign certificates.")
+    return key
 
 
 def _new_key(path: Path) -> ec.EllipticCurvePrivateKey:

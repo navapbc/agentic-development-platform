@@ -5,11 +5,11 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import sqlalchemy as sa
-from services.coordination.idempotency import InMemorySideEffectLedger
+from services.coordination.idempotency import InMemorySideEffectLedger, SideEffectLedger
 from services.integration.slack.dispatcher import AlertRequest
 from services.integration.slack.tokens import (
     LIMIT_REQUEST_ALERT,
@@ -24,6 +24,7 @@ from services.orchestration.limit_grants import (
     PERIOD_SCOPE,
     REQUESTED,
     BudgetPeriod,
+    GrantRefusal,
     LimitGrant,
     LimitRequests,
     period_request_key,
@@ -32,6 +33,7 @@ from services.orchestration.notifications import SlackPostRef
 from services.orchestration.tenant_jobs import (
     TENANT_JOBS_PAUSED,
     TENANT_JOBS_RESUMED,
+    PeriodBudget,
     TenantDisable,
     TenantHold,
     TenantJobs,
@@ -88,6 +90,23 @@ class _Grants:
 
     async def create(self, grant: LimitGrant) -> None:
         self.rows[grant.request_id] = grant
+
+    async def get(self, tenant: str, request_id: str) -> LimitGrant | None:
+        return self.rows.get(request_id)
+
+    async def decide(
+        self,
+        tenant: str,
+        request_id: str,
+        *,
+        state: str,
+        approver: str,
+        at: datetime,
+        refusal: GrantRefusal | None = None,
+        amount: float | None = None,
+        expires_at: datetime | None = None,
+    ) -> LimitGrant | None:
+        raise NotImplementedError
 
     async def record_post(self, tenant: str, request_id: str, post: SlackPostRef) -> None:
         return None
@@ -147,9 +166,9 @@ class _Hold:
         self.alerts = alerts
         self.resumes = resumes
 
-        async def _alert(budget) -> list[str]:
+        async def _alert(budget: PeriodBudget) -> dict[str, Any]:
             alerts.append(budget)
-            return ["slack"]
+            return {"channels": ["slack"]}
 
         async def _resume() -> list[str]:
             resumes.append("resumed")
@@ -239,9 +258,11 @@ async def test_request_increase_on_the_period_budget_offers_the_band_left_in_the
     budget = await read_period_budget(
         _settings(), grants=_Grants(), client=_Team(spend=100.0), now=NOW
     )
+    assert budget is not None
     grants = _Grants([_period_grant(90.0), _period_grant(50.0, NEXT_PERIOD)])
 
     message = await period_budget_message(_settings(), budget, grants=grants)
+    assert message.slack_blocks is not None
 
     assert [option["value"] for option in _select(message.slack_blocks)["options"]] == ["5", "10"]
     assert _action_ids(message.slack_blocks) == [REQUEST_LIMIT, "acknowledge", PAUSE_JOBS]
@@ -309,7 +330,7 @@ def _jobs_click(action: str, blocks: list[dict[str, Any]]) -> AlertRequest:
         basis="channel",
         channel="CTENANT",
         message_ts="170.1",
-        message_blocks=blocks,
+        message_blocks=tuple(blocks),
     )
 
 
@@ -340,7 +361,10 @@ async def _alert_blocks() -> list[dict[str, Any]]:
     budget = await read_period_budget(
         _settings(), grants=_Grants(), client=_Team(spend=100.0), now=NOW
     )
-    return (await period_budget_message(_settings(), budget, grants=_Grants())).slack_blocks
+    assert budget is not None
+    blocks = (await period_budget_message(_settings(), budget, grants=_Grants())).slack_blocks
+    assert blocks is not None
+    return blocks
 
 
 async def test_park_all_jobs_defers_intake_and_leaves_the_running_runs_alone():
@@ -453,6 +477,7 @@ async def test_a_second_park_on_the_same_period_reads_the_one_period_alert_post(
 
     ledger = InMemorySideEffectLedger()
     budget = await read_period_budget(_settings(), grants=_Grants(), client=_Team(100.0), now=NOW)
+    assert budget is not None
     sent: list[Any] = []
 
     async def send(spent) -> dict[str, Any]:
@@ -480,7 +505,10 @@ async def test_a_period_alert_in_flight_past_the_wait_bound_names_why_the_park_p
         sleeps.append(seconds)
 
     budget = await read_period_budget(_settings(), grants=_Grants(), client=_Team(100.0), now=NOW)
-    post = await ensure_period_alert(_InFlight(), "acme", budget, send=None, sleep=sleep)
+    assert budget is not None
+    post = await ensure_period_alert(
+        cast(SideEffectLedger, _InFlight()), "acme", budget, send=cast(Any, None), sleep=sleep
+    )
 
     assert post.ts == ""
     assert post.reason == "the period alert was still being posted after 8 seconds"
@@ -571,6 +599,7 @@ async def test_the_period_reset_edits_the_previous_period_alert_once_and_replies
     current = await read_period_budget(
         _settings(), grants=_Grants(), client=_Team(0.0, reset=NEXT_PERIOD.reset), now=NOW
     )
+    assert current is not None
 
     grants = _Grants([_period_grant(10.0)])
     settle = {"grants": grants, "configured": 100.0, "settings": _settings()}
@@ -599,6 +628,7 @@ async def test_a_period_reset_during_a_pause_keeps_resume_jobs_and_says_jobs_sta
     current = await read_period_budget(
         _settings(), grants=_Grants(), client=_Team(0.0, reset=NEXT_PERIOD.reset), now=NOW
     )
+    assert current is not None
 
     await settle_period_alert(
         ledger,
@@ -637,7 +667,7 @@ async def test_an_unspent_budget_settles_the_previous_period_alert_after_the_res
         budget=lambda: read_period_budget(
             _settings(), grants=_Grants(), client=_Team(0.0), now=NOW
         ),
-        alert=None,
+        alert=cast(Any, None),
         resume=resume,
         ledger=InMemorySideEffectLedger(),
         settle=settle,

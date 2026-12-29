@@ -54,10 +54,16 @@ def _run_sandbox_job(
     )
     with tarfile.open(result) as packed:
         return {
-            m.name.removeprefix("./"): packed.extractfile(m).read()
+            m.name.removeprefix("./"): _extracted(packed, m)
             for m in packed.getmembers()
             if m.isfile()
         }
+
+
+def _extracted(packed: tarfile.TarFile, member: tarfile.TarInfo | str) -> bytes:
+    extracted = packed.extractfile(member)
+    assert extracted is not None
+    return extracted.read()
 
 
 @pytest.mark.skipif(shutil.which("curl") is None, reason="sandbox-job transfers with curl")
@@ -79,7 +85,7 @@ def test_sandbox_job_unpacks_inputs_runs_the_script_and_returns_the_declared_out
     parsed = parse_result(_tar(files))
     assert (parsed.exit_code, parsed.stdout, parsed.stderr) == (3, "hello\n", "oops\n")
     with tarfile.open(fileobj=io.BytesIO(parsed.outputs[0])) as output:
-        assert output.extractfile("b.txt").read() == b"made\n"
+        assert _extracted(output, "b.txt") == b"made\n"
 
 
 @pytest.mark.skipif(shutil.which("curl") is None, reason="sandbox-job transfers with curl")

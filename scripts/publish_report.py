@@ -295,7 +295,7 @@ def write(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
     scanning = commands.add_parser("scan", help="Pull and scan every target image.")
     scanning.add_argument("--report-dir", type=Path, default=Path("image-report"))

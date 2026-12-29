@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import cast
 
 import pytest
 from services.coordination.idempotency import InMemorySideEffectLedger, SideEffectRef
 from services.integration.jira import CLOUD
-from services.integration.jira.credentials import ComponentRepos
+from services.integration.jira.credentials import ComponentRepos, JiraCredentialResolver
 from services.integration.jira.snapshot import TaskSnapshot, snapshot_id_for
 from services.operator_remedy import Remedy
 from services.orchestration import remedies
@@ -19,6 +20,7 @@ from services.orchestration.intake_reconciler import (
     checks_not_configured_reason,
     reconcile_intake,
 )
+from services.orchestration.parked_cap import ParkedRunCap
 from tests.support import (
     InMemoryModelPathEpisodes,
     ModelPathStub,
@@ -482,7 +484,7 @@ async def test_admission_caps_new_starts_and_defers_the_rest():
         ledger=ledger,
         execution_seeder=_Seeder(),
         settings=hermetic_settings(max_concurrent_runs=1),
-        jira_resolver=resolver,
+        jira_resolver=cast(JiraCredentialResolver, resolver),
         snapshot_store=store,
         run_counter=_RunCounter(0),
     )
@@ -501,7 +503,7 @@ async def test_a_replayed_start_leaves_its_admission_slot_to_a_new_ticket():
             ledger=ledger,
             execution_seeder=_Seeder(),
             settings=hermetic_settings(max_concurrent_runs=1),
-            jira_resolver=resolver,
+            jira_resolver=cast(JiraCredentialResolver, resolver),
             snapshot_store=store,
             run_counter=_RunCounter(0),
         )
@@ -524,7 +526,7 @@ async def test_admission_defers_all_when_already_at_capacity():
         ledger=ledger,
         execution_seeder=_Seeder(),
         settings=hermetic_settings(max_concurrent_runs=4),
-        jira_resolver=resolver,
+        jira_resolver=cast(JiraCredentialResolver, resolver),
         snapshot_store=store,
         run_counter=_RunCounter(4),
     )
@@ -884,7 +886,10 @@ async def test_a_retried_pass_after_a_failed_start_starts_the_ticket():
     assert [(record.duplicate, record.workflow_id) for record in report.started] == [
         (False, "wf-ADEV-1-repo-a")
     ]
-    assert sorted(row["state"] for row in executions.rows.values()) == ["FAILED", "TASK_RECEIVED"]
+    assert sorted(cast(str, row["state"]) for row in executions.rows.values()) == [
+        "FAILED",
+        "TASK_RECEIVED",
+    ]
 
 
 async def test_two_tenants_that_share_a_repository_each_start_the_same_issue_key():
@@ -1139,9 +1144,9 @@ async def test_the_parked_run_cap_defers_every_ticket_with_its_reason():
         ledger=ledger,
         execution_seeder=_Seeder(),
         settings=hermetic_settings(),
-        jira_resolver=resolver,
+        jira_resolver=cast(JiraCredentialResolver, resolver),
         snapshot_store=store,
-        parked_cap=_TenantHoldStub(reason),
+        parked_cap=cast(ParkedRunCap, _TenantHoldStub(reason)),
     )
 
     assert starter.starts == []

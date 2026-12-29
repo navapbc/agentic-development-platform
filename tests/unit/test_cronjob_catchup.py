@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from scripts import cronjob_catchup
-from scripts.kube_api import KubeError
+from scripts.kube_api import Kube, KubeError
 
 NOW = datetime(2026, 12, 16, 16, 20, tzinfo=UTC)
 
@@ -100,7 +100,7 @@ def test_overdue_time_skips_a_cronjob_with_an_active_job() -> None:
 def test_catch_up_starts_the_run_the_controller_would_start() -> None:
     kube = _Kube([_cronjob(), _cronjob(last="2026-12-16T14:00:00Z")])
 
-    started = cronjob_catchup.catch_up(kube, now=NOW)  # type: ignore[arg-type]
+    started = cronjob_catchup.catch_up(cast(Kube, kube), now=NOW)
 
     name = f"deployment-validate-{int(datetime(2026, 12, 16, 14, tzinfo=UTC).timestamp()) // 60}"
     assert started == [f"agentic-dev-platform/{name}"]
@@ -122,14 +122,14 @@ def test_catch_up_starts_the_run_the_controller_would_start() -> None:
 
 def test_catch_up_dry_run_starts_nothing() -> None:
     kube = _Kube([_cronjob()])
-    assert cronjob_catchup.catch_up(kube, now=NOW, dry_run=True)  # type: ignore[arg-type]
+    assert cronjob_catchup.catch_up(cast(Kube, kube), now=NOW, dry_run=True)
     assert kube.created == []
     assert kube.patches == []
 
 
 def test_catch_up_leaves_a_run_the_controller_already_started() -> None:
     kube = _Kube([_cronjob()], conflict=True)
-    assert cronjob_catchup.catch_up(kube, now=NOW) == []  # type: ignore[arg-type]
+    assert cronjob_catchup.catch_up(cast(Kube, kube), now=NOW) == []
     assert kube.patches == []
 
 

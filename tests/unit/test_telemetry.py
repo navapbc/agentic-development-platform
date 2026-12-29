@@ -7,6 +7,7 @@ import threading
 from collections.abc import Iterator
 from concurrent import futures
 from pathlib import Path
+from typing import cast
 
 import grpc
 import pytest
@@ -125,6 +126,7 @@ def tenant_process(
     reset_for_testing()
     assert configure_tracing("activity-worker") is True
     yield servicer, token
+    assert telemetry._provider is not None
     telemetry._provider.shutdown()
     reset_for_testing()
 
@@ -192,6 +194,7 @@ def ecs_process(
     reset_for_testing()
     assert configure_tracing("workflow-worker") is True
     yield servicer, sts
+    assert telemetry._provider is not None
     telemetry._provider.shutdown()
     reset_for_testing()
 
@@ -208,4 +211,6 @@ def test_an_ecs_task_presents_a_web_identity_token_for_the_telemetry_audience(
         "Bearer web-1",
         "Bearer web-2",
     ]
-    assert {tuple(request["Audience"]) for request in sts.requests} == {("telemetry",)}
+    assert {tuple(cast(list[str], request["Audience"])) for request in sts.requests} == {
+        ("telemetry",)
+    }

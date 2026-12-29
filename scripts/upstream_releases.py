@@ -440,13 +440,15 @@ def fetch_json(url: str, sleep: Callable[[float], None] = time.sleep) -> Any:
     token = bearer or os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     if bearer or (token and address.startswith(GITHUB_API)):
         headers["Authorization"] = "Bearer " + token
-    for attempt in range(_FETCH_ATTEMPTS):
+    attempt = 0
+    while True:
         response = httpx.get(
             address, headers=headers, timeout=_FETCH_TIMEOUT_SECONDS, follow_redirects=True
         )
-        if response.status_code not in _RATE_LIMITED or attempt == _FETCH_ATTEMPTS - 1:
+        if response.status_code not in _RATE_LIMITED or attempt >= _FETCH_ATTEMPTS - 1:
             break
         sleep(retry_delay(response.headers, attempt))
+        attempt += 1
     if response.status_code == 403 and not bearer and "Authorization" in headers:
         # An organization with an IP allow list refuses a token from an address outside it, even
         # for a public repository, and serves the same document to an anonymous request.

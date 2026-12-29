@@ -1,3 +1,5 @@
+import dataclasses
+
 import pytest
 from services.orchestration.change_narrative import (
     PullRequestNarrative,
@@ -37,15 +39,14 @@ Check the box below if your PR will require UAT and is not feature-flagged.
 
 
 def narrative(**overrides: object) -> PullRequestNarrative:
-    defaults: dict[str, object] = {
-        "issue_key": "PRJ-6948",
-        "execution_id": "exec-9",
-        "summary": "Removed the deprecated size prop from the Button component.",
-        "description": "The size prop is unused and blocks the design system upgrade.",
-        "testing": "Repository checks passed in the platform pipeline.",
-    }
-    defaults.update(overrides)
-    return PullRequestNarrative(**defaults)  # type: ignore[arg-type]
+    defaults = PullRequestNarrative(
+        issue_key="PRJ-6948",
+        execution_id="exec-9",
+        summary="Removed the deprecated size prop from the Button component.",
+        description="The size prop is unused and blocks the design system upgrade.",
+        testing="Repository checks passed in the platform pipeline.",
+    )
+    return dataclasses.replace(defaults, **overrides)
 
 
 def test_body_keeps_every_template_heading_in_order():

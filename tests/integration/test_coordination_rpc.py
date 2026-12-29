@@ -63,7 +63,7 @@ def coordination_url() -> Iterator[str]:
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    host, port = server.server_address
+    host, port = server.server_address[:2]
     try:
         yield f"http://{host}:{port}"
     finally:

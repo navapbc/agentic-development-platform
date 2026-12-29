@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import cast
+
 import pytest
+from adapters.interfaces.git_host import GitHost
 from adapters.real.routing_git_host import RoutingGitHost
 
 _BACKENDS = {"service": "github", "notes": "local"}
@@ -22,10 +26,10 @@ class _Host:
 def _routing(built: list[str]) -> tuple[RoutingGitHost, dict[str, _Host]]:
     hosts = {"github": _Host("github"), "local": _Host("local")}
 
-    def factory(name: str):
-        def build() -> _Host:
+    def factory(name: str) -> Callable[[], GitHost]:
+        def build() -> GitHost:
             built.append(name)
-            return hosts[name]
+            return cast(GitHost, hosts[name])
 
         return build
 

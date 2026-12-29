@@ -93,7 +93,7 @@ def install_litellm_header_propagation(base_url: str | None) -> bool:
     base_transport = httpx.AsyncHTTPTransport
 
     class _HeaderInjectingAsyncHTTPTransport(base_transport):
-        async def handle_async_request(self, request):  # type: ignore[override]
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
             try:
                 url = request.url
                 host_match = url.host == target_host

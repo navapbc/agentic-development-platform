@@ -54,7 +54,7 @@ def test_task_snapshot_is_immutable_per_execution_version():
     unique_cols = {
         tuple(c.name for c in constraint.columns)
         for constraint in snapshots.constraints
-        if constraint.__class__.__name__ == "UniqueConstraint"
+        if isinstance(constraint, UniqueConstraint)
     }
     assert ("execution_id", "version") in unique_cols
 
@@ -64,7 +64,7 @@ def test_work_claim_unique_per_tenant_task_work_unit():
     unique_cols = {
         tuple(c.name for c in constraint.columns)
         for constraint in claims.constraints
-        if constraint.__class__.__name__ == "UniqueConstraint"
+        if isinstance(constraint, UniqueConstraint)
     }
     assert unique_cols == {("tenant", "task_id", "work_unit")}
 
@@ -126,7 +126,7 @@ def test_tenant_db_roles_maps_each_role_to_one_tenant():
 class _RecordingOp:
     def __init__(self) -> None:
         self.metadata = sa.MetaData()
-        self.added: set[tuple[str, str, bool]] = set()
+        self.added: set[tuple[str, str, bool | None]] = set()
         self.dropped: set[tuple[str, str]] = set()
         self.primary_keys: dict[str, list[str]] = {}
         self.required: dict[tuple[str, str], Any] = {}

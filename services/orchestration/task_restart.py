@@ -166,15 +166,16 @@ def seeded_input(seed: PlanSeed, *, execution_id: str, build_id: str, replan: bo
     """
     from dataclasses import replace
 
-    kept = not replan and seed.plan is not None
+    plan = None if replan else seed.plan
+    kept = plan is not None
     return replace(
         seed.params,
         execution_id=execution_id,
         build_id=build_id,
         plan_approved=False,
-        seed_plan=seed.plan.plan if kept else "",
-        seed_plan_verdict=seed.plan.verdict if kept else "",
-        seed_plan_attestation=seed.plan.attestation_hash if kept else "",
+        seed_plan=plan.plan if plan is not None else "",
+        seed_plan_verdict=plan.verdict if plan is not None else "",
+        seed_plan_attestation=plan.attestation_hash if plan is not None else "",
         seed_context_summary=seed.context.summary if kept and seed.context else "",
         seed_context_package=dict(seed.context.package) if kept and seed.context else {},
     )

@@ -5,14 +5,15 @@ from __future__ import annotations
 import asyncio
 import re
 from pathlib import Path
+from typing import cast
 
 import pytest
-from scripts.config import Settings
+from scripts.config import Settings, settings_from
 from services import temporal_client
 from services.identity.local_issuer import LocalIssuerVerifier
 from services.orchestration.task_queues import PLATFORM_ONLY_MESSAGES, tenant_namespace
 from temporalio.client import Client
-from temporalio.service import TLSConfig
+from temporalio.service import ServiceClient, TLSConfig
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CA_PEM = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
@@ -20,7 +21,7 @@ AUTHORIZER = REPO_ROOT / "docker" / "temporal-server" / "authorizer.go"
 
 
 def _settings(**values: str) -> Settings:
-    return Settings(_env_file=None, **values)  # pyright: ignore[reportCallIssue]
+    return settings_from(None, **values)
 
 
 @pytest.fixture(autouse=True)
@@ -263,7 +264,7 @@ async def test_an_ecs_platform_process_presents_its_web_identity_token(monkeypat
 
 def test_a_namespace_client_shares_the_connection_and_its_token() -> None:
     service = object()
-    platform = Client(service, namespace="platform")  # type: ignore[arg-type]
+    platform = Client(cast(ServiceClient, service), namespace="platform")
     clients = temporal_client.TenantClients(platform)
 
     adp = clients.for_tenant("adp")

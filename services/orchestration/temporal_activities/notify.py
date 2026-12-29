@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
@@ -104,7 +105,7 @@ def _park_post(ref) -> ParkPost:
     return ParkPost(ref.channel, ref.ts, ref.blocks, ref.admin, ref.owner_token)
 
 
-async def _limit_request(req: AlertHumanInterventionRequest, settings) -> dict[str, object]:
+async def _limit_request(req: AlertHumanInterventionRequest, settings) -> dict[str, Any]:
     from services.integration.slack.tokens import LimitRequestRef
     from services.orchestration.limit_grants import (
         RUN_LIMITS,
@@ -129,7 +130,7 @@ async def _limit_request(req: AlertHumanInterventionRequest, settings) -> dict[s
     return {"limit_request": ref.alert_id, "limit_amounts": amounts} if amounts else {}
 
 
-def _alert(req: AlertHumanInterventionRequest, remedy: str, limit: dict[str, object] | None = None):
+def _alert(req: AlertHumanInterventionRequest, remedy: str, limit: dict[str, Any] | None = None):
     from services.orchestration.notifications import HumanInterventionAlert
 
     return HumanInterventionAlert(
@@ -169,7 +170,7 @@ async def _deliver_once(
     operation: str,
     in_flight: str,
     deliver: Callable[[], object],
-) -> object:
+) -> Any:
     """Run ``deliver`` once per activity through the alert ledger and return its recorded result."""
     from services.coordination.idempotency import CLAIM_LEASE_SECONDS, SideEffectRef
 
@@ -236,7 +237,7 @@ async def alert_human_intervention(
             else None,
         }
 
-    recorded = await _deliver_once(
+    delivered = await _deliver_once(
         info,
         task_id=req.task_id,
         execution_id=req.execution_id,
@@ -244,8 +245,9 @@ async def alert_human_intervention(
         in_flight="an earlier attempt of this alert is still delivering it",
         deliver=deliver,
     )
-    if not isinstance(recorded, dict):
-        recorded = {"channels": recorded or []}
+    recorded: dict[str, Any] = (
+        delivered if isinstance(delivered, dict) else {"channels": delivered or []}
+    )
     park_post = recorded.get("park_post")
     return AlertHumanInterventionResult(
         channels=list(recorded.get("channels") or []),

@@ -164,6 +164,7 @@ def test_a_clean_run_publishes_from_the_tag_worktree_with_the_platform_profile(t
     assert not git.ran("scripts.provenance")
     assert git.ran("remove")
     assert alerts == []
+    assert outcome.report is not None
     report = outcome.report.read_text()
     assert f"Release guards of {local_publish.PLATFORM_REPOSITORY}: in place" in report
     assert outcome.report.parent == tmp_path / "reports" / "20261210T060000Z-v0.3.0-rc.1"
@@ -183,6 +184,7 @@ def test_a_failed_publish_removes_the_worktree_and_posts_to_the_escalation_chann
     [alert] = alerts
     assert alert["channel"] == "C123"
     assert "the Publish step failed" in alert["text"]
+    assert outcome.report is not None
     assert "- Publish: failure (exit 1)" in outcome.report.read_text()
 
 
@@ -191,6 +193,7 @@ def test_a_drifted_release_guard_check_posts_and_reports_the_drift(tmp_path, ale
 
     [alert] = alerts
     assert "the release guards drifted" in alert["text"]
+    assert outcome.report is not None
     assert "drifted. ruleset missing" in outcome.report.read_text()
 
 
@@ -215,6 +218,7 @@ def test_a_step_that_times_out_or_a_failed_post_still_writes_the_report(tmp_path
         signers=_signers(tmp_path),
     )
 
+    assert outcome.report is not None
     report = outcome.report.read_text()
     assert "- Publish: failure (timed out after" in report
     assert "the post failed (connection reset)" in report
@@ -244,6 +248,7 @@ def test_a_tag_no_allowed_key_signed_publishes_nothing_and_posts_why(
     [alert] = alerts
     assert "its tag signature was refused" in alert["text"]
     assert reason in alert["text"]
+    assert outcome.report is not None
     assert f"- Tag signature: refused ({outcome.refusal})" in outcome.report.read_text()
 
 
@@ -341,6 +346,7 @@ def test_a_tag_that_predates_the_findings_review_skips_it_without_an_alert(tmp_p
 
     assert not outcome.failed
     assert alerts == []
+    assert outcome.report is not None
     assert "- Published image findings: skipped (the tag predates the review)" in (
         outcome.report.read_text()
     )

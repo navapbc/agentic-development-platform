@@ -240,7 +240,7 @@ def describe(image: str, problems: Sequence[str]) -> str:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("images", nargs="+", help="Image references to check.")
     args = parser.parse_args(argv)
     failed = 0

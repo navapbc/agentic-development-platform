@@ -1,3 +1,5 @@
+from typing import cast
+
 import pytest
 from scripts.config import Settings
 from services.integration.jira import (
@@ -11,6 +13,7 @@ from services.integration.jira import (
     normalize_issue,
 )
 from services.integration.jira.snapshot import snapshot_id_for
+from sqlalchemy.ext.asyncio import AsyncEngine
 from tests.support import hermetic_settings
 
 
@@ -230,7 +233,7 @@ async def test_the_postgres_store_writes_the_snapshot_and_its_audit_for_the_proc
     engine = _CapturingEngine()
     candidate = SnapshotCandidate("exec-1", "AGENTDEV-1", "AGENTDEV", "datacenter", "h", {})
 
-    await PostgresTaskSnapshotStore(engine).persist(candidate)  # pyright: ignore[reportArgumentType]
+    await PostgresTaskSnapshotStore(cast(AsyncEngine, engine)).persist(candidate)
 
     _, snapshot, audit = engine.params
     assert (snapshot["tenant"], audit["tenant"]) == ("adp", "adp")

@@ -106,7 +106,7 @@ class _ModuleVisitor(ast.NodeVisitor):
         return qname
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        bases = tuple(self._name_of(base) for base in node.bases if self._name_of(base))
+        bases = tuple(base_name for base in node.bases if (base_name := self._name_of(base)))
         qname = self._record_def(node, node.name, SymbolKind.CLASS, bases)
         self._scope.append(qname)
         self.generic_visit(node)

@@ -64,7 +64,7 @@ class _CaptureHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 
@@ -178,6 +178,7 @@ def test_coding_extra_body_carries_join_and_bedrock_attribution():
         "ticket": "TASK-3",
     }
     join = body["metadata"]
+    assert isinstance(join, dict)
     assert join["session_id"] == "exec-3"
     assert join["generation_name"] == "implementing"
     assert join["version"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from services.orchestration.intake_runtime import PostgresExecutionSeeder
@@ -91,7 +92,7 @@ class _FakeCountConnection(_FakeConnection):
 def _seeder_with_rows(rows):
     seeder = PostgresExecutionSeeder()
     connection = _FakeConnection(rows)
-    seeder._get_engine = lambda: _FakeEngine(connection)  # type: ignore[method-assign]
+    seeder._get_engine = lambda: _FakeEngine(connection)
     return seeder, connection
 
 
@@ -136,7 +137,7 @@ async def test_active_query_tolerates_null_state():
 async def test_active_count_excludes_ended_and_parked_executions():
     seeder = PostgresExecutionSeeder()
     connection = _FakeCountConnection([])
-    seeder._get_engine = lambda: _FakeEngine(connection)  # type: ignore[method-assign]
+    seeder._get_engine = lambda: _FakeEngine(connection)
 
     active_count = await seeder.count_active_runs()
 
@@ -154,7 +155,7 @@ async def test_active_count_excludes_ended_and_parked_executions():
 
 
 class _FirstConnection(_FakeConnection):
-    async def execute(self, statement):
+    async def execute(self, statement) -> Any:
         self.statements.append(statement)
         return SimpleNamespace(first=lambda: None)
 
@@ -169,7 +170,7 @@ def _sql(statement) -> str:
 async def test_an_execution_no_workflow_was_started_for_is_not_an_active_run():
     seeder = PostgresExecutionSeeder()
     connection = _FirstConnection([])
-    seeder._get_engine = lambda: _FakeEngine(connection)  # type: ignore[method-assign]
+    seeder._get_engine = lambda: _FakeEngine(connection)
 
     active = await seeder.active_workflow(issue_key="T-1", repo="repo-a")
 
@@ -181,7 +182,7 @@ async def test_an_execution_no_workflow_was_started_for_is_not_an_active_run():
 async def test_abandon_fails_only_an_execution_no_workflow_was_started_for():
     seeder = PostgresExecutionSeeder()
     connection = _FirstConnection([])
-    seeder._get_engine = lambda: _FakeEngine(connection)  # type: ignore[method-assign]
+    seeder._get_engine = lambda: _FakeEngine(connection)
 
     await seeder.abandon(execution_id="intake-abc", reason="intake start failed")
 

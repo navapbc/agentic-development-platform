@@ -37,7 +37,9 @@ def _botocore_signature(cluster: str, monkeypatch) -> str:
     )
     credentials = BotoCredentials(CREDS.access_key, CREDS.secret_key, CREDS.session_token)
     _EmptyBodyQueryAuth(credentials, "sts", "us-east-1", expires=60).add_auth(request)
-    return urllib.parse.parse_qs(urllib.parse.urlsplit(request.url).query)["X-Amz-Signature"][0]
+    url = request.url
+    assert isinstance(url, str)
+    return urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["X-Amz-Signature"][0]
 
 
 def test_the_signature_matches_an_independent_sigv4_implementation(monkeypatch) -> None:
@@ -91,7 +93,7 @@ def test_container_credentials_are_read_with_the_authorization_token() -> None:
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
 
-        def log_message(self, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)

@@ -13,6 +13,7 @@ trace emission and prompt round trip against the running collector and Langfuse 
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -63,7 +64,7 @@ _CONTEXT_SCORECARDS = _REPO_ROOT / "services/repository_intelligence/eval/scorec
 
 
 @pytest.fixture()
-def exporter() -> InMemorySpanExporter:
+def exporter() -> Iterator[InMemorySpanExporter]:
     reset_for_testing()
     memory = InMemorySpanExporter()
     assert configure_tracing("p7-exit", exporter=memory) is True
@@ -82,13 +83,16 @@ def test_execution_trace_connects_every_stage(exporter: InMemorySpanExporter) ->
 
     force_flush()
     spans = {span.name: span for span in exporter.get_finished_spans()}
-    root_span = spans["execution"]
+    root_context = spans["execution"].context
+    assert root_context is not None
 
     for name, stage, _gate in _STAGES:
         child = spans[name]
         assert child.parent is not None
-        assert child.parent.span_id == root_span.context.span_id
-        assert child.context.trace_id == root_span.context.trace_id
+        assert child.context is not None
+        assert child.attributes is not None
+        assert child.parent.span_id == root_context.span_id
+        assert child.context.trace_id == root_context.trace_id
         assert child.attributes[attrs.EXECUTION_ID] == EXECUTION_ID
         assert child.attributes[attrs.TASK_ID] == TASK_ID
         assert child.attributes[attrs.STAGE] == stage
@@ -179,8 +183,8 @@ def test_platform_prompt_loads_by_library_version() -> None:
     definition = PROMPTS[name]
 
     class _LangfuseStub:
-        def get(self, prompt_name: str) -> LoadedPrompt:
-            target = PROMPTS[prompt_name]
+        def get(self, name: str) -> LoadedPrompt:
+            target = PROMPTS[name]
             return LoadedPrompt(target.name, target.version, target.text, "langfuse")
 
     set_store(_LangfuseStub())

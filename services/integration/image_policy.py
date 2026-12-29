@@ -568,10 +568,6 @@ class FindingException:
     requester: str = ""
     approver: str = ""
 
-    def __post_init__(self) -> None:
-        if isinstance(self.findings, str):
-            object.__setattr__(self, "findings", (self.findings,))
-
     def describe(self) -> str:
         return f"{', '.join(self.findings)} in {self.image}"
 

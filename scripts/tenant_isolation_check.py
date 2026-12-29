@@ -355,7 +355,7 @@ def local_render(root: Path = REPOSITORY) -> list[dict[str, Any]]:
     from dotenv import dotenv_values
 
     from scripts.cluster_env import compose_network
-    from scripts.config import Settings
+    from scripts.config import settings_from
     from scripts.k8s_render import RenderInputs, render
 
     local = root / "config" / "local"
@@ -375,8 +375,8 @@ def local_render(root: Path = REPOSITORY) -> list[dict[str, Any]]:
             f"MCP_GATEWAY_TOKEN={FIXTURE_TENANT}-gateway-token\n"
             f"REVIEW_SIGNING_KEY={FIXTURE_TENANT}-review-key\n"
         )
-        settings = Settings(  # pyright: ignore[reportCallIssue]
-            _env_file=None,
+        settings = settings_from(
+            None,
             sandbox_tls_sidecar_image=f"registry.example/tls-sidecar@sha256:{'e' * 64}",
         )
         return render(
@@ -1171,6 +1171,7 @@ def _evaluate(node: ast.AST, names: Mapping[str, object]) -> object:
             if isinstance(node.func, ast.Attribute)
             and node.func.attr == "join"
             and isinstance(node.func.value, ast.Constant)
+            and isinstance(node.func.value.value, str)
             else ", "
         )
         return separator.join(map(str, argument)) if isinstance(argument, tuple) else argument
@@ -1358,7 +1359,7 @@ def check(found: Iterable[Finding]) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.parse_args(argv)
     return check(findings())
 

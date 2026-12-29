@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import cast
 
 from database.engine import create_platform_engine
 from scripts.config import get_settings
+from sqlalchemy.pool import QueuePool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -19,7 +21,7 @@ def test_the_engine_pool_follows_the_settings(monkeypatch) -> None:
         engine = create_platform_engine(
             "postgresql+asyncpg://db.example.internal:5432/agent_platform"
         )
-        pool = engine.sync_engine.pool
+        pool = cast(QueuePool, engine.sync_engine.pool)
         assert (pool.size(), pool._max_overflow, pool._pre_ping) == (2, 3, True)
     finally:
         get_settings.cache_clear()

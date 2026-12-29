@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from scripts.config import get_settings
@@ -17,6 +18,7 @@ from services.integration.runtime_profiles import (
     sandbox_image,
 )
 from services.integration.tenant_config import validate_bundle
+from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput
 from tests.support import configure_tenant, tenant_dir, write_image_policy
 
 ENGINE_IMAGES = {
@@ -105,7 +107,11 @@ def test_the_catalog_offers_a_profile_per_stack_with_a_catalog_checks_image() ->
     assert set(profiles) == {"python-fastapi", "node-react", "java-spring", "go-service"}
     assert profiles["node-react"].sandbox_image == "catalog:agent-server-python-node"
     assert profiles["java-spring"].sandbox_image == "catalog:agent-server-jvm"
-    assert {name: profile.checks["image"] for name, profile in profiles.items()} == {
+    images: dict[str, Any] = {}
+    for name, profile in profiles.items():
+        assert profile.checks is not None
+        images[name] = profile.checks["image"]
+    assert images == {
         "python-fastapi": "catalog:checks-python",
         "node-react": "catalog:checks-node",
         "java-spring": "catalog:checks-jvm",
@@ -141,8 +147,10 @@ def test_a_profile_supplies_checks_unless_the_repository_has_its_own(environment
         "config_version: 1\nchecks:\n  api:\n    image: python:3.14-slim\n    command: make test\n"
     )
 
-    assert checks_for_repo("api", settings).command == "make test"
-    assert checks_for_repo("claims", settings).command == "mvn -B -q verify"
+    api, claims = checks_for_repo("api", settings), checks_for_repo("claims", settings)
+    assert api is not None and claims is not None
+    assert api.command == "make test"
+    assert claims.command == "mvn -B -q verify"
     assert checks_for_repo("plain", settings) is None
     assert required_checks_repos(settings) == frozenset({"api", "portal", "claims"})
 
@@ -156,11 +164,13 @@ def test_a_repositorys_own_checks_keep_its_profiles_lock_command(environment) ->
     )
 
     checks = checks_for_repo("portal", settings)
+    claims = checks_for_repo("claims", settings)
 
+    assert checks is not None and claims is not None
     assert checks.command == "npm test"
     assert checks.lock_command.startswith("npm install --package-lock-only --ignore-scripts")
     assert checks.lock_files == ("package.json", "package-lock.json")
-    assert checks_for_repo("claims", settings).lock_command == ""
+    assert claims.lock_command == ""
 
 
 def test_a_catalog_checks_image_resolves_through_the_runtime_images(environment) -> None:
@@ -171,8 +181,10 @@ def test_a_catalog_checks_image_resolves_through_the_runtime_images(environment)
         "config_version: 1\nchecks:\n  api:\n    image: catalog:checks-go\n    command: go test\n"
     )
 
-    assert checks_for_repo("api", settings).image == CHECKS["checks-go"]
-    assert checks_for_repo("claims", settings).image == CHECKS["checks-jvm"]
+    api, claims = checks_for_repo("api", settings), checks_for_repo("claims", settings)
+    assert api is not None and claims is not None
+    assert api.image == CHECKS["checks-go"]
+    assert claims.image == CHECKS["checks-jvm"]
     with pytest.raises(ConfigError, match="checks-jvm is not published"):
         checks_for_repo("claims", _settings(runtime_images={"agent-server-jvm": JVM}))
 
@@ -257,14 +269,22 @@ async def test_each_activity_binds_the_repository_its_input_names(environment, t
     async def lookup(execution_id, epoch):
         return None
 
-    inbound = TenantConfigInterceptor(config, lookup).intercept_activity(_Next())
+    inbound = TenantConfigInterceptor(config, lookup).intercept_activity(
+        cast(ActivityInboundInterceptor, _Next())
+    )
     context = SimpleNamespace(execution_id="exec-1", repo="claims")
 
     await inbound.execute_activity(
-        SimpleNamespace(args=[SimpleNamespace(context=context)], headers={}, fn=None)
+        cast(
+            ExecuteActivityInput,
+            SimpleNamespace(args=[SimpleNamespace(context=context)], headers={}, fn=None),
+        )
     )
     await inbound.execute_activity(
-        SimpleNamespace(args=[{"execution_id": "e", "repo": "api"}], headers={}, fn=None)
+        cast(
+            ExecuteActivityInput,
+            SimpleNamespace(args=[{"execution_id": "e", "repo": "api"}], headers={}, fn=None),
+        )
     )
 
     assert seen == ["claims", "api"]

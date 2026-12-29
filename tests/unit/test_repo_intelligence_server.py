@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import io
 import json
+from email.message import Message
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from services.http_front_door import MAX_REQUEST_BODY_BYTES
@@ -27,18 +28,18 @@ from tests.support import hermetic_settings
 class _Recorder(server.Handler):
     def __init__(self, path, body=b""):
         self.path = path
-        self.headers = {"Content-Length": str(len(body))}
+        self.headers = cast(Message, {"Content-Length": str(len(body))})
         self.rfile = io.BytesIO(body)
         self._status = None
         self._headers: dict[str, str] = {}
         self._body = b""
-        self.wfile = self
+        self.wfile = cast(io.BufferedIOBase, self)
 
-    def send_response(self, code):
+    def send_response(self, code, message=None):
         self._status = code
 
-    def send_header(self, key, value):
-        self._headers[key] = value
+    def send_header(self, keyword, value):
+        self._headers[keyword] = value
 
     def end_headers(self):
         return
@@ -59,13 +60,13 @@ def test_handler_reports_health():
             self._status = None
             self._headers: dict[str, str] = {}
             self._body = b""
-            self.wfile = self
+            self.wfile = cast(io.BufferedIOBase, self)
 
-        def send_response(self, code):
+        def send_response(self, code, message=None):
             self._status = code
 
-        def send_header(self, key, value):
-            self._headers[key] = value
+        def send_header(self, keyword, value):
+            self._headers[keyword] = value
 
         def end_headers(self):
             return

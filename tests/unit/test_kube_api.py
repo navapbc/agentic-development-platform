@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from kubernetes.client.exceptions import ApiException
@@ -95,7 +95,9 @@ def test_a_refused_request_carries_the_server_message_and_status() -> None:
 
 
 def test_an_unreachable_server_raises_a_kube_error() -> None:
-    unreachable = MaxRetryError(None, "/api/v1/nodes", "connection refused")
+    unreachable = MaxRetryError(
+        cast(Any, None), "/api/v1/nodes", ConnectionRefusedError("connection refused")
+    )
 
     with pytest.raises(KubeError, match="GET /api/v1/nodes"):
         Kube(_ApiClient(unreachable)).list("node")

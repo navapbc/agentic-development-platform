@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import pytest
 from scripts.config import get_settings
 from services.integration.slack.dispatcher import update_id
@@ -38,6 +40,8 @@ class _Store:
 
 
 class _Handle:
+    signal: Callable[[str, list], Awaitable[None]]
+
     def __init__(self, state: dict[str, str]) -> None:
         self.state = state
         self.updates: list[tuple[str, list, str]] = []
@@ -250,11 +254,13 @@ async def test_an_unkeyed_park_outside_the_plan_stage_refuses_an_approve(monkeyp
 def _suggested_gate(gates: str) -> str:
     import re
 
-    from services.operator_remedy import render
+    from services.operator_remedy import DeploymentPosture, render
     from services.orchestration.remedies import gate_decision_remedy
 
-    command = render(gate_decision_remedy("ADSER-24", gates), "host")
-    return re.search(r"--gate (\S+)", command).group(1)
+    command = render(gate_decision_remedy("ADSER-24", gates), DeploymentPosture.HOST)
+    match = re.search(r"--gate (\S+)", command)
+    assert match is not None
+    return match.group(1)
 
 
 @pytest.mark.parametrize("requested", [_suggested_gate(REVIEW_GATES), "security-review"])

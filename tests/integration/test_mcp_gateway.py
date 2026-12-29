@@ -5,11 +5,14 @@ from __future__ import annotations
 import inspect
 import json
 from dataclasses import replace
+from typing import cast
 
 import httpx
 import pytest
-from adapters.interfaces.git_host import CodeHit, FileContent, PRComment, PRFeedback
+from adapters.interfaces.git_host import CodeHit, FileContent, GitHost, PRComment, PRFeedback
 from mcp import Client
+from services.coordination.idempotency import SideEffectLedger
+from services.coordination.sequencing import SequenceGate
 from services.integration.github.mediator import GitHubMediator
 from services.integration.jira.credentials import UnconfiguredProjectError
 from services.integration.mcp_gateway import server as gateway
@@ -204,9 +207,9 @@ async def test_an_issue_in_an_unconfigured_project_names_the_project_in_the_refu
 
 async def test_a_repository_outside_the_allowlist_names_the_repository_in_the_refusal():
     mediator = GitHubMediator(
-        backend=_FakeGitHub(),
-        ledger=None,
-        gate=None,
+        backend=cast(GitHost, _FakeGitHub()),
+        ledger=cast(SideEffectLedger, None),
+        gate=cast(SequenceGate, None),
         allowed_repos=frozenset({"agentic-demo-service"}),
     )
     toolset = replace(_toolset(), github=mediator)
@@ -459,7 +462,9 @@ class _CountingToolset:
 )
 def test_a_request_without_the_token_is_refused_and_invokes_no_tool(authorization):
     toolset = _CountingToolset()
-    app = build_app(build_server(toolset), TOKEN, host="0.0.0.0", allowed_hosts=[])
+    app = build_app(
+        build_server(cast(ReadOnlyToolset, toolset)), TOKEN, host="0.0.0.0", allowed_hosts=[]
+    )
     headers = {"Accept": "application/json, text/event-stream", "Host": "localhost"}
     if authorization is not None:
         headers["Authorization"] = authorization
@@ -487,7 +492,9 @@ def test_a_request_without_the_token_is_refused_and_invokes_no_tool(authorizatio
 
 def test_a_request_with_the_token_lists_and_invokes_the_tools():
     toolset = _CountingToolset()
-    app = build_app(build_server(toolset), TOKEN, host="0.0.0.0", allowed_hosts=[])
+    app = build_app(
+        build_server(cast(ReadOnlyToolset, toolset)), TOKEN, host="0.0.0.0", allowed_hosts=[]
+    )
     headers = {
         "Accept": "application/json, text/event-stream",
         "Host": "localhost",

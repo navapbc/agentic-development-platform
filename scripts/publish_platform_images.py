@@ -805,11 +805,14 @@ def tfvars(references: list[str]) -> dict[str, object]:
         **{spec.name: (RUNTIME_IMAGES_KEY, name) for name, spec in RUNTIME_IMAGES.items()},
     }
     values: dict[str, object] = {}
+    grouped: dict[str, dict[str, str]] = {}
     for reference in references:
         name = image_name(reference)
         if name in maps:
             key, entry = maps[name]
-            values.setdefault(key, {})[entry] = reference
+            group = grouped.setdefault(key, {})
+            values.setdefault(key, group)
+            group[entry] = reference
         else:
             values[TFVARS_KEYS[name]] = reference
     return values

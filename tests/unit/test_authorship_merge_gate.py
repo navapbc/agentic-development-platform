@@ -52,12 +52,14 @@ def _setup(tmp_path: Path):
 
 
 def _records(settings) -> list[AuthorshipRecord]:
-    return [
-        sign_artifact_authorship(
+    records: list[AuthorshipRecord] = []
+    for kind in ("plan", "code"):
+        record = sign_artifact_authorship(
             execution_id="e1", kind=kind, artifact_hash=f"{kind}-hash", settings=settings
         )
-        for kind in ("plan", "code")
-    ]  # type: ignore[misc]
+        assert record is not None
+        records.append(record)
+    return records
 
 
 @requires_ssh_keygen

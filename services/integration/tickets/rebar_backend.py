@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -112,7 +112,7 @@ def render_blocks_to_text(document: Sequence[Block]) -> str:
     return "\n".join(lines)
 
 
-def rebar_stored_payload(ticket: dict[str, Any], *, project: str) -> dict[str, Any]:
+def rebar_stored_payload(ticket: Mapping[str, Any], *, project: str) -> dict[str, Any]:
     """Build the ticket-comparison payload for a rebar ticket.
 
     Intake seeding and the pre-PR recheck both normalize a rebar ticket through

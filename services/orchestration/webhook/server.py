@@ -28,7 +28,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 from database.engine import shared_platform_engine
 from scripts.config import Settings, configured_log_level, get_settings, to_host_hostport
@@ -488,7 +488,9 @@ def build_handler(
                 self._respond(404, {"error": "not found"})
                 return
             try:
-                body = read_bounded_body(self.rfile, self.headers)
+                body = read_bounded_body(
+                    cast(BinaryIO, self.rfile), cast(Mapping[str, str], self.headers)
+                )
             except RequestRejected as exc:
                 self.close_connection = True
                 self._respond(exc.status, {"error": exc.message})

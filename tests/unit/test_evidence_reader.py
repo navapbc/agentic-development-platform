@@ -84,7 +84,7 @@ class _FakeConnection:
                 raise AssertionError(f"unsupported predicate {clause!r}")
             if clause.operator is not operators.eq:
                 raise AssertionError(f"unsupported operator in {clause!r}")
-            if clause.left.table.name != "evidence_artifacts":  # pyright: ignore[reportAttributeAccessIssue]
+            if clause.left.table.name != "evidence_artifacts":
                 raise AssertionError(f"predicate outside the evidence table {clause!r}")
             pairs.append((clause.left.name, clause.right.value))
         return pairs
@@ -146,9 +146,13 @@ async def test_the_reader_resolves_one_artifact_out_of_every_routed_type(monkeyp
     records = [await producer(monkeypatch) for producer in PRODUCERS.values()]
     reader = _reader(records)
 
-    resolved = [await reader.get_artifact(record.artifact_id) for record in records]
+    resolved: list[dict[str, Any]] = []
+    for record in records:
+        artifact = await reader.get_artifact(record.artifact_id)
+        assert artifact is not None
+        resolved.append(artifact)
 
-    assert [artifact["source_component"] for artifact in resolved] == [  # pyright: ignore[reportOptionalSubscript]
+    assert [artifact["source_component"] for artifact in resolved] == [
         COMPONENTS[kind] for kind in PRODUCERS
     ]
 

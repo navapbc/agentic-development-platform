@@ -30,6 +30,7 @@ def _write_xlsx(path: Path, rows: list[list[object]]) -> None:
 
     wb = openpyxl.Workbook()
     ws = wb.active
+    assert ws is not None
     ws.append(_HEADER)
     for row in rows:
         ws.append(row + [None] * (len(_HEADER) - len(row)))
@@ -48,7 +49,7 @@ def _by_key(root: Path) -> dict[str, dict]:
 
     out: dict[str, dict] = {}
     for t in rebar.list_tickets(repo_root=str(root), include_archived=True):
-        out[str(t.get("source_id") or t.get("title"))] = t
+        out[str(t.get("source_id") or t.get("title"))] = dict(t)
     return out
 
 

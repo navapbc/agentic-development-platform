@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from database.engine import shared_platform_engine
 from database.models.schema import work_claims
@@ -300,7 +300,7 @@ class PostgresWorkClaimStore:
 
 class InMemoryWorkClaimStore:
     def __init__(self, *, owner_active: OwnerActive | None = None) -> None:
-        self._claims: dict[str, dict[str, object]] = {}
+        self._claims: dict[str, dict[str, Any]] = {}
         self._owner_active = owner_active
 
     async def try_claim(self, unit: WorkUnit) -> ClaimOutcome:

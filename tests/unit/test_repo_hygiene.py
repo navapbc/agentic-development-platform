@@ -259,3 +259,17 @@ def test_no_container_services_file_refers_to_the_repository_module():
             if re.search(r"\bmodule\.repository\b", line) and not line.lstrip().startswith("#"):
                 references.append(f"{name}:{number}: {line.strip()}")
     assert references == []
+
+
+TYPE_SUPPRESSION_MARKERS = ("# type: ignore", "# pyright: ignore")
+
+
+def test_no_python_file_suppresses_a_type_error():
+    suppressed = [
+        name for name in _files_containing(TYPE_SUPPRESSION_MARKERS) if name.endswith(".py")
+    ]
+    assert suppressed == []
+
+
+def test_the_type_check_has_no_baseline():
+    assert not (REPO_ROOT / ".basedpyright" / "baseline.json").exists()

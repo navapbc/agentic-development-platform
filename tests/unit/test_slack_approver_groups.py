@@ -373,6 +373,7 @@ class _AdvisoryLocks:
         class _Connection:
             async def scalar(self, statement, parameters=None):
                 if "pg_try_advisory_xact_lock" in str(statement):
+                    assert parameters is not None
                     key = parameters["key"]
                     if key in locks.held:
                         locks.refused += 1

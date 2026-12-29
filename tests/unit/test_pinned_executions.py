@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
-from scripts import pinned_executions
+from scripts import pinned_executions, release_namespaces
+from temporalio.client import Client
 from temporalio.service import RPCError, RPCStatusCode
 
 NAMESPACE_MISSING = RPCError("namespace not found", RPCStatusCode.NOT_FOUND, b"")
@@ -93,25 +96,27 @@ async def test_every_pinned_execution_is_listed() -> None:
             for index in range(25):
                 yield SimpleNamespace(id=f"draft-pr-ADP-{index}", task_queue="agent-platform-adp")
 
-    assert len(await list_pinned(_Client(), "agent-platform", "0.3.0.1")) == 25
+    assert len(await list_pinned(cast(Client, _Client()), "agent-platform", "0.3.0.1")) == 25
 
 
 def _namespaces(monkeypatch, pinned: dict[str, dict[str, str] | RPCError]) -> list[str]:
     connected: list[str] = []
 
     async def connect(target, settings, *, namespace=None, **options):
+        assert namespace is not None
         connected.append(namespace)
         return namespace
 
     async def queues(client, deployment, build_id):
-        if isinstance(pinned[client], RPCError):
-            raise pinned[client]
-        return pinned[client]
+        queues_or_error = pinned[client]
+        if isinstance(queues_or_error, RPCError):
+            raise queues_or_error
+        return queues_or_error
 
     tenants = [name.removeprefix("tenant-") for name in pinned if name != "platform"]
     monkeypatch.setattr(pinned_executions.temporal_client, "connect", connect)
     monkeypatch.setattr(pinned_executions, "pinned_execution_queues", queues)
-    monkeypatch.setattr(pinned_executions, "_tenants", lambda settings: tenants)
+    monkeypatch.setattr(release_namespaces, "registry_tenants", lambda settings: tenants)
     return connected
 
 

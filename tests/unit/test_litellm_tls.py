@@ -74,6 +74,8 @@ def test_a_host_client_verifies_litellm_with_the_local_ca(monkeypatch) -> None:
 
     material = local_material(["litellm"], leaf="litellm")
 
-    assert Path(config.litellm_verify()).read_text() == material.ca  # type: ignore[arg-type]
+    verify = config.litellm_verify()
+    assert isinstance(verify, str)
+    assert Path(verify).read_text() == material.ca
     monkeypatch.setenv("PLATFORM_IN_CONTAINER", "1")
     assert config.litellm_verify() is True

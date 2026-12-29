@@ -542,12 +542,19 @@ def _authored_by(author: str) -> list[Remedy]:
     return [build(str(token), *positional[1:], **keywords) for token in tokens]
 
 
+def _remedy_builder(call: ast.Call) -> str:
+    remedy = call.keywords[[kw.arg for kw in call.keywords].index("remedy")].value
+    assert isinstance(remedy, ast.Call)
+    assert isinstance(remedy.func, ast.Name)
+    return remedy.func.id
+
+
 def test_every_alert_of_a_run_that_ended_offers_restart_run():
     """Slack posts Acknowledge and Restart run on an alert without a park key whose remedy
     restarts the run, which is what docs/slack-escalation.md promises for a run that ended."""
     parked = {line for line, _, _ in _alerts_while_parking_where_decisions_cannot_reach()}
     ended = {
-        call.keywords[[kw.arg for kw in call.keywords].index("remedy")].value.func.id
+        _remedy_builder(call)
         for line, helper, call in _alert_calls()
         if helper == "_terminal_alert"
         and line not in parked

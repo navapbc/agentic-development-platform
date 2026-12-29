@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -295,7 +296,7 @@ class ScipIndex:
             else:
                 self._references.setdefault(occ.symbol, []).append(occ)
 
-    def project_symbols(self, kinds: set[str]) -> list[SymbolInfo]:
+    def project_symbols(self, kinds: AbstractSet[str]) -> list[SymbolInfo]:
         seen: dict[str, SymbolInfo] = {}
         for info in self.symbols.values():
             if info.is_project and info.kind in kinds and info.symbol in self._definition:

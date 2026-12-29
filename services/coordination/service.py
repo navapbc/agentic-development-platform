@@ -16,10 +16,10 @@ import asyncio
 import json
 import logging
 import threading
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import asdict, fields
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 from database.engine import create_platform_engine
 from scripts.config import configured_log_level, get_settings
@@ -173,7 +173,9 @@ def build_handler(
             raise KeyError(path)
 
         def _read_json(self) -> dict[str, Any]:
-            raw = read_bounded_body(self.rfile, self.headers)
+            raw = read_bounded_body(
+                cast(BinaryIO, self.rfile), cast(Mapping[str, str], self.headers)
+            )
             try:
                 return json.loads(raw or b"{}")
             except json.JSONDecodeError as exc:
@@ -187,7 +189,7 @@ def build_handler(
             self.end_headers()
             self.wfile.write(encoded)
 
-        def log_message(self, *args) -> None:
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
     return Handler

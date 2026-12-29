@@ -14,6 +14,7 @@ from types import ModuleType
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.exc import IntegrityError
 
 _MIGRATION = Path(__file__).parents[2] / "database/migrations/versions/0030_tenant_columns.py"
 
@@ -59,7 +60,7 @@ class _SqliteOp:
             f"SELECT count(*) FROM {schema}.{table} WHERE {column} IS NULL"
         ).scalar()
         if nulls:
-            raise sa.exc.IntegrityError(f"{table}.{column} holds NULL", None, Exception())
+            raise IntegrityError(f"{table}.{column} holds NULL", None, Exception())
 
     def create_table(self, name: str, *columns: sa.Column, schema: str) -> None:
         self.ddl.append("create_table")

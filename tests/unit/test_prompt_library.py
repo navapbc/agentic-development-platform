@@ -84,7 +84,7 @@ class _FakePrompt:
 class _FakeClient:
     def __init__(self, text: str) -> None:
         self._text = text
-        self.calls: list[tuple[str, str]] = []
+        self.calls: list[tuple[str, str | None]] = []
         self.created: list[dict] = []
 
     def get_prompt(self, name, *, label=None, fallback=None, **_):

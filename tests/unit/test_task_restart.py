@@ -34,6 +34,9 @@ class _IntakeStore:
     async def workflow_ids(self, issue_key: str) -> list[str]:
         return self._workflow_ids
 
+    async def describe(self, issue_key: str, repo: str | None) -> dict[str, list[str]]:
+        return {"intake_records": [f"{issue_key}:{repo}"]}
+
     async def clear_intake_dedup(self, issue_key: str, repo: str | None) -> int:
         self.cleared_repo = repo
         return self._dedup
@@ -48,6 +51,9 @@ class _IntakeStore:
 
     async def clear_work_claims(self, issue_key: str) -> int:
         self.claims_cleared = True
+        return 1
+
+    async def mark_execution_cancelled(self, execution_id: str) -> int:
         return 1
 
 

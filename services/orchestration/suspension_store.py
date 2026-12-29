@@ -102,6 +102,7 @@ class PostgresSuspensionStore:
                         suspended_flows.c.parked_build_id,
                         suspended_flows.c.stage,
                         suspended_flows.c.detail,
+                        suspended_flows.c.tenant,
                     )
                 )
             ).all()
@@ -113,6 +114,7 @@ class PostgresSuspensionStore:
                 parked_build_id=row.parked_build_id or "",
                 stage=row.stage or "",
                 detail=row.detail or "",
+                tenant=row.tenant or "",
             )
             for row in rows
         ]

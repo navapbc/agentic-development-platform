@@ -276,7 +276,7 @@ def main(argv: list[str] | None = None) -> int:
     from services.orchestration.sandbox_claims import SandboxClaims
     from services.orchestration.sandbox_templates import SandboxTemplates
 
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--interval", type=float, default=INTERVAL_SECONDS)
     parser.add_argument("--once", action="store_true", help="Run one pass and exit.")
     args = parser.parse_args(argv)

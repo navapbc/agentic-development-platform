@@ -399,7 +399,7 @@ class TenantAdminActivities:
                 operation=model.BREAK_LEASE,
                 actor=request.actor,
                 channel=request.channel,
-                workflow_id=activity.info().workflow_id,
+                workflow_id=activity.info().workflow_id or "",
                 record_version=stored.version_id,
                 state=stored.record.observed_state.value,
                 approvers=[],

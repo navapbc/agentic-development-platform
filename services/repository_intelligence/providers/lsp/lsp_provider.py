@@ -49,6 +49,15 @@ _LSP_SYMBOL_KIND: dict[int, SymbolKind] = {
     26: SymbolKind.TYPE,
 }
 
+
+def _lsp_symbol_kind(kind: object) -> SymbolKind:
+    return (
+        _LSP_SYMBOL_KIND.get(kind, SymbolKind.UNKNOWN)
+        if isinstance(kind, int)
+        else SymbolKind.UNKNOWN
+    )
+
+
 _ClientFactory = Callable[[LspServerSpec], tuple[Any, LspClient]]
 
 
@@ -156,7 +165,7 @@ class LspProvider:
             return None
         return Symbol(
             name=str(item.get("name", "")),
-            kind=_LSP_SYMBOL_KIND.get(item.get("kind"), SymbolKind.UNKNOWN),
+            kind=_lsp_symbol_kind(item.get("kind")),
             location=location,
             provenance=Provenance(source=Source.LSP, confidence=_LSP_CONFIDENCE),
             language=self._spec.language_id,

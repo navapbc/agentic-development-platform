@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import cast
 
 import pytest
 from services.coordination.idempotency import InMemorySideEffectLedger
@@ -12,6 +14,7 @@ from services.integration.slack.dispatcher import (
     Refusal,
     SlackClick,
     SlackDispatcher,
+    WorkflowDecisions,
 )
 from services.integration.slack.messages import (
     ACKNOWLEDGED_BLOCK,
@@ -35,7 +38,7 @@ from services.integration.slack.tokens import (
 )
 from services.orchestration import remedies
 from services.orchestration.alert_actions import RestartOutcome, TenantAlertActions
-from services.orchestration.escalation import REPAIR_KIND
+from services.orchestration.escalation import REPAIR_KIND, SlackSettings
 from services.orchestration.model_path import OutagePost
 from tests.support import (
     InMemoryModelPathEpisodes,
@@ -138,8 +141,8 @@ class _World:
         self.dispatcher = SlackDispatcher(
             tenant="acme",
             action_key=KEY,
-            slack_settings=_Slack,
-            decisions=None,
+            slack_settings=cast("Callable[[], SlackSettings | None]", _Slack),
+            decisions=cast(WorkflowDecisions, None),
             records=self.records,
             alert_actions=self.actions,
         )
@@ -526,6 +529,7 @@ async def test_a_refresh_of_an_alert_other_than_tenant_jobs_is_refused_and_edits
         message_blocks=(),
     )
 
+    assert world.dispatcher._alert_actions is not None
     outcome = await world.dispatcher._alert_actions.act(replace(request, refresh=True))
 
     assert outcome.refusal is Refusal.EXPIRED

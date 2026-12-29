@@ -5,11 +5,12 @@ from __future__ import annotations
 import json
 import stat
 from pathlib import Path
+from typing import cast
 
 import pytest
 from services.orchestration.checks.runner import ChecksSpec, _checks_script, _container_script
 from services.orchestration.gates import registry_auth
-from services.orchestration.gates.pod_runner import PodEngineSpec, _run_script
+from services.orchestration.gates.pod_runner import PodEngineSpec, PodOps, _run_script
 from services.orchestration.gates.scanner_pod import PodCommandRunner, scan_script
 
 pytestmark = pytest.mark.usefixtures("allow_any_image")
@@ -138,7 +139,7 @@ async def test_a_scanner_pod_pulls_its_ecr_image_with_the_copied_token(
     monkeypatch.setattr(registry_auth.registry_mirrors, "current", lambda: None)
     ops = _CopyingOps()
 
-    await PodCommandRunner(TRIVY, scanner="trivy", ops=ops)(
+    await PodCommandRunner(TRIVY, scanner="trivy", ops=cast(PodOps, ops))(
         ["trivy", "fs", str(tmp_path)], str(tmp_path)
     )
 

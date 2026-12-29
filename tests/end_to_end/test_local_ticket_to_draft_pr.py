@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 from adapters.interfaces.git_host import agent_branch_name
@@ -40,6 +41,8 @@ from services.orchestration.bounded_task_pipeline import (
 from services.orchestration.branch_sync import GitBranchSynchronizer
 from services.orchestration.intake_reconciler import (
     IntakeContext,
+    IntakeExecutionSeeder,
+    IntakeReport,
     IntakeStart,
     candidate_from_rebar,
     route_candidate,
@@ -126,7 +129,7 @@ async def _route_one_ticket(store: Path) -> IntakeStart:
         starter=starter,
         alerter=_Alerter(),
         ledger=InMemorySideEffectLedger(),
-        execution_seeder=_Seeder(),
+        execution_seeder=cast(IntakeExecutionSeeder, _Seeder()),
         snapshot_store=_SnapshotStore(),
         github_allow=_ALLOW,
         field_id="",
@@ -145,7 +148,11 @@ async def _route_one_ticket(store: Path) -> IntakeStart:
                 self.skipped: list = []
 
         await route_candidate(
-            candidate, project=PROJECT, component_map=None, ctx=ctx, report=_Report()
+            candidate,
+            project=PROJECT,
+            component_map=None,
+            ctx=ctx,
+            report=cast(IntakeReport, _Report()),
         )
         return True
 

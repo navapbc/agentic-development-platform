@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 import tasks as tasks_module
 import yaml
-from invoke import Exit
 from invoke.context import Context
+from invoke.exceptions import Exit
 from invoke.runners import Result
 from tests.support import local_tenants
 
@@ -28,7 +28,7 @@ class _DatabaseContext(Context):
         self.created: list[str] = []
         self.commands: list[tuple[str, dict[str, str]]] = []
 
-    def run(self, command: str, **kwargs: object) -> Result:  # pyright: ignore[reportIncompatibleMethodOverride]
+    def run(self, command: str, **kwargs: object) -> Result:
         if "psql" in command and "-d postgres" in command:
             if "create database litellm" in command:
                 self.created.append("litellm")

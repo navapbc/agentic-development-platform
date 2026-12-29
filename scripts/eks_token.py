@@ -165,7 +165,7 @@ def exec_credential(cluster: str, region: str, creds: Credentials, now: datetime
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--cluster", required=True, help="The EKS cluster name.")
     parser.add_argument("--region", default=os.environ.get("AWS_REGION", ""))
     args = parser.parse_args(argv)

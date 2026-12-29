@@ -86,7 +86,7 @@ def _review(exceptions=(), inspector=None):
 def test_the_newest_image_of_the_architecture_reports_each_finding_no_exception_accepts(tmp_path):
     accepted = FindingException(
         image=f"{REGISTRY}/agentic-platform/clickhouse@{NEW}",
-        findings="CVE-2026-2",
+        findings=("CVE-2026-2",),
         reason="no fix released",
         expires=TODAY,
     )
@@ -115,7 +115,7 @@ def test_the_newest_image_of_the_architecture_reports_each_finding_no_exception_
 def test_an_expired_exception_accepts_nothing():
     expired = FindingException(
         image=f"{REGISTRY}/agentic-platform/clickhouse@{NEW}",
-        findings="CVE-2026-2",
+        findings=("CVE-2026-2",),
         reason="no fix released",
         expires=TODAY - timedelta(days=1),
     )

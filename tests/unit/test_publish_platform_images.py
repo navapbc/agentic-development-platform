@@ -12,6 +12,7 @@ import subprocess
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from scripts import base_versions, image_signing
@@ -130,7 +131,9 @@ def test_a_base_image_without_a_digest_is_refused() -> None:
 def test_the_platform_and_litellm_images_pin_the_rds_ca_bundle_the_temporal_images_pin() -> None:
     def checksum(path: str) -> str:
         text = (REPO_ROOT / path).read_text(encoding="utf-8")
-        return re.search(r"^ARG RDS_CA_BUNDLE_SHA256=([0-9a-f]{64})$", text, re.M).group(1)
+        match = re.search(r"^ARG RDS_CA_BUNDLE_SHA256=([0-9a-f]{64})$", text, re.M)
+        assert match is not None
+        return match.group(1)
 
     for path in ("docker/Dockerfile", "docker/litellm.Dockerfile"):
         text = (REPO_ROOT / path).read_text(encoding="utf-8")
@@ -266,8 +269,11 @@ def test_a_publish_writes_every_composition_root_variable(commands, monkeypatch)
         publisher.GATE_ENGINE_IMAGES_KEY,
         publisher.RUNTIME_IMAGES_KEY,
     }
-    assert set(values[publisher.GATE_ENGINE_IMAGES_KEY]) == {"security-policy", "test-policy"}
-    assert set(values[publisher.RUNTIME_IMAGES_KEY]) == {
+    assert set(cast(dict[str, str], values[publisher.GATE_ENGINE_IMAGES_KEY])) == {
+        "security-policy",
+        "test-policy",
+    }
+    assert set(cast(dict[str, str], values[publisher.RUNTIME_IMAGES_KEY])) == {
         "agent-server-jvm",
         "agent-server-go",
         "checks-python",
@@ -328,7 +334,9 @@ def test_every_published_image_has_a_composition_root_variable() -> None:
 
 def _terraform_list(path: str, name: str) -> set[str]:
     text = (REPO_ROOT / path).read_text(encoding="utf-8")
-    body = re.search(rf"{name} = (?:toset\()?\[(.*?)\]", text, re.S).group(1)
+    match = re.search(rf"{name} = (?:toset\()?\[(.*?)\]", text, re.S)
+    assert match is not None
+    body = match.group(1)
     return set(re.findall(r'"([^"]+)"', body))
 
 
@@ -685,7 +693,9 @@ def test_an_image_component_in_either_mode_is_built_on_the_hardened_base(mode) -
     )
 
     steps = publisher.image_steps(
-        recorder, REPO_ROOT, {**base_versions.load(), **_release_modes(mode)}
+        cast(publisher.Publisher, recorder),
+        REPO_ROOT,
+        {**base_versions.load(), **_release_modes(mode)},
     )
     for name in publisher.IMAGE_COMPONENTS:
         steps[name]()
@@ -773,7 +783,9 @@ def test_every_image_component_pins_its_mode_and_upstream_image() -> None:
 def test_the_platform_image_installs_every_executable_the_worker_runs() -> None:
     dockerfile = (REPO_ROOT / publisher.PLATFORM.dockerfile).read_text(encoding="utf-8")
     runtime = dockerfile[dockerfile.rindex("FROM ${AL2023_IMAGE:?") :]
-    installed = set(re.search(r"install ([^\\]+)\\", runtime).group(1).split())
+    install = re.search(r"install ([^\\]+)\\", runtime)
+    assert install is not None
+    installed = set(install.group(1).split())
     sources = [
         path.read_text(encoding="utf-8")
         for root in ("services", "adapters", "openhands")
@@ -791,11 +803,14 @@ def test_the_platform_image_installs_every_executable_the_worker_runs() -> None:
     assert {packages[name] for name in called & packages.keys()} <= installed
 
 
-def _stub_publisher():
-    return SimpleNamespace(
-        platform=lambda context: "platform",
-        built=lambda spec, context, version: spec.name,
-        mirror=lambda mirror: mirror.name,
+def _stub_publisher() -> publisher.Publisher:
+    return cast(
+        publisher.Publisher,
+        SimpleNamespace(
+            platform=lambda context: "platform",
+            built=lambda spec, context, version: spec.name,
+            mirror=lambda mirror: mirror.name,
+        ),
     )
 
 
@@ -867,7 +882,11 @@ def test_a_missing_group_or_a_refusal_stops_the_merge(tmp_path) -> None:
 OTHER_DIGEST = "sha256:" + "f" * 64
 
 
-def _release_publisher(monkeypatch, ecr: _FakeEcr, recorded=()) -> publisher.Publisher:
+class _RecordingPublisher(publisher.Publisher):
+    commands: list[list[str]]
+
+
+def _release_publisher(monkeypatch, ecr: _FakeEcr, recorded=()) -> _RecordingPublisher:
     commands: list[list[str]] = []
 
     def _run(command, **_):
@@ -878,7 +897,7 @@ def _release_publisher(monkeypatch, ecr: _FakeEcr, recorded=()) -> publisher.Pub
         return subprocess.CompletedProcess(command, 0, b"", b"")
 
     monkeypatch.setattr(publisher.process, "run", _run)
-    release = publisher.Publisher(
+    release = _RecordingPublisher(
         ecr, REGISTRY, "agentic-platform", "arm64", release=True, recorded=recorded
     )
     release.commands = commands

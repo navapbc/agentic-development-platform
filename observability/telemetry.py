@@ -12,7 +12,7 @@ import logging
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from opentelemetry import baggage, propagate, trace
 from opentelemetry.baggage.propagation import W3CBaggagePropagator
@@ -165,7 +165,7 @@ def collector_credentials() -> Any | None:
     roots = Path(certificate).read_bytes() if certificate else None
     return grpc.composite_channel_credentials(
         grpc.ssl_channel_credentials(root_certificates=roots),
-        grpc.metadata_call_credentials(_BearerToken(token)),
+        grpc.metadata_call_credentials(cast(grpc.AuthMetadataPlugin, _BearerToken(token))),
     )
 
 

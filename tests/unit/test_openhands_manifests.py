@@ -40,7 +40,7 @@ def test_http_ready_detects_a_serving_endpoint() -> None:
             self.end_headers()
             self.wfile.write(b'{"status":"ok"}')
 
-        def log_message(self, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)

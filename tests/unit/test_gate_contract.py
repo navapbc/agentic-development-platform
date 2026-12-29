@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from adapters.interfaces.security_scanner import ScanFinding
 from services.orchestration.gates.builtin import review_gate, scanner_gate
@@ -24,7 +26,7 @@ from services.orchestration.temporal_activities.review import ReviewOutcome
 
 
 def _context(**overrides) -> GateContext:
-    base = {
+    base: dict[str, Any] = {
         "task_id": "T-1",
         "execution_id": "exec-1",
         "repo": "agentic-demo-service",

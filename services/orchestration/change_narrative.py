@@ -141,7 +141,10 @@ def _fill(section: _Section, narrative: PullRequestNarrative) -> str:
 
 
 def _categorise(heading: str) -> str:
-    title = _HEADING.match(heading).group(2).lower()  # type: ignore[union-attr]
+    match = _HEADING.match(heading)
+    if match is None:
+        return ""
+    title = match.group(2).lower()
     for category, keywords in _CATEGORIES:
         if any(keyword in title for keyword in keywords):
             return category

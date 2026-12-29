@@ -690,6 +690,7 @@ def test_a_restarted_process_reads_a_pinned_bundle_from_the_store_root_its_setti
     pinned_identity = tenant_config.configure(
         settings, source=DirectorySource(source_dir, "adp")
     ).active
+    assert pinned_identity is not None
     (source_dir / "repositories.yaml").write_text(REPOSITORIES.replace("svc", "web"))
 
     tenant_config.reset()

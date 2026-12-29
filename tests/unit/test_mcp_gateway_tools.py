@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 from scripts.config import Settings
 from services.integration.credentials import ConfigError
+from services.integration.github.mediator import GitHubMediator
 from services.integration.mcp_gateway import tools
-from services.integration.mcp_gateway.evidence_reader import PostgresEvidenceReader
-from services.integration.mcp_gateway.tools import ReadOnlyToolset
+from services.integration.mcp_gateway.evidence_reader import EvidenceReader, PostgresEvidenceReader
+from services.integration.mcp_gateway.tools import IssueReader, ReadOnlyToolset, RepoReader
 from services.integration.tenant_config import pinned
 from tests.support import hermetic_settings
 
@@ -24,9 +25,9 @@ def _toolset() -> tuple[ReadOnlyToolset, list[tuple[str, str, str]]]:
         return {"repository": repo, "focus": focus}
 
     toolset = ReadOnlyToolset(
-        jira=None,  # pyright: ignore[reportArgumentType]
-        github=None,  # pyright: ignore[reportArgumentType]
-        evidence=None,  # pyright: ignore[reportArgumentType]
+        jira=cast(IssueReader, None),
+        github=cast(RepoReader, None),
+        evidence=cast(EvidenceReader, None),
         context_fetch=context_fetch,
         tenant="beta",
     )
@@ -89,7 +90,7 @@ def test_the_toolset_reads_with_the_settings_of_its_tenant_only(monkeypatch, tmp
     assert recorders["git_host"].settings[0] is settings
     assert isinstance(toolset.evidence, PostgresEvidenceReader)
     assert toolset.evidence._tenant == "beta"
-    assert toolset.github.allowed_repos == frozenset({"beta-web"})  # pyright: ignore[reportAttributeAccessIssue]
+    assert cast(GitHubMediator, toolset.github).allowed_repos == frozenset({"beta-web"})
 
 
 async def test_a_repository_outside_the_tenant_bundle_is_refused(monkeypatch, tmp_path):
@@ -132,8 +133,8 @@ def test_the_gateways_github_writes_are_gated_by_the_coordination_service(monkey
     with pinned(bundle):
         toolset = ReadOnlyToolset.from_settings(hermetic_settings(tenant="beta"))
 
-    assert isinstance(toolset.github.ledger, CoordinationLedger)  # pyright: ignore[reportAttributeAccessIssue]
-    assert isinstance(toolset.github.gate, CoordinationSequenceGate)  # pyright: ignore[reportAttributeAccessIssue]
+    assert isinstance(cast(GitHubMediator, toolset.github).ledger, CoordinationLedger)
+    assert isinstance(cast(GitHubMediator, toolset.github).gate, CoordinationSequenceGate)
 
 
 def test_the_toolset_refuses_a_gateway_without_a_tenant(monkeypatch):
@@ -167,9 +168,9 @@ async def test_the_context_package_carries_the_tenant_repository_intelligence_to
     monkeypatch.setattr(repo_intelligence_client, "get_settings", lambda: settings)
     monkeypatch.setattr(repo_intelligence_client.httpx, "AsyncClient", client)
     toolset = ReadOnlyToolset(
-        jira=None,  # pyright: ignore[reportArgumentType]
-        github=None,  # pyright: ignore[reportArgumentType]
-        evidence=None,  # pyright: ignore[reportArgumentType]
+        jira=cast(IssueReader, None),
+        github=cast(RepoReader, None),
+        evidence=cast(EvidenceReader, None),
         context_fetch=repo_intelligence_client.fetch_context_package,
         tenant="beta",
     )

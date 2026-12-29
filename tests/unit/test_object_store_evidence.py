@@ -44,7 +44,9 @@ class _FakeS3:
                 "PutObject",
             )
         self.puts.append(kwargs)
-        self.objects[key] = bytes(kwargs["Body"])  # type: ignore[arg-type]
+        body = kwargs["Body"]
+        assert isinstance(body, bytes)
+        self.objects[key] = body
         return {}
 
     def head_bucket(self, **kwargs: object) -> dict:
@@ -229,7 +231,7 @@ async def test_a_refused_write_other_than_a_precondition_propagates():
     def _raise(**kwargs: object) -> dict:
         raise ClientError({"Error": {"Code": "AccessDenied"}}, "PutObject")
 
-    client.put_object = _raise  # type: ignore[method-assign]
+    client.put_object = _raise
     with pytest.raises(ClientError):
         await _sink(index, client).persist(_record())
     assert index.records == []
@@ -253,7 +255,7 @@ def test_the_startup_check_refuses_a_bucket_without_object_lock():
             "GetObjectLockConfiguration",
         )
 
-    client.get_object_lock_configuration = _unlocked  # type: ignore[method-assign]
+    client.get_object_lock_configuration = _unlocked
     with pytest.raises(EvidenceObjectStoreConfigError):
         _writer(client).check_reachable_and_locked()
 

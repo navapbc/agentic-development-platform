@@ -128,8 +128,12 @@ def parse_github_config(
     hosts = _parse_hosts(raw)
     default = _parse_default(raw, hosts)
     repositories: dict[str, _RepoOverride] = {}
-    for name in sorted(registry.names(GITHUB)) if registry is not None else ():
-        repository = registry.require(name)
+    listed = (
+        [(name, registry.require(name)) for name in sorted(registry.names(GITHUB))]
+        if registry is not None
+        else []
+    )
+    for name, repository in listed:
         if repository.host is not None and repository.host not in hosts:
             raise ConfigError(
                 f"repositories.yaml repository {name} references a host github.yaml does not "

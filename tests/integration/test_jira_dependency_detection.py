@@ -8,7 +8,9 @@ dependency graph from Jira issue links without any branch on backend.
 
 from __future__ import annotations
 
-from services.integration.jira.adapter import JiraAdapter
+from typing import cast
+
+from services.integration.jira.adapter import JiraAdapter, VendorJiraClient
 
 
 class _FakeVendor:
@@ -63,7 +65,10 @@ def _seeder(execs):
 
 def _adapter(vendor: _FakeVendor) -> JiraAdapter:
     return JiraAdapter(
-        source="datacenter", client=vendor, project="PROJ", dependency_link_type="Blocks"
+        source="datacenter",
+        client=cast(VendorJiraClient, vendor),
+        project="PROJ",
+        dependency_link_type="Blocks",
     )
 
 
@@ -161,7 +166,10 @@ async def test_jira_without_link_type_records_nothing(monkeypatch):
 
     vendor = _FakeVendor()
     adapter = JiraAdapter(
-        source="datacenter", client=vendor, project="PROJ", dependency_link_type=""
+        source="datacenter",
+        client=cast(VendorJiraClient, vendor),
+        project="PROJ",
+        dependency_link_type="",
     )
     store = _FakeStore(impacts={"PROJ-2": ("portal/src/a.ts",)})
     monkeypatch.setattr(

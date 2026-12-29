@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from openhands.runtime.caps import COMPLETED
@@ -27,6 +27,7 @@ from services.orchestration.gates.contract import (
     GateNode,
     GateResult,
 )
+from services.orchestration.intake_retry import IntakeRetryStore
 from services.orchestration.suspension import (
     RESUME_SIGNAL,
     TENANT_LIFECYCLE_SIGNAL,
@@ -5449,7 +5450,9 @@ async def test_a_history_without_the_limit_grants_patch_replays_under_the_config
     assert replayed.replay_failure is None
 
 
-def _granted_cost(activities, granted: dict[str, float], reads: list[RunBudgetRequest]):
+def _granted_cost(
+    activities, granted: dict[str, float], reads: list[RunBudgetRequest]
+) -> list[Any]:
     """Answer the run's limits with the granted cost once a grant is made. Before it the read
     fails, so the run keeps the limits it started with."""
 
@@ -5608,6 +5611,7 @@ async def test_a_retry_signal_at_a_limit_park_keeps_the_run_parked_and_replays(
                 parked = await _await_limit_park(handle)
                 await handle.signal("submit_repair_decision", args=[True, "operator"])
                 await _await_signal_handled(handle)
+                still_parked = None
                 if patched_on:
                     still_parked = await handle.query(DraftPullRequestWorkflow.suspension_state)
                     await handle.signal("submit_repair_decision", args=[False, "operator"])
@@ -6542,6 +6546,7 @@ async def test_a_litellm_outage_at_the_manifest_parks_and_a_resume_records_it_ag
     assert result.status == PR_PROMOTED
     assert (alerts[0].reason, alerts[0].stage) == ("model_unavailable", "manifest")
     parked = next(event for event in audits if event.event_type == "MODEL_PATH_PARKED")
+    assert parked.reason is not None
     assert parked.reason.startswith(
         "ModelUnavailable: the model path is unavailable at the litellm"
     )
@@ -7060,7 +7065,7 @@ async def test_a_redo_restart_ends_the_run_and_parks_its_plan_in_one_new_run(
                     execution_id="exec-1",
                     workflow_id=old.id,
                     actor="slack:E1/U-LEAD",
-                    store=store,
+                    store=cast(IntakeRetryStore, store),
                     seeder=seeder,
                     park_key="exec-1:plan:plan:1",
                     waiting=_waits(True),
@@ -7127,7 +7132,7 @@ async def test_a_reject_of_a_run_on_an_unpolled_build_ends_it_and_records_the_de
                 workflow_id=run.id,
                 park_key=park,
                 actor="slack:E1/U-LEAD",
-                store=store,
+                store=cast(IntakeRetryStore, store),
                 audit=audit,
                 waiting=_waits(False),
             )
@@ -7138,7 +7143,7 @@ async def test_a_reject_of_a_run_on_an_unpolled_build_ends_it_and_records_the_de
                 workflow_id=run.id,
                 park_key=park,
                 actor="slack:E1/U-LEAD",
-                store=store,
+                store=cast(IntakeRetryStore, store),
                 audit=audit,
                 waiting=_waits(True),
             )

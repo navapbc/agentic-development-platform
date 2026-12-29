@@ -27,13 +27,13 @@ Run `inv --list` for the full set. The common tasks are below.
 | `inv seed` | Load allowlisted seed data |
 | `inv smoke-test`, `inv connectivity-check` | Health and Bedrock path checks |
 | `inv test` | Run the pytest suite |
-| `inv ci` | Run lint, the format check, the test tiers, and the evaluation gate as CI does. Needs the local stack running for the Postgres row-level security, tenant role, and tenant backfill tests, unless `REQUIRE_POSTGRES=0` is set |
+| `inv ci` | Run lint, the format check, the type check, the test tiers, and the evaluation gate as CI does. Needs the local stack running for the Postgres row-level security, tenant role, and tenant backfill tests, unless `REQUIRE_POSTGRES=0` is set, and its repository intelligence image for the Zoekt tests, unless `REQUIRE_ZOEKT=0` is set |
 | `inv sast` | Run the SAST, secret, misconfiguration, and dependency scans against the accepted-findings register. Needs Docker |
 | `inv terraform-test` | Run `terraform test` in each Terraform module that has a `tests` directory, as CI does. Needs Terraform 1.11 or later |
 | `inv tunnel-start`, `inv tunnel-stop`, `inv tunnel-status` | Manage the Bedrock connectivity tunnel |
 | `inv cbm-build [--source PATH] [--ref TAG]` | Build and vendor the `codebase-memory-mcp` binary, cloning upstream by default |
 | `inv reap [--apply]` | Reap expired orphan artifacts, dry-run by default |
-| `inv resume-parked [--issue ISSUE\|--workflow-id ID] [--tenant NAME]` | Repin every execution parked for a newer agent build to the current build and signal it to retry. With `--issue` or `--workflow-id`, resume the tenant's run parked on the model path, in the activity worker pod or with `--local` on the host |
+| `inv resume-parked [--issue ISSUE\|--workflow-id ID] [--tenant NAME]` | Repin every execution parked for a newer agent build to the current build and signal it to retry, from the host, each in its tenant's namespace. `--tenant` limits it to that tenant's executions. With `--issue` or `--workflow-id`, resume the tenant's run parked on the model path, in the activity worker pod or with `--local` on the host |
 | `inv tenant-jobs --pause\|--resume [--tenant NAME]` | Pause or resume the tenant's jobs as Park all jobs and Resume jobs do in Slack, audited with the operator as the actor. Resume triggers the tenant's intake schedule. Add `--local` to run on the host instead of the activity worker pod |
 | `inv limit-grant --request --limit NAME --amount N [--execution-id ID --usage N] [--tenant NAME]` | Request a limit increase inside the platform band, as Request increase does in Slack. A run limit needs `--execution-id` and `--usage`, and a period request reads the spend from the tenant's budget. Add `--local` to run on the host instead of the activity worker pod |
 | `inv limit-grant --approve\|--deny --request-id ID [--tenant NAME]` | Approve or deny the pending request whose ID the administrators' alert shows, as Approve and Deny do in Slack, editing that alert and resuming the runs a grant releases |

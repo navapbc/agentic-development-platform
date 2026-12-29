@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 from adapters.interfaces.git_host import PublishResult
 from services.orchestration.terminal_guard import (
     PRECEDENCE_SOURCE_CONTROL,
@@ -13,7 +15,7 @@ def _publish(branch: str = "agent/T-1", signal_id: str = "7") -> PublishResult:
 
 
 def _inputs(**overrides) -> CompletionInputs:
-    base = dict(
+    base = CompletionInputs(
         ticket_status_terminal=True,
         source_control_terminal=True,
         status_provenance_authenticated=True,
@@ -22,8 +24,7 @@ def _inputs(**overrides) -> CompletionInputs:
         expected_completion_signal_id="7",
         publish_result=_publish(),
     )
-    base.update(overrides)
-    return CompletionInputs(**base)
+    return replace(base, **overrides)
 
 
 def test_completes_when_all_conditions_agree() -> None:

@@ -52,7 +52,7 @@ def _today() -> date:
     return datetime.now(UTC).date()
 
 
-def entry(image: str = PLATFORM_IMAGE, finding: str = "CVE-1", **overrides: Any) -> dict:
+def entry(image: str = PLATFORM_IMAGE, finding: str | None = "CVE-1", **overrides: Any) -> dict:
     today = _today()
     values = {
         "image": image,
@@ -196,8 +196,10 @@ class FakeS3:
         current = self.objects.get(Key)
         if "IfNoneMatch" in condition and current:
             raise _client_error("PreconditionFailed")
-        if "IfMatch" in condition and condition["IfMatch"] != f'"{current[-1][0]}"':
-            raise _client_error("PreconditionFailed")
+        if "IfMatch" in condition:
+            assert current is not None
+            if condition["IfMatch"] != f'"{current[-1][0]}"':
+                raise _client_error("PreconditionFailed")
         return {"VersionId": self.store(Key, Body.decode())}
 
 
@@ -416,7 +418,7 @@ def test_the_scanner_shares_the_parser(tmp_path: Path) -> None:
     assert load_exceptions(str(path)) == (
         FindingException(
             PLATFORM_IMAGE,
-            "CVE-1",
+            ("CVE-1",),
             "Vendor fix pending.",
             _today() + timedelta(days=30),
             _today(),

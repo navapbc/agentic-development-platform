@@ -34,7 +34,7 @@ import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -79,13 +79,13 @@ def apply_tenant_settings(settings: Settings, values: Mapping[str, str]) -> Sett
 
 def platform_settings() -> Settings:
     """The platform settings validation runs under, before any tenant's settings file."""
-    from scripts.config import Settings, get_settings
+    from scripts.config import get_settings, settings_from
 
     platform_dir = os.environ.get(PLATFORM_DIR_ENV, "")
     if not platform_dir:
         return get_settings()
     files = [path for path in (Path(platform_dir) / PLATFORM_ENV_NAME,) if path.is_file()]
-    return Settings(_env_file=files)  # pyright: ignore[reportCallIssue]
+    return settings_from(files)
 
 
 def _settings(tenant: str):
@@ -548,7 +548,7 @@ def _marker_findings(
     return findings, retained
 
 
-def _print_findings(lines: list[str], retained: list[str] = ()) -> int:
+def _print_findings(lines: list[str], retained: Sequence[str] = ()) -> int:
     for line in retained:
         print(f"{LOG} {line}")
     for line in lines:

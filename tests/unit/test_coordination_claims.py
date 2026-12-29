@@ -384,11 +384,15 @@ async def test_a_claim_whose_owner_workflow_stopped_does_not_hold_its_files():
 
 
 class _RowsConnection(_StatementCapturingConnection):
+    def __init__(self, engine: _RowsEngine) -> None:
+        super().__init__(engine)
+        self._rows_engine = engine
+
     async def execute(self, statement):
         compiled = statement.compile(dialect=postgresql.dialect())
         self._engine.sql = str(compiled)
         self._engine.params = dict(compiled.params)
-        return SimpleNamespace(all=lambda: self._engine.rows)
+        return SimpleNamespace(all=lambda: self._rows_engine.rows)
 
 
 class _RowsEngine(_StatementCapturingEngine):

@@ -1198,7 +1198,7 @@ async def test_onboarding_records_the_public_half_of_the_review_key_the_secret_h
 async def test_a_retried_secrets_step_rewrites_the_review_key_it_records():
     manager = _SecretsManager()
     arn = "arn:aws:secretsmanager:us-east-1:111111111111:secret:agentic-platform/tenants/gamma/x"
-    manager.describe_secret = lambda **kwargs: {"ARN": f"{arn}-{kwargs['SecretId']}"}  # type: ignore[method-assign]
+    manager.describe_secret = lambda **kwargs: {"ARN": f"{arn}-{kwargs['SecretId']}"}
     backends = AwsBackends(
         _facts(), lambda service: manager if service == "secretsmanager" else _Anything()
     ).backends()
@@ -1332,11 +1332,14 @@ async def test_the_alert_topic_follows_the_named_addresses_and_leaves_a_pending_
 
 
 def test_the_deploy_input_carries_the_webhook_secrets_among_the_tenant_secrets() -> None:
-    record = TenantRecord.from_dict({"name": "gamma", "description": "gamma tenant"})
-    record.resources.update(
+    record = TenantRecord.from_dict(
         {
-            "deploy": {"secrets": {"github_token": "arn:github"}},
-            model.WEBHOOK_SECRETS: {"arns": {"github_webhook_secret": "arn:hook"}},
+            "name": "gamma",
+            "description": "gamma tenant",
+            "resources": {
+                "deploy": {"secrets": {"github_token": "arn:github"}},
+                model.WEBHOOK_SECRETS: {"arns": {"github_webhook_secret": "arn:hook"}},
+            },
         }
     )
 

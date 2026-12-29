@@ -195,7 +195,7 @@ async def install(
         lambda: {host: (token or ecr_token)(*where) for host, where in sorted(ecr.items())}
     )
     external_token = await _external_token(config, execution_id, broker)
-    if external_token is not None:
+    if external_token is not None and config is not None:
         entries.update(registry_mirrors.basic_auth(config, external_token))
     if config is not None and config.mirrors:
         conf = {MIRRORS_FILE: registry_mirrors.registries_conf(config)}
@@ -205,8 +205,9 @@ async def install(
         # notation reads the same credentials from the Docker config DOCKER_CONFIG names.
         files = {Path(AUTH_FILE).name: document, "config.json": document}
         await _copy_files(ops, pod, namespace, files, AUTH_DIR)
-    package_auth = bool(external_token is not None and config.packages)
-    if package_auth:
+    package_auth = False
+    if external_token is not None and config is not None and config.packages:
+        package_auth = True
         files = registry_mirrors.package_auth_files(config, external_token)
         await _copy_files(ops, pod, namespace, files, PACKAGE_AUTH_DIR)
     return RegistrySetup(

@@ -92,6 +92,10 @@ def test_initialize_sends_initialized_notification(tmp_path):
 
 
 def test_server_spec_for_known_and_unknown_languages():
-    assert server_spec_for(Language.TERRAFORM).command[0] == "terraform-ls"
-    assert server_spec_for(Language.PHP).command[0] == "phpactor"
+    terraform = server_spec_for(Language.TERRAFORM)
+    php = server_spec_for(Language.PHP)
+    assert terraform is not None
+    assert php is not None
+    assert terraform.command[0] == "terraform-ls"
+    assert php.command[0] == "phpactor"
     assert server_spec_for(Language.RUBY) is None

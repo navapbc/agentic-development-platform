@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPResponse
 from http.server import ThreadingHTTPServer
+from typing import cast
 
 import pytest
 from services.coordination import (
@@ -32,6 +33,7 @@ from services.http_front_door import (
     declared_body_length,
 )
 from services.identity.kubernetes import POD_UID_EXTRA
+from services.integration.integrations import IntegrationsConfig
 from services.orchestration.coordination_client import CoordinationClient
 from services.orchestration.temporal_activities.implementation import (
     ClaimRequest,
@@ -290,7 +292,9 @@ def test_jira_verification_fails_on_an_empty_secret():
 
 
 def test_webhook_mode_without_a_secret_refuses_to_start():
-    modes = _ModesConfig({"pr_closed": "webhook", "jira_intake": "hybrid"})
+    modes = cast(
+        IntegrationsConfig, _ModesConfig({"pr_closed": "webhook", "jira_intake": "hybrid"})
+    )
     with pytest.raises(SystemExit) as excinfo:
         require_webhook_secrets(hermetic_settings(tenant="adp"), modes=lambda tenant: modes)
     assert "GITHUB_WEBHOOK_SECRET" in str(excinfo.value)
@@ -298,7 +302,9 @@ def test_webhook_mode_without_a_secret_refuses_to_start():
 
 
 def test_polling_mode_starts_without_a_secret():
-    modes = _ModesConfig({"pr_closed": "polling", "jira_intake": "polling"})
+    modes = cast(
+        IntegrationsConfig, _ModesConfig({"pr_closed": "polling", "jira_intake": "polling"})
+    )
     require_webhook_secrets(hermetic_settings(tenant="adp"), modes=lambda tenant: modes)
 
 

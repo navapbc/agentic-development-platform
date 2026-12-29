@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from typing import cast
 
 from services.repository_intelligence.context_builder.context_service import (
     RepositoryIntelligenceService,
@@ -19,10 +20,16 @@ from services.repository_intelligence.normalization.models import (
     Symbol,
     SymbolKind,
 )
-from services.repository_intelligence.providers.ast_grep.ast_grep_provider import StructuralMatch
+from services.repository_intelligence.providers.ast_grep.ast_grep_provider import (
+    AstGrepProvider,
+    StructuralMatch,
+)
 from services.repository_intelligence.providers.build_metadata.build_metadata_provider import (
+    BuildMetadataProvider,
     BuildTarget,
 )
+from services.repository_intelligence.providers.cbm.cbm_provider import CBMProvider
+from services.repository_intelligence.providers.router import RouterProvider
 
 _REPO = RepoRef("agentic-demo-service", "0744a6e")
 
@@ -137,7 +144,7 @@ def test_ensure_fresh_skips_reindex_when_fresh_and_commit_matches(tmp_path):
     status = IndexStatus(_REPO, "0744a6e", True, ("python",))
     reindexed: list[tuple[RepoRef, str | None]] = []
     service = RepositoryIntelligenceService(
-        FakeRouter(status=status),
+        cast(RouterProvider, FakeRouter(status=status)),
         repo_root=tmp_path,
         reindex=lambda repo, prior: reindexed.append((repo, prior)),
     )
@@ -150,7 +157,7 @@ def test_ensure_fresh_reindexes_on_commit_change(tmp_path):
     status = IndexStatus(_REPO, "oldsha", True, ("python",))
     reindexed: list[tuple[RepoRef, str | None]] = []
     service = RepositoryIntelligenceService(
-        FakeRouter(status=status),
+        cast(RouterProvider, FakeRouter(status=status)),
         repo_root=tmp_path,
         reindex=lambda repo, prior: reindexed.append((repo, prior)),
     )
@@ -165,7 +172,7 @@ def test_ensure_fresh_resolves_empty_commit_to_head(tmp_path, monkeypatch):
     monkeypatch.setattr(cs, "resolve_commit", lambda root: "headsha1")
     reindexed: list[tuple[RepoRef, str | None]] = []
     service = RepositoryIntelligenceService(
-        FakeRouter(status=None),
+        cast(RouterProvider, FakeRouter(status=None)),
         repo_root=tmp_path,
         reindex=lambda repo, prior: reindexed.append((repo, prior)),
     )
@@ -178,7 +185,7 @@ def test_ensure_fresh_reindexes_when_index_stale(tmp_path):
     status = IndexStatus(_REPO, "0744a6e", False, ("python",))
     reindexed: list[tuple[RepoRef, str | None]] = []
     service = RepositoryIntelligenceService(
-        FakeRouter(status=status),
+        cast(RouterProvider, FakeRouter(status=status)),
         repo_root=tmp_path,
         reindex=lambda repo, prior: reindexed.append((repo, prior)),
     )
@@ -206,11 +213,11 @@ def test_context_package_composes_all_enrichments(tmp_path):
     )
     build = FakeBuild(targets=[BuildTarget("pytest", "console_script", "pytest:main")])
     service = RepositoryIntelligenceService(
-        router,
+        cast(RouterProvider, router),
         repo_root=tmp_path,
-        ast_grep=ast_grep,
-        cbm=cbm,
-        build_metadata=build,
+        ast_grep=cast(AstGrepProvider, ast_grep),
+        cbm=cast(CBMProvider, cbm),
+        build_metadata=cast(BuildMetadataProvider, build),
     )
 
     package = service.context_package(_REPO, "health")
@@ -246,7 +253,9 @@ def test_context_package_extracts_terms_and_paths_from_detail(tmp_path):
             ]
         },
     )
-    service = RepositoryIntelligenceService(router, repo_root=tmp_path, cbm=FakeCbm())
+    service = RepositoryIntelligenceService(
+        cast(RouterProvider, router), repo_root=tmp_path, cbm=cast(CBMProvider, FakeCbm())
+    )
 
     package = service.context_package(
         _REPO,
@@ -267,9 +276,12 @@ def test_candidate_files_empty_when_cbm_unavailable(tmp_path):
         candidates=[Reference("x", Location("app/main.py", 1), False, _prov(Source.CBM, 0.5))],
     )
     service = RepositoryIntelligenceService(
-        FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        cast(
+            RouterProvider,
+            FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        ),
         repo_root=tmp_path,
-        cbm=cbm,
+        cbm=cast(CBMProvider, cbm),
     )
 
     package = service.context_package(_REPO, "health")
@@ -280,7 +292,10 @@ def test_candidate_files_empty_when_cbm_unavailable(tmp_path):
 
 def test_structural_empty_without_ast_grep(tmp_path):
     service = RepositoryIntelligenceService(
-        FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        cast(
+            RouterProvider,
+            FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        ),
         repo_root=tmp_path,
     )
 
@@ -303,7 +318,10 @@ def test_context_package_sets_identity_and_recent_changes(tmp_path):
     _git(tmp_path, "commit", "-m", "add health endpoint")
 
     service = RepositoryIntelligenceService(
-        FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        cast(
+            RouterProvider,
+            FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        ),
         repo_root=tmp_path,
     )
 
@@ -320,7 +338,10 @@ def test_recent_changes_empty_without_git(tmp_path):
     (tmp_path / "app").mkdir()
     (tmp_path / "app" / "main.py").write_text("def health():\n    return {}\n")
     service = RepositoryIntelligenceService(
-        FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        cast(
+            RouterProvider,
+            FakeRouter(status=IndexStatus(_REPO, "0744a6e", True, ()), package=_base_package()),
+        ),
         repo_root=tmp_path,
     )
 

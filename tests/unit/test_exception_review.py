@@ -51,7 +51,7 @@ def exception(
     expires: date = date(2027, 1, 31),
 ) -> FindingException:
     return FindingException(
-        image=image, findings=finding, reason="Vendor fix pending.", expires=expires
+        image=image, findings=(finding,), reason="Vendor fix pending.", expires=expires
     )
 
 

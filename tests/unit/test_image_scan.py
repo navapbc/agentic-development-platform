@@ -6,9 +6,10 @@ import json
 import subprocess
 from datetime import date
 from pathlib import Path
+from typing import cast
 
 from scripts import image_scan
-from scripts.docker_api import Completed
+from scripts.docker_api import Completed, Docker
 from scripts.image_scan import Finding, ImageScanner
 from services.integration.image_policy import FindingException
 from tests.unit._docker_client_fake import FakeDocker
@@ -45,7 +46,10 @@ def _write_sbom(**call):
 def _scanner(vulnerabilities, exceptions=(), commands=None) -> ImageScanner:
     docker = FakeDocker(commands if commands is not None else [], on_run=_write_sbom)
     scanner = ImageScanner(
-        _Session(_Client(vulnerabilities)), "arm64", exceptions=exceptions, docker=docker
+        _Session(_Client(vulnerabilities)),
+        "arm64",
+        exceptions=exceptions,
+        docker=cast(Docker, docker),
     )
     scanner._scanner = "scanner:1"
     return scanner
@@ -74,7 +78,7 @@ def test_a_finding_no_source_has_scored_blocks_until_an_exception_accepts_it() -
         {"id": "IN-DOCKER-004", "severity": "info"},
         {"id": "CVE-3", "severity": "informational"},
     ]
-    exception = FindingException(IMAGE.replace(":1@", "@"), "CVE-1", "reason", date(2099, 1, 1))
+    exception = FindingException(IMAGE.replace(":1@", "@"), ("CVE-1",), "reason", date(2099, 1, 1))
 
     blocked = _scanner(unscored).scan(IMAGE, [IMAGE])
     accepted = _scanner(unscored[:1], [exception]).scan(IMAGE, [IMAGE])
@@ -90,7 +94,7 @@ def test_a_finding_no_source_has_scored_blocks_until_an_exception_accepts_it() -
 
 
 def test_an_exception_for_the_digest_accepts_its_finding() -> None:
-    exception = FindingException(IMAGE.replace(":1@", "@"), "CVE-2", "reason", date(2099, 1, 1))
+    exception = FindingException(IMAGE.replace(":1@", "@"), ("CVE-2",), "reason", date(2099, 1, 1))
 
     result = _scanner([{"id": "CVE-2", "severity": "high"}], [exception]).scan(IMAGE, [IMAGE])
 

@@ -147,7 +147,7 @@ def test_a_probe_the_bucket_refuses_fails_validation_naming_the_error_code(
     environment, tmp_path, capsys
 ) -> None:
     class DeniedS3(FakeS3):
-        def get_paginator(self, name):
+        def get_paginator(self, operation):
             raise ClientError({"Error": {"Code": "AccessDenied"}}, "ListObjectsV2")
 
     valid = tenant_config_command.validate(

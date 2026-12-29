@@ -1054,7 +1054,7 @@ def plan_slots(inputs: Mapping[str, Any]) -> list[SlotMove]:
                 worker,
                 current,
                 build,
-                slots[plan.drain].build if draining else None,
+                slots[plan.drain].build if draining and plan.drain is not None else None,
                 copies_current,
                 drain is not None,
                 current_build if current_build not in ("", build) and not copies_current else None,

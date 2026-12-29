@@ -292,7 +292,7 @@ async def test_cloud_adf_webhook_starts_and_normalizes_description():
     assert snapshot.payload["description"] == expected
 
 
-async def test_a_poll_during_an_in_flight_start_defers_instead_of_starting_twice():
+async def test_a_poll_during_an_in_flight_start_defers_instead_of_starting_twice(monkeypatch):
     world = _world()
     issue = json.loads(_fixture("jira_datacenter_issue_created.json"))["issue"]
     overlapping: list[Any] = []
@@ -302,7 +302,7 @@ async def test_a_poll_during_an_in_flight_start_defers_instead_of_starting_twice
         overlapping.append(await _poll(world, issue=issue))
         return await start(request)
 
-    world.starter.start = start_with_an_overlapping_pass  # type: ignore[method-assign]
+    monkeypatch.setattr(world.starter, "start", start_with_an_overlapping_pass)
     await _poll(world, issue=issue)
 
     assert overlapping[0].deferred == ["ADSER-42"]
@@ -310,7 +310,7 @@ async def test_a_poll_during_an_in_flight_start_defers_instead_of_starting_twice
     assert len(world.starter.starts) == 1
 
 
-async def test_a_delivery_during_its_own_in_flight_dispatch_is_told_to_retry():
+async def test_a_delivery_during_its_own_in_flight_dispatch_is_told_to_retry(monkeypatch):
     world = _world()
     body = _fixture("jira_datacenter_issue_created.json")
     redelivered: list[tuple[int, dict]] = []
@@ -320,7 +320,7 @@ async def test_a_delivery_during_its_own_in_flight_dispatch_is_told_to_retry():
         redelivered.append(await _post(world, body=body, mode=WEBHOOK))
         return await start(request)
 
-    world.starter.start = start_with_a_redelivery  # type: ignore[method-assign]
+    monkeypatch.setattr(world.starter, "start", start_with_a_redelivery)
     code, _ = await _post(world, body=body, mode=WEBHOOK)
 
     assert code == 200

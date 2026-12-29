@@ -6,6 +6,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Any, cast
 
 import pytest
 from services.integration.slack.dispatcher import (
@@ -57,6 +58,7 @@ from services.orchestration.webhook.admin_actions import (
 )
 from services.orchestration.webhook.server import shared_slack_interactivity
 from services.orchestration.webhook.slack_events import follow_up_message
+from services.orchestration.webhook.tenants import TenantRouting
 from services.tenant_admin import TASK_QUEUE, model
 from services.tenant_admin.ci_bindings import (
     CiBindingDecision,
@@ -405,7 +407,7 @@ class _Transaction:
     async def __aexit__(self, *exc_info):
         return False
 
-    async def execute(self, statement):
+    async def execute(self, statement) -> object:
         self.statements.append(statement)
 
 
@@ -465,8 +467,12 @@ class _Connection(_Transaction):
 
 async def test_the_postgres_group_read_selects_only_the_named_groups_of_the_given_tenant():
     connection = _Connection()
-    engine = _Engine()
-    engine.connect = lambda: connection
+
+    class _ConnectingEngine(_Engine):
+        def connect(self):
+            return connection
+
+    engine = _ConnectingEngine()
 
     assert await PostgresDecisionRecords(engine).approver_groups("alpha", [GROUP]) == {}
 
@@ -1185,11 +1191,11 @@ class _AdminWorld:
         self.tenant = _TenantWorker()
         self.route = shared_slack_interactivity(
             hermetic_settings(tenants="acme"),
-            _Routing(),
+            cast(TenantRouting, _Routing()),
             slack=_tenant_slack,
             channel_tenant=lambda channel: "acme" if channel == TENANT_CHANNEL else None,
             shared_app=lambda: SHARED,
-            decisions=None,
+            decisions=cast(Any, None),
             records=self.records,
             retained_holder=_no_holder,
             alert_actions=self.tenant,

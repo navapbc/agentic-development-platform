@@ -92,6 +92,8 @@ async def test_two_tenants_publish_the_same_ticket_through_one_sequence_gate() -
 
 
 class _RecordingHost(_Host):
+    materializer: _Materializer
+
     def __init__(self) -> None:
         super().__init__(VERIFIED)
         self.published: list[CommitRequest] = []

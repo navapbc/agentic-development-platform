@@ -18,7 +18,7 @@ from services.orchestration.gates.contract import (
 )
 
 ReviewFn = Callable[[Any], Awaitable[Any]]
-ScannerFactory = Callable[[], Any]
+ScannerFactory = Callable[..., Any]
 _SCANNER_EXECUTION_MODES = frozenset({"subprocess", "pod"})
 
 

@@ -628,13 +628,15 @@ async def test_scan_change_records_each_scanner_image_in_its_evidence(monkeypatc
 
     trivy_image = "registry.example/trivy:0.74.0@sha256:" + "b" * 64
 
-    async def pod_runner(args, cwd):
-        return CommandResult(returncode=0, stdout='{"Results": []}', stderr="")
+    class _PodRunner:
+        image = trivy_image
 
-    pod_runner.image = trivy_image
+        async def __call__(self, args, cwd):
+            return CommandResult(returncode=0, stdout='{"Results": []}', stderr="")
+
     mediator = SecurityScanMediator(
         backends=(
-            RealTrivyScanner(runner=pod_runner),
+            RealTrivyScanner(runner=_PodRunner()),
             RealOsvScanner(runner=_runner('{"results": []}')),
         ),
         allowed_repos=frozenset({"agentic-demo-service"}),

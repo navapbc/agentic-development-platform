@@ -67,7 +67,7 @@ def test_a_base_change_leaves_an_image_on_another_base_alone(tmp_path) -> None:
 def recorder(monkeypatch):
     def recorder(present: bool = True, env: tuple[str, ...] = ("PATH=/usr/bin:/bin",)):
         commands: list[list[str]] = []
-        run = _runner(commands)
+        run = _Runner(commands)
         run.docker = FakeDocker(
             commands, present=present, inspect=lambda image: {"Config": {"Env": list(env)}}
         ).install(monkeypatch, al2023_base)
@@ -76,17 +76,20 @@ def recorder(monkeypatch):
     return recorder
 
 
-def _runner(commands: list[list[str]]):
-    def run(command, **_):
-        commands.append(list(command))
+class _Runner:
+    docker: FakeDocker
+
+    def __init__(self, commands: list[list[str]]) -> None:
+        self.commands = commands
+
+    def __call__(self, command, **_):
+        self.commands.append(list(command))
         if command[:3] == ["docker", "buildx", "build"] and "--output" in command:
             destination = Path(command[command.index("--output") + 1].split("dest=", 1)[1])
             destination.mkdir(parents=True, exist_ok=True)
             (destination / "results.tsv").write_text("rule_a\tpass\n", encoding="utf-8")
             (destination / "blocking.tsv").write_text("rule_b\tfail\n", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, "", "")
-
-    return run
 
 
 def test_an_absent_base_is_scanned_before_it_is_built(tmp_path, recorder) -> None:
@@ -140,7 +143,7 @@ class _Ecr:
         class ImageNotFoundException(Exception):
             pass
 
-    def __init__(self, pushed: set[str] = frozenset()) -> None:
+    def __init__(self, pushed: set[str] | frozenset[str] = frozenset()) -> None:
         self.pushed = pushed
 
     def get_authorization_token(self):

@@ -244,7 +244,10 @@ def _allowlist(raw: Mapping[str, Any], organization_id: str) -> dict[str, Approv
         groups: list[SlackGroup] = []
         for index, entry in enumerate(entries):
             approver = _approver(entry, f"slack.allowlist.{kind}[{index}]", organization_id)
-            (users if isinstance(approver, SlackUser) else groups).append(approver)
+            if isinstance(approver, SlackUser):
+                users.append(approver)
+            else:
+                groups.append(approver)
         allowlist[kind] = Approvers(users=tuple(users), groups=tuple(groups))
     group_ids = {group.group_id for approvers in allowlist.values() for group in approvers.groups}
     if len(group_ids) > MAX_APPROVER_GROUPS:

@@ -30,6 +30,7 @@ from temporalio.client import Client
 from temporalio.common import VersioningBehavior
 from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
 from tests.registry_fakes import RegistryBucket, platform_settings, record, serve_registry
 
 
@@ -57,6 +58,9 @@ async def test_build_worker_workflow_role_runs_only_its_platform_local_activitie
         tenant = Client(**{**env.client.config(), "namespace": "tenant-adp"})
         async with build_worker(tenant, "q-workflow", WORKER_ROLE_WORKFLOW) as worker:
             config = worker.config()
+        assert "workflows" in config
+        assert "activities" in config
+        assert "no_remote_activities" in config
         assert config["workflows"]
         assert ReviewVerificationWorkflow not in config["workflows"]
         assert list(config["activities"]) == [read_run_budget, request_review_verification]
@@ -74,6 +78,8 @@ async def test_only_the_platform_namespace_worker_runs_the_review_verification()
         platform = Client(**{**env.client.config(), "namespace": "platform"})
         async with build_worker(platform, "q-workflow", WORKER_ROLE_WORKFLOW) as worker:
             config = worker.config()
+        assert "workflows" in config
+        assert "activities" in config
         assert ReviewVerificationWorkflow in config["workflows"]
         assert {verify_review_verdict, deliver_review_verification} <= set(config["activities"])
 
@@ -82,6 +88,8 @@ async def test_build_worker_activity_role_registers_only_activities() -> None:
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with build_worker(env.client, "q-activity", WORKER_ROLE_ACTIVITY) as worker:
             config = worker.config()
+        assert "activities" in config
+        assert "workflows" in config
         assert config["activities"]
         assert not config["workflows"]
 
@@ -102,6 +110,7 @@ async def test_an_activity_worker_lets_the_longest_single_attempt_activity_finis
         build_worker(env.client, f"q-{role}", role) as worker,
     ):
         config = worker.config()
+    assert "graceful_shutdown_timeout" in config
     assert config["graceful_shutdown_timeout"] >= longest
 
 
@@ -139,7 +148,7 @@ async def test_a_drain_slot_worker_installs_no_schedule_and_takes_no_slack_inter
     monkeypatch.setenv("WORKER_SLOT", "drain")
 
     started = await worker_module._start_current_slot_services(
-        object(), get_settings(), WORKER_ROLE_ACTIVITY
+        cast(Client, object()), get_settings(), WORKER_ROLE_ACTIVITY
     )
 
     assert started == (None, None)
@@ -153,7 +162,7 @@ async def test_a_current_slot_worker_installs_its_schedules_and_opens_slack(
     monkeypatch.delenv("WORKER_SLOT", raising=False)
 
     started = await worker_module._start_current_slot_services(
-        object(), get_settings(), WORKER_ROLE_ACTIVITY
+        cast(Client, object()), get_settings(), WORKER_ROLE_ACTIVITY
     )
 
     assert started == ("socket", "refresh")
@@ -164,6 +173,8 @@ async def test_build_worker_all_role_registers_both() -> None:
     async with await WorkflowEnvironment.start_time_skipping() as env:
         async with build_worker(env.client, "q-all", WORKER_ROLE_ALL) as worker:
             config = worker.config()
+        assert "workflows" in config
+        assert "activities" in config
         assert config["workflows"]
         assert config["activities"]
 
@@ -179,7 +190,10 @@ async def test_build_worker_pins_the_build_id_when_versioning_is_enabled(
         async with await WorkflowEnvironment.start_time_skipping() as env:
             async with build_worker(env.client, "q-versioned", WORKER_ROLE_ACTIVITY) as worker:
                 config = worker.config()
+            assert "deployment_config" in config
+            assert "build_id" in config
             deployment = config["deployment_config"]
+            assert deployment is not None
             assert deployment.use_worker_versioning is True
             assert deployment.default_versioning_behavior is VersioningBehavior.PINNED
             assert deployment.version.build_id == "0.3.0.20261028093000"
@@ -198,6 +212,8 @@ async def test_build_worker_leaves_versioning_off_when_the_setting_is_false(
         async with await WorkflowEnvironment.start_time_skipping() as env:
             async with build_worker(env.client, "q-unversioned", WORKER_ROLE_ACTIVITY) as worker:
                 config = worker.config()
+            assert "deployment_config" in config
+            assert "build_id" in config
             assert config["deployment_config"] is None
             assert not config["build_id"]
     finally:
@@ -208,7 +224,10 @@ async def test_set_current_version_routes_new_work_to_this_build() -> None:
     client = _RecordingClient(queues={"0.3.0.20261028093000": {"q-one", "q-two"}})
 
     await set_current_version(
-        client, _BuildSettings("0.3.0.20261028093000"), ["q-one", "q-two"], poller_timeout=1.0
+        cast(Client, client),
+        _BuildSettings("0.3.0.20261028093000"),
+        ["q-one", "q-two"],
+        poller_timeout=1.0,
     )
 
     assert client.workflow_service.set_calls == [("agent-platform", "0.3.0.20261028093000")]
@@ -221,7 +240,10 @@ async def test_set_current_version_waits_for_the_queues_this_worker_polls() -> N
     )
 
     await set_current_version(
-        client, _BuildSettings("0.3.0.20261028093000"), ["q-one", "q-two"], poller_timeout=30.0
+        cast(Client, client),
+        _BuildSettings("0.3.0.20261028093000"),
+        ["q-one", "q-two"],
+        poller_timeout=30.0,
     )
 
     assert client.workflow_service.set_calls == [("agent-platform", "0.3.0.20261028093000")]
@@ -232,7 +254,10 @@ async def test_set_current_version_refuses_a_build_the_server_never_registers() 
 
     with pytest.raises(SystemExit, match="did not register task queues"):
         await set_current_version(
-            client, _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
+            cast(Client, client),
+            _BuildSettings("0.3.0.20261028093000"),
+            ["q-one"],
+            poller_timeout=1.0,
         )
 
 
@@ -242,7 +267,7 @@ async def test_set_current_version_leaves_a_newer_build_current() -> None:
     )
 
     await set_current_version(
-        client, _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
+        cast(Client, client), _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
     )
 
     assert client.workflow_service.set_calls == []
@@ -254,7 +279,7 @@ async def test_set_current_version_accepts_a_build_already_current() -> None:
     )
 
     await set_current_version(
-        client, _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
+        cast(Client, client), _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
     )
 
     assert client.workflow_service.set_calls == []
@@ -267,7 +292,7 @@ async def test_set_current_version_retries_a_token_another_worker_consumed() -> 
     )
 
     await set_current_version(
-        client, _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
+        cast(Client, client), _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
     )
 
     assert len(client.workflow_service.set_calls) == 2
@@ -281,7 +306,10 @@ async def test_set_current_version_refuses_to_start_when_the_server_rejects_it()
 
     with pytest.raises(SystemExit, match="WORKER_VERSIONING_ENABLED=false"):
         await set_current_version(
-            client, _BuildSettings("0.3.0.20261028093000"), ["q-one"], poller_timeout=1.0
+            cast(Client, client),
+            _BuildSettings("0.3.0.20261028093000"),
+            ["q-one"],
+            poller_timeout=1.0,
         )
 
 
@@ -295,7 +323,9 @@ async def test_prune_drained_versions_deletes_only_the_drained_ones() -> None:
         ],
     )
 
-    deleted, kept = await prune_drained_versions(client, _BuildSettings("0.3.0.20261028093000"))
+    deleted, kept = await prune_drained_versions(
+        cast(Client, client), _BuildSettings("0.3.0.20261028093000")
+    )
 
     assert deleted == ["0.3.0.20261026093000"]
     assert kept == []
@@ -318,7 +348,9 @@ async def test_prune_drained_versions_keeps_a_version_the_server_refuses_to_dele
         },
     )
 
-    deleted, kept = await prune_drained_versions(client, _BuildSettings("0.3.0.20261028093000"))
+    deleted, kept = await prune_drained_versions(
+        cast(Client, client), _BuildSettings("0.3.0.20261028093000")
+    )
 
     assert deleted == ["0.3.0.20261027093000"]
     assert kept == ["0.3.0.20261026093000"]
@@ -410,7 +442,7 @@ class _RecordingClient:
         queues: dict[str, set[str]] | None = None,
         current: str = "",
         set_errors: list[Exception] | None = None,
-        summaries: list[tuple[str, int]] | None = None,
+        summaries: list[tuple[str, VersionDrainageStatus.ValueType]] | None = None,
         queues_after_describes: tuple[int, dict[str, set[str]]] | None = None,
         delete_errors: dict[str, Exception] | None = None,
     ) -> None:
@@ -464,7 +496,7 @@ class _StoppableWorker:
 
 async def test_sigterm_shuts_every_worker_down_so_run_returns() -> None:
     workers = [_StoppableWorker(), _StoppableWorker()]
-    _shut_down_on_sigterm(workers)
+    _shut_down_on_sigterm(cast("list[Worker]", workers))
     try:
         running = asyncio.gather(*(worker.run() for worker in workers))
         os.kill(os.getpid(), signal.SIGTERM)
@@ -493,7 +525,9 @@ def test_only_a_worker_that_polls_workflow_queues_moves_the_current_version(
     )
     settings = get_settings().model_copy(update={"worker_versioning_enabled": True})
 
-    worker_module._worker_runners(object(), settings, role, [], ["agent-platform-adp"])
+    worker_module._worker_runners(
+        cast(Client, object()), settings, role, [], ["agent-platform-adp"]
+    )
 
     assert calls == ([["agent-platform-adp"]] if moves else [])
 
@@ -620,7 +654,9 @@ async def test_a_parked_run_moves_to_the_current_build_only_when_that_build_repl
         pinned, override, busy=state == "busy", child=state == "child", grows=state == "grows"
     )
 
-    result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
+    result = await worker_versioning.repin_if_replayable(
+        cast(Client, _RunClient(run)), settings, "wf-1"
+    )
 
     assert result.status == status
     assert result.moved is (status == "moved")
@@ -669,7 +705,9 @@ async def test_a_run_whose_history_grows_before_the_move_moves_back_when_it_does
         update={"worker_versioning_enabled": True, "agent_build_id": CURRENT}
     )
 
-    result = await worker_versioning.repin_if_replayable(_RunClient(run), settings, "wf-1")
+    result = await worker_versioning.repin_if_replayable(
+        cast(Client, _RunClient(run)), settings, "wf-1"
+    )
 
     assert result.status == "cannot_replay"
     assert result.error == "nondeterminism"
@@ -681,7 +719,9 @@ async def test_a_repin_with_versioning_off_reports_it_and_moves_nothing() -> Non
 
     settings = get_settings().model_copy(update={"worker_versioning_enabled": False})
 
-    result = await worker_versioning.repin_if_replayable(_RunClient(_Run(OLD)), settings, "wf-1")
+    result = await worker_versioning.repin_if_replayable(
+        cast(Client, _RunClient(_Run(OLD))), settings, "wf-1"
+    )
 
     assert result.status == "versioning_off"
     assert not result.moved
@@ -724,7 +764,7 @@ async def test_the_release_replay_checks_only_parked_runs_on_older_builds(
         update={"worker_versioning_enabled": True, "agent_build_id": CURRENT}
     )
 
-    failures = await worker_versioning.unreplayable_parked_runs(_Client(), settings)
+    failures = await worker_versioning.unreplayable_parked_runs(cast(Client, _Client()), settings)
 
     assert failures == [worker_versioning.ReplayFailure("parked-old", OLD, "nondeterminism")]
     assert [name for name, run in runs.items() if run.history_fetched] == ["parked-old"]
@@ -753,7 +793,7 @@ async def test_a_run_busy_at_the_first_attempt_moves_at_a_later_one(
     monkeypatch.setattr(worker_versioning, "pinned_executions", pinned)
     monkeypatch.setattr(worker_versioning, "repin_if_replayable", repin)
     outcomes = await worker_versioning.move_pinned_runs(
-        object(), get_settings(), OLD, retry_seconds=0
+        cast(Client, object()), get_settings(), OLD, retry_seconds=0
     )
 
     assert {name: outcome.status for name, outcome in outcomes.items()} == {
@@ -782,7 +822,9 @@ async def test_a_local_reload_stops_only_for_runs_in_flight_or_that_do_not_repla
 
     monkeypatch.setattr(worker_versioning, "pinned_executions", pinned)
     monkeypatch.setattr(worker_versioning, "unreplayable_parked_runs", unreplayable)
-    stranded = await worker_versioning.stranded_executions(_Client(), get_settings(), OLD, CURRENT)
+    stranded = await worker_versioning.stranded_executions(
+        cast(Client, _Client()), get_settings(), OLD, CURRENT
+    )
 
     assert stranded == ["broken cannot replay: Nondeterminism", "running has a step in flight"]
 

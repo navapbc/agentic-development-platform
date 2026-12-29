@@ -247,7 +247,7 @@ class PostingServiceTransport:
         message: AlertMessage,
         channel: str,
         text: str,
-        blocks: list[dict[str, Any]],
+        blocks: list[dict[str, Any]] | None,
         timeout: float,
     ) -> bool:
         from services.integration.slack.poster_client import PostingFailed, post_message
@@ -312,7 +312,7 @@ class TenantBotTransport:
         message: AlertMessage,
         channel: str,
         text: str,
-        blocks: list[dict[str, Any]],
+        blocks: list[dict[str, Any]] | None,
         timeout: float,
     ) -> bool:
         thread = {"thread_ts": message.thread_ts} if message.thread_ts else {}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -101,7 +101,7 @@ def candidate_from_jira(raw: dict[str, Any], *, cred: Any, field_id: str) -> Int
     )
 
 
-def declared_paths(ticket: dict[str, Any]) -> tuple[str, ...]:
+def declared_paths(ticket: Mapping[str, Any]) -> tuple[str, ...]:
     """Paths a rebar ticket declares it will change, empty when its scope is undeclared."""
     entries = ticket.get("file_impact") or []
     return tuple(
@@ -110,7 +110,7 @@ def declared_paths(ticket: dict[str, Any]) -> tuple[str, ...]:
 
 
 def candidate_from_rebar(
-    ticket: dict[str, Any], *, project: str, default_repo: str
+    ticket: Mapping[str, Any], *, project: str, default_repo: str
 ) -> IntakeCandidate:
     task_id = str(ticket.get("ticket_id") or "")
     repos = ticket.get("repos") or []

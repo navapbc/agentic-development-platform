@@ -7,6 +7,7 @@ import logging
 import re
 import time
 from dataclasses import replace
+from typing import cast
 
 import httpx
 import pytest
@@ -157,6 +158,7 @@ def test_email_over_smtp_starts_tls_and_logs_in_when_configured(monkeypatch):
             return False
 
         def starttls(self, context=None):
+            assert context is not None
             steps.append(f"starttls verify={context.verify_mode.name}")
 
         def login(self, user, password):
@@ -197,7 +199,7 @@ class _SnsClient:
 
 def _capture_sns(monkeypatch) -> list[dict]:
     published: list[dict] = []
-    regions: list[str] = []
+    regions: list[str | None] = []
 
     def client(service, region_name=None):
         assert service == "sns"
@@ -1416,6 +1418,7 @@ async def test_a_period_budget_spent_again_after_a_grant_sends_a_new_alert_the_p
         PERIOD_SCOPE,
         BudgetPeriod,
         LimitGrant,
+        LimitGrants,
     )
     from services.orchestration.tenant_jobs import (
         PeriodBudget,
@@ -1437,7 +1440,8 @@ async def test_a_period_budget_spent_again_after_a_grant_sends_a_new_alert_the_p
     top_level: list[list[dict]] = []
 
     async def send(spent: PeriodBudget) -> dict:
-        message = await period_budget_message(settings, spent, grants=_Grants())
+        message = await period_budget_message(settings, spent, grants=cast(LimitGrants, _Grants()))
+        assert message.slack_blocks is not None
         top_level.append(message.slack_blocks)
         return {"channels": ["slack"], "channel": "C0123456789", "ts": f"100.{len(top_level)}"}
 
@@ -1564,6 +1568,7 @@ def test_a_model_path_outage_posts_its_buttons_to_the_tenant_and_none_to_the_adm
     )
 
     def kinds(message: notifications.AlertMessage) -> list[str]:
+        assert message.slack_blocks is not None
         return [block["type"] for block in message.slack_blocks]
 
     assert "actions" in kinds(delivered["deliver_alert"])

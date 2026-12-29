@@ -311,6 +311,7 @@ def test_a_tenant_file_tightens_the_deployment_policy_and_declares_its_publisher
 
     assert _dimensions(tightened) == ("digest", True, True, "published", "inspector")
     declared = tightened.provenance.tenant_publisher
+    assert declared is not None
     assert (
         declared.repository,
         declared.workflow,
@@ -345,7 +346,9 @@ def test_catalog_and_tenant_image_provenance_are_required_independently() -> Non
         None,
     )
     assert tenant_only.provenance.required is False
-    assert tenant_only.provenance.tenant_publisher.repository == "client/app"
+    tenant_publisher = tenant_only.provenance.tenant_publisher
+    assert tenant_publisher is not None
+    assert tenant_publisher.repository == "client/app"
 
 
 def test_an_exception_needs_a_digest_and_an_expiry() -> None:
@@ -435,7 +438,7 @@ async def test_the_worker_applies_only_its_tenants_exceptions_and_never_reads_th
         raise AssertionError("the worker read the platform image exceptions")
 
     tenant_entry = FindingException(
-        "docker.io/library/python@" + DIGEST, "CVE-TENANT", "r", date(2999, 1, 1)
+        "docker.io/library/python@" + DIGEST, ("CVE-TENANT",), "r", date(2999, 1, 1)
     )
     monkeypatch.setattr(image_exceptions, "read_platform", platform)
     monkeypatch.setattr(image_exceptions, "gate_exceptions", platform)
@@ -471,9 +474,11 @@ async def test_an_unscanned_image_waits_and_a_blocking_or_unscored_finding_refus
 async def test_an_unexpired_exception_accepts_its_finding_and_an_expired_one_does_not() -> None:
     image = admit(f"python:3.14@{DIGEST}", POLICY, "adp", MIRRORS)
     accepted = FindingException(
-        "docker.io/library/python@" + DIGEST, "CVE-1", "r", date(2027, 1, 1)
+        "docker.io/library/python@" + DIGEST, ("CVE-1",), "r", date(2027, 1, 1)
     )
-    expired = FindingException("docker.io/library/python@" + DIGEST, "CVE-1", "r", date(2026, 1, 1))
+    expired = FindingException(
+        "docker.io/library/python@" + DIGEST, ("CVE-1",), "r", date(2026, 1, 1)
+    )
 
     await _scan(image, _broker(_scanned(("CVE-1", "CRITICAL"))), [accepted])
     with pytest.raises(ImageRefusedError, match="CVE-1"):
@@ -571,6 +576,7 @@ def _iam_actions(policy: str) -> set[str]:
 def test_no_policy_on_a_tenant_role_reads_image_scans_or_creates_cache_repositories() -> None:
     terraform = "".join(path.read_text() for path in sorted(PRIVATE_BEDROCK.glob("*.tf")))
     worker = re.search(r"tenant_worker_policy_arns = merge\((.*?)\n  \)", terraform, re.S)
+    assert worker is not None
     attached = set(re.findall(r"aws_iam_policy\.([a-z0-9_]+)", worker.group(1)))
     for attachment in re.finditer(
         r'resource "aws_iam_role_policy_attachment" "[a-z0-9_]+" {(.*?)\n}', terraform, re.S
@@ -588,7 +594,9 @@ def test_no_policy_on_a_tenant_role_reads_image_scans_or_creates_cache_repositor
         )
         for policy, actions in held.items()
     } == {policy: [] for policy in attached}
-    broker = re.search(r"broker = {(.*?)\n    }", terraform, re.S).group(1)
+    broker_block = re.search(r"broker = {(.*?)\n    }", terraform, re.S)
+    assert broker_block is not None
+    broker = broker_block.group(1)
     assert {"image_scan_read", "eks_registry_cache_fill"} <= set(
         re.findall(r"aws_iam_policy\.([a-z0-9_]+)", broker)
     )
@@ -667,7 +675,9 @@ def test_the_trust_policy_file_is_the_one_the_pinned_notation_reads() -> None:
     from pathlib import Path
 
     versions = (Path(__file__).resolve().parents[2] / "docker/al2023/versions.env").read_text()
-    version = re.search(r"^NOTATION_VERSION=v?(\S+)$", versions, re.M).group(1)
+    pinned = re.search(r"^NOTATION_VERSION=v?(\S+)$", versions, re.M)
+    assert pinned is not None
+    version = pinned.group(1)
 
     # notation 1.3 reads trustpolicy.json and ignores trustpolicy.oci.json, so upgrading notation
     # means confirming which file the new release reads and changing TRUST_POLICY_FILE with it.
@@ -682,7 +692,7 @@ def test_an_engine_base_image_on_ecr_public_resolves_through_the_cache() -> None
     admitted = admit(f"public.ecr.aws/docker/library/python@{DIGEST}", POLICY, "adp", mirrors)
     scopes = json.loads(
         containers_policy(
-            Admission(images=[admitted], policy=POLICY, tenant="adp", mirrors=mirrors)
+            Admission(images=(admitted,), policy=POLICY, tenant="adp", mirrors=mirrors)
         )
     )["transports"]["docker"]
 

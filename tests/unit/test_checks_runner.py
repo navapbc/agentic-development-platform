@@ -221,7 +221,9 @@ def _inner(script: str) -> str:
     import base64
     import re
 
-    return base64.b64decode(re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", script)[1]).decode()
+    match = re.search(r"echo ([A-Za-z0-9+/=]+) \| base64 -d", script)
+    assert match is not None
+    return base64.b64decode(match[1]).decode()
 
 
 _LOCK_OUTPUT = "GATEFIX_FILES_BEGIN\n./web/package-lock.json\nGATEFIX_FILES_END\nadded 268 packages"

@@ -113,7 +113,7 @@ class _Recorder(Context):
         super().__init__()
         self.commands: list[str] = []
 
-    def run(self, command: str, **_kwargs: object) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
+    def run(self, command: str, **_kwargs: object) -> None:
         self.commands.append(command)
 
 

@@ -26,15 +26,21 @@ def test_bare_profile_yields_the_bundle_default():
         "semgrep",
         "trivy",
     }
-    assert config.gate("semgrep").required is False
+    semgrep = config.gate("semgrep")
+    assert semgrep is not None
+    assert semgrep.required is False
 
 
 def test_the_two_bundles_differ():
     private = parse_gates_config({"profile": "private"})
     government = parse_gates_config({"profile": "government"})
 
-    assert private.gate("semgrep").required is False
-    assert government.gate("semgrep").required is True
+    private_semgrep = private.gate("semgrep")
+    government_semgrep = government.gate("semgrep")
+    assert private_semgrep is not None
+    assert government_semgrep is not None
+    assert private_semgrep.required is False
+    assert government_semgrep.required is True
 
 
 def test_an_explicit_entry_overrides_one_gate():
@@ -45,9 +51,13 @@ def test_an_explicit_entry_overrides_one_gate():
         }
     )
 
-    assert config.gate("semgrep").required is True
-    assert config.gate("semgrep").params == {"threshold": "medium"}
-    assert config.gate("trivy").required is True
+    semgrep = config.gate("semgrep")
+    trivy = config.gate("trivy")
+    assert semgrep is not None
+    assert trivy is not None
+    assert semgrep.required is True
+    assert semgrep.params == {"threshold": "medium"}
+    assert trivy.required is True
 
 
 def test_per_stage_fail_fast_overrides():
@@ -92,7 +102,9 @@ def test_a_plugin_gate_resolves_against_a_supplied_registry():
         registry=registry,
     )
 
-    assert config.gate("snyk").required is True
+    snyk = config.gate("snyk")
+    assert snyk is not None
+    assert snyk.required is True
 
 
 def test_pause_for_human_on_block_parses():
@@ -100,7 +112,9 @@ def test_pause_for_human_on_block_parses():
         {"profile": "private", "gates": [{"name": "code-review", "on_block": PAUSE_FOR_HUMAN}]}
     )
 
-    assert config.gate("code-review").on_block == PAUSE_FOR_HUMAN
+    code_review = config.gate("code-review")
+    assert code_review is not None
+    assert code_review.on_block == PAUSE_FOR_HUMAN
 
 
 def test_a_tenant_created_from_the_template_pauses_for_a_person_on_a_security_block():
@@ -110,8 +124,10 @@ def test_a_tenant_created_from_the_template_pauses_for_a_person_on_a_security_bl
     )
 
     config = parse_gates_config(yaml.safe_load(template.read_text()))
+    gate = config.gate("security-review")
 
-    assert config.gate("security-review").on_block == PAUSE_FOR_HUMAN
+    assert gate is not None
+    assert gate.on_block == PAUSE_FOR_HUMAN
 
 
 def test_invalid_on_block_fails_closed():
@@ -126,7 +142,9 @@ def test_plan_human_gate_needs_no_registry_entry():
         {"profile": "private", "gates": [{"name": "plan", "enabled": True}]}
     )
 
-    assert config.gate("plan").enabled is True
+    plan = config.gate("plan")
+    assert plan is not None
+    assert plan.enabled is True
 
 
 def test_plan_human_gate_is_off_in_the_default_bundles():

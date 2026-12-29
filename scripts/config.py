@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -525,12 +525,26 @@ def get_settings() -> Settings:
         else:
             refuse_platform_settings(_setting_names([path]), path)
     refuse_example_secrets(files)
-    return Settings(_env_file=files)  # pyright: ignore[reportCallIssue]
+    return settings_from(files)
+
+
+def settings_from(env_files: Iterable[Path] | None, **values: object) -> Settings:
+    """Build Settings from ``env_files`` and ``values`` only, reading no settings file for None.
+
+    pydantic-settings accepts ``_env_file`` at construction, but the constructor its model
+    metaclass presents to type checkers lists only the fields.
+    """
+    files = tuple(env_files) if env_files is not None else None
+    return _construct(Settings, _env_file=files, **values)
+
+
+def _construct(factory: Callable[..., Settings], **arguments: object) -> Settings:
+    return factory(**arguments)
 
 
 def configured_log_level() -> str:
     """Return LOG_LEVEL without populating the settings cache, for module-import logging setup."""
-    return Settings(_env_file=settings_files()).log_level  # pyright: ignore[reportCallIssue]
+    return settings_from(settings_files()).log_level
 
 
 _COMPOSE_PUBLISHED_PORTS: dict[str, dict[int, str]] = {

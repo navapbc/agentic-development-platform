@@ -128,8 +128,12 @@ def _split_module(repo_root: Path, qualified: str) -> tuple[Path | None, list[st
     return None, []
 
 
-def _find_node(tree: ast.Module, remainder: list[str]) -> ast.AST | None:
+def _find_node(
+    tree: ast.Module, remainder: list[str]
+) -> ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None:
+    """Return the definition ``remainder`` names inside ``tree``, or None when one is missing."""
     node: ast.AST = tree
+    found: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None = None
     for name in remainder:
         found = None
         for child in getattr(node, "body", []):
@@ -142,7 +146,7 @@ def _find_node(tree: ast.Module, remainder: list[str]) -> ast.AST | None:
         if found is None:
             return None
         node = found
-    return node
+    return found
 
 
 def resolve_symbol_span(repo_root: str | Path, qualified: str) -> SymbolSpan | None:

@@ -356,7 +356,7 @@ def _retag_local(name: str, built_here: Mapping[str, tuple[str, str]]) -> bool:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument(
         "--compose", required=True, help="The docker compose command with its files."
     )

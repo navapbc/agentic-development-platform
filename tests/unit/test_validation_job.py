@@ -2,12 +2,12 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import yaml
 from scripts import validation_job
-from scripts.kube_api import KubeError
+from scripts.kube_api import Kube, KubeError
 
 CRONJOB = {
     "metadata": {"name": "deployment-validate", "namespace": "agentic-dev-platform", "uid": "u-1"},
@@ -131,7 +131,9 @@ def test_a_job_with_another_entry_point_runs_that_module_from_the_template() -> 
 def test_a_failed_job_returns_the_exit_code_of_its_container() -> None:
     kube = _Kube([{"status": {"failed": 1}}], logs="pinned", exit_code=3)
 
-    result = validation_job.run_job(kube, "ns", ["build-7"], entry="scripts.pinned_executions")
+    result = validation_job.run_job(
+        cast(Kube, kube), "ns", ["build-7"], entry="scripts.pinned_executions"
+    )
 
     assert (result.passed, result.exit_code, result.report) == (False, 3, "pinned")
     assert kube.created[0]["metadata"]["name"].startswith("pinned-executions-")
@@ -159,7 +161,7 @@ def test_a_failed_job_returns_its_report_after_waiting() -> None:
     kube = _Kube([{"status": {}}, {"status": {"failed": 1}}])
     sleeps: list[float] = []
 
-    result = validation_job.run_job(kube, "ns", ["--all-tenants"], sleep=sleeps.append)
+    result = validation_job.run_job(cast(Kube, kube), "ns", ["--all-tenants"], sleep=sleeps.append)
 
     assert not result.passed and result.report == REPORT
     assert kube.created[0]["metadata"]["name"].startswith("deployment-validate-")
@@ -173,7 +175,7 @@ def test_a_failed_job_returns_its_report_after_waiting() -> None:
 def test_a_finished_job_is_deleted_once_its_report_is_read(state) -> None:
     kube = _Kube([{"status": state}])
 
-    result = validation_job.run_job(kube, "ns", ["--platform"], sleep=lambda _: None)
+    result = validation_job.run_job(cast(Kube, kube), "ns", ["--platform"], sleep=lambda _: None)
 
     assert result.report == REPORT
     assert kube.deleted == [("job", kube.created[0]["metadata"]["name"])]
@@ -182,7 +184,7 @@ def test_a_finished_job_is_deleted_once_its_report_is_read(state) -> None:
 def test_a_refused_delete_leaves_the_job_to_its_ttl_and_keeps_the_result(capsys) -> None:
     kube = _Kube([{"status": {"succeeded": 1}}], refuse_delete=True)
 
-    result = validation_job.run_job(kube, "ns", ["--platform"], sleep=lambda _: None)
+    result = validation_job.run_job(cast(Kube, kube), "ns", ["--platform"], sleep=lambda _: None)
 
     assert result.passed
     assert "stays until its TTL deletes it" in capsys.readouterr().out
@@ -206,7 +208,7 @@ def test_a_job_that_never_finishes_fails_at_the_deadline() -> None:
     ticks = iter([0.0, 5.0, 11.0])
 
     result = validation_job.run_job(
-        kube,
+        cast(Kube, kube),
         "ns",
         ["--platform"],
         sleep=lambda _: None,
@@ -221,7 +223,7 @@ def test_a_job_that_never_finishes_fails_at_the_deadline() -> None:
 def test_a_rollout_prints_only_the_failures_and_does_not_fail(capsys) -> None:
     kube = _Kube([{"status": {"failed": 1}}])
 
-    ok = validation_job.report_after_rollout(kube)
+    ok = validation_job.report_after_rollout(cast(Kube, kube))
 
     out = capsys.readouterr().out
     assert not ok
@@ -234,7 +236,7 @@ def test_a_rollout_whose_validation_cannot_start_continues(capsys) -> None:
         def get(self, kind, name, namespace=""):
             raise KubeError('cronjobs "deployment-validate" not found', 404)
 
-    assert validation_job.report_after_rollout(_Refusing()) is False
+    assert validation_job.report_after_rollout(cast(Kube, _Refusing())) is False
     assert "the validation did not run" in capsys.readouterr().out
 
 
@@ -244,7 +246,9 @@ def test_a_job_of_a_given_template_runs_that_template_owned_by_the_live_cronjob(
     del rendered["metadata"]["uid"]
     rendered["spec"]["jobTemplate"]["spec"]["template"]["spec"]["serviceAccountName"] = "rendered"
 
-    validation_job.run_job(kube, "ns", ["build-7"], cronjob=rendered, sleep=lambda _: None)
+    validation_job.run_job(
+        cast(Kube, kube), "ns", ["build-7"], cronjob=rendered, sleep=lambda _: None
+    )
 
     job = kube.created[0]
     assert job["spec"]["template"]["spec"]["serviceAccountName"] == "rendered"
@@ -269,7 +273,7 @@ def test_a_job_whose_image_cannot_be_pulled_fails_without_waiting_for_the_deadli
         }
     ]
 
-    result = validation_job.run_job(kube, "ns", ["--platform"], sleep=lambda _: None)
+    result = validation_job.run_job(cast(Kube, kube), "ns", ["--platform"], sleep=lambda _: None)
 
     assert (result.passed, result.exit_code) == (False, None)
     assert "ImagePullBackOff for registry/platform@sha256:a: 403 Forbidden" in result.report

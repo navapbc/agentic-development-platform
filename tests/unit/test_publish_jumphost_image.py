@@ -8,12 +8,13 @@ import json
 import subprocess
 from datetime import date
 from pathlib import Path
+from typing import cast
 
 import pytest
 from scripts import al2023_base, image_signing, publish_platform_images
 from scripts import publish_jumphost_image as jumphost
 from scripts.al2023_base import Base
-from scripts.docker_api import Completed
+from scripts.docker_api import Completed, Docker
 from scripts.image_scan import ImageScanner
 from services.integration.image_policy import FindingException
 from tests.unit._docker_client_fake import FakeDocker
@@ -165,7 +166,9 @@ def _publish(
     docker = _Docker(ecr, blocking_cis_rules, signed)
     docker.daemon.install(monkeypatch, publish_platform_images, al2023_base, image_signing)
     session = _Session(_Inspector(list(vulnerabilities)))
-    scanner = ImageScanner(session, arch, exceptions=exceptions, run=docker, docker=docker.daemon)
+    scanner = ImageScanner(
+        session, arch, exceptions=exceptions, run=docker, docker=cast(Docker, docker.daemon)
+    )
     scanner._scanner = "inspector-sbomgen:1"
     name_prefix, spec = jumphost.image_spec(jumphost.DEFAULT_REPOSITORY)
     publisher = publish_platform_images.Publisher(
@@ -287,7 +290,7 @@ def test_a_finding_the_image_exceptions_accept_does_not_stop_the_push(
 ) -> None:
     accepted = FindingException(
         f"{REGISTRY}/agentic-platform/jumphost-base@{LOCAL_DIGEST}",
-        HIGH_FINDING["id"],
+        (HIGH_FINDING["id"],),
         "No fixed package is published.",
         date(2099, 1, 1),
     )

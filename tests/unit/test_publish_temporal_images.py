@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from scripts import publish_platform_images
@@ -18,7 +19,9 @@ REGISTRY = "111111111111.dkr.ecr.us-east-1.amazonaws.com"
 
 
 def _bundle_checksum(dockerfile: str) -> str:
-    return re.search(r"^ARG RDS_CA_BUNDLE_SHA256=([0-9a-f]{64})$", dockerfile, re.M).group(1)
+    match = re.search(r"^ARG RDS_CA_BUNDLE_SHA256=([0-9a-f]{64})$", dockerfile, re.M)
+    assert match is not None
+    return match.group(1)
 
 
 def _dockerfile(name: str) -> str:
@@ -212,7 +215,7 @@ def test_a_tag_already_built_locally_is_scanned_and_pushed_without_a_rebuild(mon
     commands: list[list[str]] = []
     scanner = _Scanner(set())
     platform = _publisher(monkeypatch, ecr, scanner, commands)
-    publish_platform_images.Docker.present = lambda image: True
+    cast(FakeDocker, publish_platform_images.Docker).present = lambda image: True
 
     publisher.publish(platform, REPO_ROOT)
 

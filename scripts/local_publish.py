@@ -660,7 +660,7 @@ def status(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument(
         "command", nargs="?", default="run", choices=("run", "install", "uninstall", "status")
     )

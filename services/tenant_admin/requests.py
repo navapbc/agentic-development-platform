@@ -14,7 +14,7 @@ decision is the decide update of the request's LimitGrantDecisionWorkflow.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
 from temporalio.client import Client, WorkflowHandle
 from temporalio.common import WorkflowIDConflictPolicy
@@ -117,6 +117,7 @@ async def _decide(client: Client, decision: LimitDecision, task_queue: str) -> L
         task_queue=task_queue,
         id_conflict_policy=WorkflowIDConflictPolicy.USE_EXISTING,
     )
-    return await handle.execute_update(
-        LimitGrantDecisionWorkflow.decide, decision, result_type=LimitDecisionOutcome
+    return cast(
+        LimitDecisionOutcome,
+        await handle.execute_update(LimitGrantDecisionWorkflow.decide, decision),
     )

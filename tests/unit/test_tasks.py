@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import tasks as tasks_module
@@ -271,6 +272,7 @@ def test_resume_parked_resumes_one_model_path_park_in_the_activity_worker(projec
     tasks_module.resume_parked(container, issue="T-1")
     tasks_module.resume_parked(host, workflow_id="draft-pr-T-1-exec-1", local=True)
     tasks_module.resume_parked(builds)
+    tasks_module.resume_parked(builds, tenant="adp")
 
     assert container.commands == [
         _in_activity_worker("python -m scripts.resume_parked --issue T-1")
@@ -278,7 +280,10 @@ def test_resume_parked_resumes_one_model_path_park_in_the_activity_worker(projec
     assert host.commands == [
         f"{tasks_module.HOST_PYTHON} -m scripts.resume_parked --workflow-id draft-pr-T-1-exec-1"
     ]
-    assert builds.commands == [f"{tasks_module.HOST_PYTHON} -m scripts.resume_parked"]
+    assert builds.commands == [
+        f"{tasks_module.HOST_PYTHON} -m scripts.resume_parked",
+        f"{tasks_module.HOST_PYTHON} -m scripts.resume_parked --tenant adp",
+    ]
 
 
 class _EnvRecordingContext(Context):
@@ -405,8 +410,8 @@ def test_temporal_certs_put_signs_with_the_configured_profile(project, monkeypat
     recorded: list[tuple[str, dict]] = []
 
     class _EnvContext(Context):
-        def run(self, command: str, **kwargs: object) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
-            recorded.append((command, kwargs["env"]))
+        def run(self, command: str, **kwargs: object) -> None:
+            recorded.append((command, cast(dict, kwargs["env"])))
 
     monkeypatch.setenv("AWS_PROFILE", "sandbox")
     from scripts.config import get_settings
@@ -429,8 +434,6 @@ def test_temporal_certs_put_signs_with_the_configured_profile(project, monkeypat
     ],
 )
 def test_temporal_certs_refuses_an_incomplete_request(project, action, options, message):
-    from invoke import Exit
-
     with pytest.raises(Exit, match=message):
         tasks_module.temporal_certs(_RecordingContext(), action, **options)
 
@@ -439,8 +442,8 @@ def test_mcp_gateway_certs_passes_the_domain_and_the_profile_to_the_script(proje
     recorded: list[tuple[str, dict]] = []
 
     class _EnvContext(Context):
-        def run(self, command: str, **kwargs: object) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
-            recorded.append((command, kwargs["env"]))
+        def run(self, command: str, **kwargs: object) -> None:
+            recorded.append((command, cast(dict, kwargs["env"])))
 
     monkeypatch.setenv("AWS_PROFILE", "sandbox")
     from scripts.config import get_settings
@@ -582,6 +585,7 @@ _CI_PYTEST = (
 
 def test_ci_requires_postgres_at_the_platform_migration_url(project, monkeypatch):
     monkeypatch.delenv("REQUIRE_POSTGRES", raising=False)
+    monkeypatch.setenv("REQUIRE_ZOEKT", "0")
     monkeypatch.delenv("POSTGRES_HOST_PORT", raising=False)
     (project / "config" / "local" / "platform.env").write_text(
         "ALEMBIC_DATABASE_URL=postgresql+psycopg://platform:pw@postgres:5432/agent_platform\n"
@@ -600,6 +604,7 @@ def test_ci_requires_postgres_at_the_platform_migration_url(project, monkeypatch
 
 def test_ci_without_postgres_reads_no_settings_file(project, monkeypatch):
     monkeypatch.setenv("REQUIRE_POSTGRES", "0")
+    monkeypatch.setenv("REQUIRE_ZOEKT", "0")
     context = _EnvRecordingContext()
 
     tasks_module.ci(context)
@@ -614,6 +619,47 @@ def test_the_ci_workflow_runs_inv_ci_without_postgres():
     job = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]["ci"]
 
     assert job["env"]["REQUIRE_POSTGRES"] == "0"
+    assert job["env"]["REQUIRE_ZOEKT"] == "0"
+
+
+class _ImageContext(Context):
+    def __init__(self, *, image: bool) -> None:
+        super().__init__()
+        self.image = image
+        self.commands: list[str] = []
+
+    def run(self, command: str, **kwargs: Any) -> Result:
+        self.commands.append(command)
+        exited = 0 if self.image or not command.startswith("docker image inspect") else 1
+        return Result(command=command, exited=exited)
+
+
+def test_ci_runs_the_zoekt_tests_in_the_repository_intelligence_image(monkeypatch):
+    monkeypatch.delenv("REQUIRE_ZOEKT", raising=False)
+    context = _ImageContext(image=True)
+
+    tasks_module._zoekt_tests(context)
+
+    run = context.commands[-1]
+    assert run.startswith("docker run --rm --network none -e REQUIRE_ZOEKT=1")
+    assert f" {tasks_module.ZOEKT_TEST_IMAGE} -m pytest " in run
+    assert run.endswith(f"--noconftest {tasks_module.ZOEKT_TESTS}")
+
+
+def test_ci_without_the_repository_intelligence_image_names_how_to_build_it(monkeypatch):
+    monkeypatch.delenv("REQUIRE_ZOEKT", raising=False)
+
+    with pytest.raises(Exit, match="inv local-up"):
+        tasks_module._zoekt_tests(_ImageContext(image=False))
+
+
+def test_ci_with_require_zoekt_off_runs_no_zoekt_tests(monkeypatch):
+    monkeypatch.setenv("REQUIRE_ZOEKT", "0")
+    context = _ImageContext(image=True)
+
+    tasks_module._zoekt_tests(context)
+
+    assert context.commands == []
 
 
 def test_go_modules_finds_each_module_and_skips_vendored_copies(tmp_path):
@@ -631,8 +677,11 @@ def test_ci_tests_go_with_the_version_the_images_build_with():
     root = Path(tasks_module.__file__).parent.parent
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     versions = (root / "docker" / "al2023" / "versions.env").read_text(encoding="utf-8")
-    tested = re.search(r'go-version: "(\d+\.\d+\.\d+)"', workflow).group(1)
-    pinned = re.search(r"^GO_VERSION=(\S+)$", versions, re.MULTILINE).group(1)
+    tested_match = re.search(r'go-version: "(\d+\.\d+\.\d+)"', workflow)
+    pinned_match = re.search(r"^GO_VERSION=(\S+)$", versions, re.MULTILINE)
+    assert tested_match is not None and pinned_match is not None
+    tested = tested_match.group(1)
+    pinned = pinned_match.group(1)
     builders = {
         match.group(1)
         for dockerfile in (root / "docker").glob("*Dockerfile")
@@ -781,7 +830,7 @@ def test_limit_grant_passes_a_request_to_the_activity_worker(project):
         request,
         request=True,
         limit="IMPLEMENTATION_MAX_COST_USD",
-        amount="1",
+        amount=1.0,
         execution_id="intake-1",
         usage="3.9",
     )

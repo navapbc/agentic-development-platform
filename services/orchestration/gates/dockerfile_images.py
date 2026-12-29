@@ -91,9 +91,10 @@ def _mount_sources(instruction: str, arguments: str, where: str) -> list[str]:
         if instruction == "COPY" and word.startswith("--from="):
             sources.append(word.removeprefix("--from="))
         if instruction == "RUN" and word.startswith("--mount="):
-            options = dict(
-                option.partition("=")[::2] for option in word.removeprefix("--mount=").split(",")
-            )
+            options: dict[str, str] = {}
+            for option in word.removeprefix("--mount=").split(","):
+                key, _, value = option.partition("=")
+                options[key] = value
             if options.get("from"):
                 sources.append(options["from"])
     return sources

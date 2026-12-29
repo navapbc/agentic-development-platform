@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, cast
 
 from database.engine import shared_platform_engine
 from database.models.schema import audit_events, executions, usage_metrics
 from observability import record_stage_cost, record_stage_latency
 from scripts.config import get_settings
-from sqlalchemy import func, select
+from sqlalchemy import String, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 from temporalio import activity
@@ -111,14 +111,18 @@ class AuditEvent:
     """The tenant the event belongs to, or empty for the tenant this process serves."""
 
 
+def _width(column_type: object) -> int | None:
+    return cast(String, column_type).length
+
+
 def _fitted(event: AuditEvent) -> AuditEvent:
     """Name the event's tenant, and cut the identifiers a caller builds from a Slack user or a
     tenant to their column widths."""
     return replace(
         event,
         tenant=event.tenant or get_settings().tenant,
-        execution_id=event.execution_id[: audit_events.c.execution_id.type.length],
-        actor_id=event.actor_id[: audit_events.c.actor_id.type.length] if event.actor_id else None,
+        execution_id=event.execution_id[: _width(audit_events.c.execution_id.type)],
+        actor_id=event.actor_id[: _width(audit_events.c.actor_id.type)] if event.actor_id else None,
     )
 
 

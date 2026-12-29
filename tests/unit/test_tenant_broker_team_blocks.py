@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from typing import Any
 
 import httpx
 from services.identity import Principal
@@ -24,7 +26,7 @@ async def test_blocking_and_unblocking_set_the_team_blocked_flag() -> None:
     )
     principal = Principal(MANAGEMENT_WORKLOAD)
 
-    def tenant_of(payload: dict) -> str:
+    def tenant_of(payload: Mapping[str, Any]) -> str:
         return str(payload["tenant"])
 
     blocked = await team_block(admin, tenant_of, blocked=True)(principal, {"tenant": "beta"})

@@ -82,9 +82,11 @@ async def test_gather_repo_context_stamps_accuracy_attributes(monkeypatch):
 
     force_flush()
     span = next(s for s in memory.get_finished_spans() if s.name == "context.gather")
-    assert span.attributes["execution_id"] == "exec-1"
-    assert span.attributes["context.mean_confidence"] == 0.825
-    assert span.attributes["context.completeness"] == round(3 / 7, 4)
-    assert span.attributes["context.count.symbols"] == 2
-    assert "context.warm_latency_ms" in span.attributes
+    attributes = span.attributes
+    assert attributes is not None
+    assert attributes["execution_id"] == "exec-1"
+    assert attributes["context.mean_confidence"] == 0.825
+    assert attributes["context.completeness"] == round(3 / 7, 4)
+    assert attributes["context.count.symbols"] == 2
+    assert "context.warm_latency_ms" in attributes
     reset_for_testing()

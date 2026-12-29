@@ -8,6 +8,8 @@ from types import SimpleNamespace
 
 _MODULE_PATH = Path(__file__).resolve().parents[2] / "config" / "platform" / "litellm_redaction.py"
 _spec = importlib.util.spec_from_file_location("litellm_redaction", _MODULE_PATH)
+assert _spec is not None
+assert _spec.loader is not None
 redaction = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(redaction)
 

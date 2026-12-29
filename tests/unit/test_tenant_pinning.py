@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from scripts.config import get_settings
@@ -24,7 +25,9 @@ from services.orchestration.tenant_pinning import (
     TENANT_MISMATCH,
     TenantConfigInterceptor,
 )
+from temporalio.client import Client
 from temporalio.exceptions import ApplicationError
+from temporalio.worker import ActivityInboundInterceptor, ExecuteActivityInput
 from tests.support import write_image_policy
 
 REPOSITORIES = """config_version: 1
@@ -86,12 +89,13 @@ def config(tmp_path, monkeypatch):
     tenant_config.reset()
 
 
-def _input(execution_id: str = "exec-1", epoch: int = 0, fn=None):
+def _input(execution_id: str = "exec-1", epoch: int = 0, fn=None) -> ExecuteActivityInput:
     from temporalio.converter import PayloadConverter
 
     headers = {PIN_EPOCH_HEADER: PayloadConverter.default.to_payload(epoch)} if epoch else {}
-    return SimpleNamespace(
-        args=[SimpleNamespace(execution_id=execution_id)], headers=headers, fn=fn
+    return cast(
+        ExecuteActivityInput,
+        SimpleNamespace(args=[SimpleNamespace(execution_id=execution_id)], headers=headers, fn=fn),
     )
 
 
@@ -105,7 +109,9 @@ async def test_a_run_reads_its_pinned_bundle_after_a_newer_one_activates(config)
         return recorded
 
     next_ = _Next()
-    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(next_)
+    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(
+        cast(ActivityInboundInterceptor, next_)
+    )
     (source / "repositories.yaml").write_text(REPOSITORIES.format(name="web"))
     assert configured.refresh() is True
 
@@ -133,7 +139,9 @@ async def test_a_worker_that_cached_the_first_pin_reads_the_bundle_a_redo_adopte
         return pins[epoch]
 
     next_ = _Next()
-    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(next_)
+    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(
+        cast(ActivityInboundInterceptor, next_)
+    )
 
     await inbound.execute_activity(_input())
     await inbound.execute_activity(_input(epoch=1))
@@ -151,7 +159,9 @@ async def test_an_activity_before_the_manifest_reads_the_active_bundle(config) -
         return None
 
     next_ = _Next()
-    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(next_)
+    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(
+        cast(ActivityInboundInterceptor, next_)
+    )
 
     await inbound.execute_activity(_input())
 
@@ -171,7 +181,9 @@ async def test_the_redo_and_bookkeeping_activities_read_the_active_bundle_after_
         return RecordedPin("adp", first.to_manifest())
 
     next_ = _Next()
-    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(next_)
+    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(
+        cast(ActivityInboundInterceptor, next_)
+    )
 
     for fn in (
         redo_offer,
@@ -193,7 +205,9 @@ async def test_a_run_of_another_tenant_fails_without_retry(config) -> None:
     async def lookup(execution_id, epoch):
         return RecordedPin("payments", {"source": "directory", "files": {}})
 
-    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(_Next())
+    inbound = TenantConfigInterceptor(configured, lookup).intercept_activity(
+        cast(ActivityInboundInterceptor, _Next())
+    )
 
     with pytest.raises(ApplicationError) as raised:
         await inbound.execute_activity(_input())
@@ -263,7 +277,7 @@ def _review_inbound(monkeypatch, configured, next_, *, recorded_tenant: str, bun
     monkeypatch.setattr(worker, "get_settings", lambda: configured.settings)
     built = {}
     monkeypatch.setattr(worker, "Worker", lambda *args, **kwargs: built.update(kwargs))
-    worker.build_worker(None, "agent-platform-review-adp", worker.WORKER_ROLE_REVIEW)
+    worker.build_worker(cast(Client, None), "agent-platform-review-adp", worker.WORKER_ROLE_REVIEW)
     tenant_interceptors = [
         interceptor
         for interceptor in built["interceptors"]

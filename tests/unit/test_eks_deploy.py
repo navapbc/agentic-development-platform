@@ -1902,9 +1902,10 @@ spec:
 def test_the_agent_sandbox_controller_runs_the_mirror_after_its_policies(
     monkeypatch, kube, tmp_path
 ) -> None:
-    events: list[tuple[str, object]] = []
+    events: list[tuple[str, Any]] = []
 
     def run(args, stdin=None, **_):
+        assert stdin is not None
         events.append((args[1], json.loads(stdin)))
         return ""
 

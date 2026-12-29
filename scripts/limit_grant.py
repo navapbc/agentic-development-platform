@@ -66,7 +66,7 @@ def main(argv: list[str] | None = None) -> int:
     from scripts.config import get_settings
     from scripts.tenant_bundle import activate_tenant_bundle
 
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--request", action="store_true", required=True, help="Request more.")
     parser.add_argument("--limit", required=True, help="The limit to raise.")
     parser.add_argument("--amount", type=float, default=0.0, help="How much more of the limit.")

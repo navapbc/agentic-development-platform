@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from services.integration.slack.shared_app import SharedSlackApp
 from services.orchestration.webhook import slack_socket
-from services.orchestration.webhook.slack_events import FollowUp, SlackReply
+from services.orchestration.webhook.slack_events import (
+    FollowUp,
+    SharedSlackInteractivity,
+    SlackReply,
+)
 from services.orchestration.webhook.slack_socket import SharedSlackSocket, socket_mode_client
 
 SHARED = SharedSlackApp("A0SHARED001", "E0SHARED001", "https://slack-gov.com/api/")
@@ -65,7 +69,7 @@ async def _until(condition) -> bool:
 async def test_every_envelope_is_acknowledged_and_only_commands_and_clicks_are_decided() -> None:
     client, route = _Client(), _Route()
     socket = SharedSlackSocket(
-        route,
+        cast(SharedSlackInteractivity, route),
         "xapp-shared",
         lambda: SHARED,
         asyncio.get_running_loop(),
@@ -101,7 +105,7 @@ async def test_the_connection_waits_for_the_shared_app_and_uses_its_api_host(mon
         return _Client()
 
     socket = SharedSlackSocket(
-        _Route(),
+        cast(SharedSlackInteractivity, _Route()),
         "xapp-shared",
         lambda: snapshot["app"],
         asyncio.get_running_loop(),

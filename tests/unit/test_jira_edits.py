@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
 from services.integration.jira.edits import (
     EXECUTION_INVALIDATING,
@@ -14,6 +16,7 @@ from services.integration.jira.edits import (
     evaluate_task_edit,
     recheck_issue_before_pr,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
 from tests.support import hermetic_settings
 
 
@@ -195,7 +198,7 @@ async def test_the_postgres_store_audits_a_pause_for_the_process_tenant(monkeypa
 
     monkeypatch.setenv("TENANT", "adp")
 
-    await PostgresEditPauseStore(_Engine()).record(  # pyright: ignore[reportArgumentType]
+    await PostgresEditPauseStore(cast(AsyncEngine, _Engine())).record(
         PauseRecord("exec-1", "AGENTDEV-1", "material", ("summary",), "edited")
     )
 

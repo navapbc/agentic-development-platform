@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from services.repository_intelligence.context_builder import registry as registry_module
+from services.repository_intelligence.context_builder.context_service import (
+    RepositoryIntelligenceService,
+)
 from services.repository_intelligence.context_builder.registry import (
     RepositoryIntelligenceRegistry,
     RepoSpec,
@@ -17,7 +20,7 @@ from services.repository_intelligence.languages import Language
 def _registry(recorder):
     def builder(root, *, commit=None, cbm_binary=None):
         recorder.append((str(root), commit, cbm_binary))
-        return object()
+        return cast(RepositoryIntelligenceService, object())
 
     specs = [
         RepoSpec("service", Path("/repos/service"), "sha-a", "/bin/cbm"),
@@ -60,7 +63,7 @@ def test_registry_rebuilds_service_when_language_changes(monkeypatch):
     def builder(root, *, commit=None, cbm_binary=None):
         instance = object()
         builds.append(instance)
-        return instance
+        return cast(RepositoryIntelligenceService, instance)
 
     registry = RepositoryIntelligenceRegistry(
         [RepoSpec("service", Path("/repos/service"))], builder=builder

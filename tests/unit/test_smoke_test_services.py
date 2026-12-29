@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 import pytest
+from scripts.docker_api import Docker
 from scripts.smoke_test import compose_services_healthy
 
 
@@ -23,8 +26,11 @@ class _Docker:
 
 
 def test_running_services_pass_with_or_without_a_healthcheck():
-    docker = _Docker(
-        ["clickhouse\trunning\tUp 2 hours (healthy)", "otel-collector\trunning\tUp 2 hours"]
+    docker = cast(
+        Docker,
+        _Docker(
+            ["clickhouse\trunning\tUp 2 hours (healthy)", "otel-collector\trunning\tUp 2 hours"]
+        ),
     )
 
     assert (
@@ -33,12 +39,15 @@ def test_running_services_pass_with_or_without_a_healthcheck():
 
 
 def test_each_unhealthy_starting_stopped_or_missing_service_is_named():
-    docker = _Docker(
-        [
-            "clickhouse\trunning\tUp 2 minutes (unhealthy)",
-            "langfuse-web\trunning\tUp 5 seconds (health: starting)",
-            "langfuse-worker\texited\tExited (1) 3 minutes ago",
-        ]
+    docker = cast(
+        Docker,
+        _Docker(
+            [
+                "clickhouse\trunning\tUp 2 minutes (unhealthy)",
+                "langfuse-web\trunning\tUp 5 seconds (health: starting)",
+                "langfuse-worker\texited\tExited (1) 3 minutes ago",
+            ]
+        ),
     )
 
     with pytest.raises(RuntimeError) as raised:

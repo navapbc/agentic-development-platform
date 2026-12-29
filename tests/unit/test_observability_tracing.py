@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from collections.abc import Iterator
 
 import pytest
 from observability import (
@@ -23,7 +23,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 
 @pytest.fixture()
-def exporter() -> InMemorySpanExporter:
+def exporter() -> Iterator[InMemorySpanExporter]:
     reset_for_testing()
     memory = InMemorySpanExporter()
     assert configure_tracing("test-service", exporter=memory) is True
@@ -31,7 +31,7 @@ def exporter() -> InMemorySpanExporter:
     reset_for_testing()
 
 
-def _by_name(exporter: InMemorySpanExporter) -> dict[str, object]:
+def _by_name(exporter: InMemorySpanExporter) -> dict[str, ReadableSpan]:
     force_flush()
     return {span.name: span for span in exporter.get_finished_spans()}
 
@@ -52,13 +52,14 @@ def test_stage_span_carries_the_pinned_attributes(exporter: InMemorySpanExporter
     ):
         pass
 
-    span = _by_name(exporter)["review"]
-    assert span.attributes[attrs.STAGE] == "review"
-    assert span.attributes[attrs.GATE] == "code"
-    assert span.attributes[attrs.EXECUTION_ID] == "exec-1"
-    assert span.attributes[attrs.TASK_ID] == "TASK-1"
-    assert span.attributes[attrs.MODEL_ID] == "claude-x"
-    assert span.attributes[attrs.PROMPT_VERSION] == "v3"
+    attributes = _by_name(exporter)["review"].attributes
+    assert attributes is not None
+    assert attributes[attrs.STAGE] == "review"
+    assert attributes[attrs.GATE] == "code"
+    assert attributes[attrs.EXECUTION_ID] == "exec-1"
+    assert attributes[attrs.TASK_ID] == "TASK-1"
+    assert attributes[attrs.MODEL_ID] == "claude-x"
+    assert attributes[attrs.PROMPT_VERSION] == "v3"
 
 
 def test_bound_identifiers_stamp_every_span(exporter: InMemorySpanExporter) -> None:
@@ -72,8 +73,10 @@ def test_bound_identifiers_stamp_every_span(exporter: InMemorySpanExporter) -> N
 
     spans = _by_name(exporter)
     for name in ("plan", "implement"):
-        assert spans[name].attributes[attrs.EXECUTION_ID] == "exec-9"
-        assert spans[name].attributes[attrs.TASK_ID] == "TASK-9"
+        attributes = spans[name].attributes
+        assert attributes is not None
+        assert attributes[attrs.EXECUTION_ID] == "exec-9"
+        assert attributes[attrs.TASK_ID] == "TASK-9"
 
 
 def test_bound_execution_stamps_the_langfuse_session_join(exporter: InMemorySpanExporter) -> None:
@@ -89,7 +92,7 @@ def test_bound_execution_stamps_the_langfuse_session_join(exporter: InMemorySpan
     ):
         pass
 
-    span = cast(ReadableSpan, _by_name(exporter)["gen"])
+    span = _by_name(exporter)["gen"]
     attributes = span.attributes or {}
     assert attributes[attrs.LANGFUSE_SESSION_ID] == "exec-lf"
     assert attributes[f"{attrs.LANGFUSE_TRACE_METADATA_PREFIX}stage"] == "plan-review"
@@ -206,8 +209,11 @@ def test_spans_form_one_connected_tree(exporter: InMemorySpanExporter) -> None:
     root = spans["plan"]
     child = spans["gate.code"]
     assert child.parent is not None
+    assert root.context is not None
+    assert child.context is not None
     assert child.parent.span_id == root.context.span_id
     assert child.context.trace_id == root.context.trace_id
+    assert child.attributes is not None
     assert child.attributes[attrs.EXECUTION_ID] == "exec-tree"
 
 
@@ -221,12 +227,13 @@ def test_record_generation_sets_genai_attributes(exporter: InMemorySpanExporter)
             output_tokens=34,
         )
 
-    span = _by_name(exporter)["llm.invoke"]
-    assert span.attributes[attrs.GEN_AI_REQUEST_MODEL] == "classification-summary"
-    assert span.attributes[attrs.GEN_AI_RESPONSE_MODEL] == "bedrock/claude-x"
-    assert span.attributes[attrs.GEN_AI_USAGE_INPUT_TOKENS] == 12
-    assert span.attributes[attrs.GEN_AI_USAGE_OUTPUT_TOKENS] == 34
-    assert span.attributes[attrs.MODEL_ID] == "bedrock/claude-x"
+    attributes = _by_name(exporter)["llm.invoke"].attributes
+    assert attributes is not None
+    assert attributes[attrs.GEN_AI_REQUEST_MODEL] == "classification-summary"
+    assert attributes[attrs.GEN_AI_RESPONSE_MODEL] == "bedrock/claude-x"
+    assert attributes[attrs.GEN_AI_USAGE_INPUT_TOKENS] == 12
+    assert attributes[attrs.GEN_AI_USAGE_OUTPUT_TOKENS] == 34
+    assert attributes[attrs.MODEL_ID] == "bedrock/claude-x"
 
 
 def test_stage_span_never_raises_without_tracing() -> None:

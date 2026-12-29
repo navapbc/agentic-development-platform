@@ -22,6 +22,8 @@ def _load(engine: str):
     spec = importlib.util.spec_from_file_location(
         f"example_{engine.replace('-', '_')}", ENGINES / engine / "policy.py"
     )
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
@@ -190,7 +192,7 @@ class _Gateway(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(self.reply)
 
-    def log_message(self, *args) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         return None
 
 

@@ -3,11 +3,12 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from services.coordination.idempotency import InMemorySideEffectLedger
 from services.integration.credentials import load_env_config
-from services.integration.tenant_config import BundleIdentity
+from services.integration.tenant_config import BundleIdentity, TenantConfig
 from services.orchestration import notifications, platform_escalation
 from services.orchestration.escalation_changes import (
     ESCALATION_CONFIG_CHANGED,
@@ -94,11 +95,14 @@ class _Tenant:
     def worker(self) -> EscalationChangeReporter:
         async def notify(change):
             return await notify_escalation_change(
-                change, settings=SimpleNamespace(), config=self.config, ledger=self.ledger
+                change,
+                settings=SimpleNamespace(),
+                config=cast(TenantConfig, self.config),
+                ledger=self.ledger,
             )
 
         return EscalationChangeReporter(
-            config=self.config, activations=self.activations, notify=notify
+            config=cast(TenantConfig, self.config), activations=self.activations, notify=notify
         )
 
 
@@ -172,7 +176,7 @@ async def test_a_failed_report_is_retried_on_the_next_pass(tmp_path, monkeypatch
     tenant = _Tenant(tmp_path, monkeypatch, _escalation("C-OLD"), _escalation("C-NEW"))
     tenant.last_activated(tenant.old, tenant.old_dir)
     failing = EscalationChangeReporter(
-        config=tenant.config, activations=tenant.activations, notify=_raise
+        config=cast(TenantConfig, tenant.config), activations=tenant.activations, notify=_raise
     )
 
     await failing.report_safely()

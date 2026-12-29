@@ -238,7 +238,7 @@ def _select_namespace(peer: dict[str, Any], namespace: str) -> None:
 
 
 def _tenant_namespaces_selector(role: str | None = None) -> dict[str, Any]:
-    expressions = [{"key": TENANT_LABEL, "operator": "Exists"}]
+    expressions: list[dict[str, Any]] = [{"key": TENANT_LABEL, "operator": "Exists"}]
     if role is not None:
         expressions.append({"key": ROLE_LABEL, "operator": "In", "values": [role]})
     return {"matchExpressions": expressions}
@@ -693,7 +693,7 @@ def tenantize(documents: list[dict[str, Any]], tenants: Iterable[Tenant]) -> lis
     deployment = _find(documents, "Deployment", PLATFORM_NAMESPACE, WORKER)
     if deployment is None:
         return documents
-    spec = _pod_spec(deployment)
+    spec = deployment["spec"]["template"]["spec"]
     config = _referenced_config(spec)
     provider = _secret_provider(spec)
     gateway = _find(documents, "Deployment", PLATFORM_NAMESPACE, GATEWAY)
@@ -725,9 +725,9 @@ def tenantize(documents: list[dict[str, Any]], tenants: Iterable[Tenant]) -> lis
     )
     shared = set().union(
         *(
-            _referenced_config(_pod_spec(d))
+            _referenced_config(pod_spec)
             for d in documents
-            if _pod_spec(d) is not None
+            if (pod_spec := _pod_spec(d)) is not None
             and d["metadata"].get("namespace") == PLATFORM_NAMESPACE
             and d["metadata"]["name"] not in (WORKER, GATEWAY, REVIEW_WORKER)
         )

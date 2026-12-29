@@ -77,7 +77,7 @@ def slot_services(deploy: Mapping[str, Any]) -> list[str]:
 
 
 def main(argv: list[str] | None = None, ecs: Any = None, deploy: Mapping | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     parser.add_argument("--region", default="")
     args = parser.parse_args(argv)
 

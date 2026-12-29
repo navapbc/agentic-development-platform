@@ -516,7 +516,7 @@ async def test_classify_runs_the_entrypoint_and_maps_verdicts(tmp_path):
 def _triage(**kw):
     from services.orchestration.gates.gate_engine import FailureTriage
 
-    base = dict(
+    base: dict[str, Any] = dict(
         mode="OBSERVED",
         summary="",
         classifications=[],

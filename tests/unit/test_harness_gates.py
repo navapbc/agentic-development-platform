@@ -1,14 +1,18 @@
 from types import SimpleNamespace
+from typing import cast
 
 from services.repository_intelligence.eval.gold_schema import QueryType
-from services.repository_intelligence.eval.harness import _hard_gates
+from services.repository_intelligence.eval.harness import ProviderResult, _hard_gates
 
 
-def _result(type_scores):
-    return SimpleNamespace(
-        type_scores=type_scores,
-        search_overlap=1.0,
-        reindex_ok=True,
+def _result(type_scores) -> ProviderResult:
+    return cast(
+        ProviderResult,
+        SimpleNamespace(
+            type_scores=type_scores,
+            search_overlap=1.0,
+            reindex_ok=True,
+        ),
     )
 
 

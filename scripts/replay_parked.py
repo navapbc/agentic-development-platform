@@ -1,8 +1,10 @@
 """Replay every parked run on an older build with this image's workflows, moving none of them.
 
-Exits 0 when each one replays and UNREPLAYABLE_EXIT_CODE when some do not, printing one line per
-run as `<workflow id> <pinned build> <first line of the replay error>`. A deploy runs this as a
-one-shot task on the new image before it replaces any worker, so it exits UNREACHABLE_EXIT_CODE
+The runs are read from the platform namespace and from the namespace of each tenant the registry
+has not removed, skipping a tenant namespace the server does not hold yet. Exits 0 when each one
+replays and UNREPLAYABLE_EXIT_CODE when some do not, printing one line per run as
+`<namespace> <workflow id> <pinned build> <first line of the replay error>`. A deploy runs this as
+a one-shot task on the new image before it replaces any worker, so it exits UNREACHABLE_EXIT_CODE
 rather than passing when it cannot reach Temporal or does not know its own build.
 """
 
@@ -15,15 +17,29 @@ from services import temporal_client
 from services.orchestration.worker_versioning import ReplayFailure, unreplayable_parked_runs
 
 from scripts.config import get_settings, to_host_hostport
+from scripts.release_namespaces import missing_tenant_namespace, release_namespaces
 
 UNREPLAYABLE_EXIT_CODE = 3
 UNREACHABLE_EXIT_CODE = 4
 _PREFIX = "[replay-parked]"
 
 
-async def _failures(settings, build: str) -> list[ReplayFailure]:
-    client = await temporal_client.connect(to_host_hostport(settings.temporal_host), settings)
-    return await unreplayable_parked_runs(client, settings, build)
+async def _failures(settings, build: str) -> list[tuple[str, ReplayFailure]]:
+    host = to_host_hostport(settings.temporal_host)
+    namespaces = release_namespaces(settings)
+    print(f"{_PREFIX} checking the namespaces {', '.join(namespaces)}")
+    failures: list[tuple[str, ReplayFailure]] = []
+    for namespace in namespaces:
+        client = await temporal_client.connect(host, settings, namespace=namespace)
+        try:
+            found = await unreplayable_parked_runs(client, settings, build)
+        except Exception as exc:
+            if not missing_tenant_namespace(exc, namespace):
+                raise
+            print(f"{_PREFIX} skipping the namespace {namespace}, which does not exist yet")
+            continue
+        failures.extend((namespace, failure) for failure in found)
+    return failures
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -49,9 +65,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{_PREFIX} every parked run replays on build {build}")
         return 0
     print(f"{_PREFIX} {len(failures)} parked run(s) do not replay on build {build}:")
-    for failure in failures:
+    for namespace, failure in failures:
         error = failure.error.strip().splitlines()[0] if failure.error.strip() else ""
-        print(f"  {failure.workflow_id} {failure.pinned_build} {error}")
+        print(f"  {namespace} {failure.workflow_id} {failure.pinned_build} {error}")
     return UNREPLAYABLE_EXIT_CODE
 
 

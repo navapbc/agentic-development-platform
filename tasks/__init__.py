@@ -1110,18 +1110,48 @@ def _ci_pytest_env() -> dict[str, str]:
     return env
 
 
+ZOEKT_TEST_IMAGE = "agentic-dev-platform-repo-intelligence"
+ZOEKT_TESTS = "tests/unit/test_zoekt_provider.py"
+
+
+def _zoekt_tests(c) -> None:
+    """Run the Zoekt tests in the repository intelligence image against this checkout.
+
+    The image carries the zoekt and zoekt-index builds the platform runs, which no host needs.
+    It installs only the extras that service uses, so the shared conftest files, which import
+    the other services, are not loaded.
+    """
+    if os.environ.get("REQUIRE_ZOEKT", "1") != "1":
+        return
+    if not c.run(f"docker image inspect {ZOEKT_TEST_IMAGE}", hide=True, warn=True).ok:
+        raise Exit(
+            f"The Zoekt tests run in the {ZOEKT_TEST_IMAGE} image, which inv local-up builds. "
+            "Build it, or set REQUIRE_ZOEKT=0 to skip them."
+        )
+    c.run(
+        "docker run --rm --network none -e REQUIRE_ZOEKT=1 -e PYTHONDONTWRITEBYTECODE=1 "
+        f"-v {shlex.quote(str(_REPO_ROOT))}:/app:ro -w /app --entrypoint python "
+        f"{ZOEKT_TEST_IMAGE} -m pytest -q -p no:cacheprovider --noconftest {ZOEKT_TESTS}",
+        pty=True,
+    )
+
+
 @task
 def ci(c):
-    """Run the CI checks: lint, format, the tests, the evaluation gate, and the tenant isolation
-    check. The Postgres integration tests need the local stack running, unless
-    REQUIRE_POSTGRES=0 lets them skip."""
+    """Run the CI checks: lint, format, the type check, the tests, the Zoekt tests in the
+    repository intelligence image, the evaluation gate, and the tenant isolation check. The type
+    check fails on any basedpyright error. The Postgres integration tests need the local stack
+    running, unless REQUIRE_POSTGRES=0 lets them skip, and the Zoekt tests need its repository
+    intelligence image, unless REQUIRE_ZOEKT=0 skips them."""
     c.run(f"{HOST_PYTHON} -m ruff check", pty=True)
     c.run(f"{HOST_PYTHON} -m ruff format --check", pty=True)
+    c.run(f"{HOST_PYTHON} -m basedpyright", pty=True)
     c.run(
         f"{HOST_PYTHON} -m pytest -q tests/unit tests/end_to_end tests/integration",
         pty=True,
         env=_ci_pytest_env(),
     )
+    _zoekt_tests(c)
     c.run(f"{HOST_PYTHON} -m scripts.eval_gate", pty=True)
     c.run(f"{HOST_PYTHON} -m scripts.tenant_isolation_check", pty=True)
 
@@ -1228,16 +1258,22 @@ def workflow_status(c):
         "issue": "Resume the run of this issue parked on the model path, for example ADSER-24.",
         "workflow_id": "Resume the run of this workflow ID parked on the model path.",
         "local": "With --issue or --workflow-id, run on the host instead of the activity worker.",
-        "tenant": _TENANT_HELP,
-        "context": _CONTEXT_HELP,
+        "tenant": f"{_TENANT_HELP} Without --issue or --workflow-id, resume only this tenant's "
+        "runs, or every tenant's runs when omitted.",
+        "context": f"With --issue or --workflow-id, the {_CONTEXT_HELP}",
     }
 )
 def resume_parked(c, issue="", workflow_id="", local=False, tenant="", context=""):
-    """Resume the parked workflows a newer build can retry, or one run parked on the model path."""
+    """Resume the parked workflows a newer build can retry, or one run parked on the model path.
+
+    Without --issue or --workflow-id, the resume runs on the host and reaches each run in its
+    tenant's namespace.
+    """
     if issue and workflow_id:
         raise Exit("pass at most one of --issue or --workflow-id")
     if not (issue or workflow_id):
-        c.run(f"{HOST_PYTHON} -m scripts.resume_parked", pty=True)
+        flag = f" --tenant {shlex.quote(_tenant(tenant))}" if tenant else ""
+        c.run(f"{HOST_PYTHON} -m scripts.resume_parked{flag}", pty=True)
         return
     target = (
         f"--issue {shlex.quote(issue)}" if issue else f"--workflow-id {shlex.quote(workflow_id)}"

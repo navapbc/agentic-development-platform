@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import cast
 
 import pytest
 from scripts.config import get_settings
@@ -19,6 +20,7 @@ from services.orchestration.suspension import (
     SuspendReason,
 )
 from services.orchestration.worker_versioning import RepinOutcome, RepinStatus
+from temporalio.client import Client
 
 BUILD = "0.3.0.20261201000000"
 OLD = "0.3.0.20261130000000"
@@ -212,6 +214,77 @@ async def test_a_moved_code_defect_park_resumes() -> None:
     assert client.updates == []
 
 
+def _code_defect_park(name: str) -> ParkedRun:
+    return _run(
+        name,
+        stage="push_branch",
+        reason=SuspendReason.AWAITING_FIX.value,
+        resume_on=ResumeOn.NEWER_BUILD.value,
+    )
+
+
+async def test_a_code_defect_park_a_deploy_moved_first_resumes_once() -> None:
+    runs = [_code_defect_park("ADSER-39")]
+    client, slack, ledger = _Client(runs), _Slack(), InMemorySideEffectLedger()
+    current = {"draft-pr-ADSER-39": RepinOutcome(RepinStatus.CURRENT, BUILD)}
+
+    await _sweep(client, _Store(runs), slack, ledger, current)
+    await _sweep(client, _Store(runs), slack, ledger, current)
+
+    assert client.signals == [("draft-pr-ADSER-39", RESUME_SIGNAL, (ResumeOn.NEWER_BUILD.value,))]
+
+
+async def test_a_code_defect_park_that_stays_on_its_build_does_not_resume() -> None:
+    runs = [_code_defect_park("ADSER-39")]
+    client = _Client(runs)
+
+    await _sweep(
+        client,
+        _Store(runs),
+        _Slack(),
+        InMemorySideEffectLedger(),
+        {"draft-pr-ADSER-39": RepinOutcome(RepinStatus.BUSY, OLD)},
+    )
+
+    assert client.signals == []
+
+
+async def test_a_code_defect_park_resumes_once_while_its_reply_is_retried() -> None:
+    runs = [_code_defect_park("ADSER-39")]
+    client = _Client(runs)
+    missed = 3
+
+    async def reply(post, text, blocks):
+        nonlocal missed
+        missed -= 1
+        return missed < 0
+
+    async def summarize(subject, body):
+        return None
+
+    async def sleep(seconds: float) -> None:
+        return None
+
+    async def repin(client_, settings, workflow_id):
+        return RepinOutcome(RepinStatus.CURRENT, BUILD)
+
+    await sweep_release(
+        client,
+        _settings(),
+        store=_Store(runs),
+        ledger=InMemorySideEffectLedger(),
+        reply=reply,
+        summarize=summarize,
+        repin=repin,
+        floor=FLOOR,
+        retry_poll_seconds=0.0,
+        sleep=sleep,
+    )
+
+    assert missed < 0
+    assert client.signals == [("draft-pr-ADSER-39", RESUME_SIGNAL, (ResumeOn.NEWER_BUILD.value,))]
+
+
 async def test_a_run_that_cannot_replay_stays_and_is_offered_redo_and_reject() -> None:
     runs = [_run("ADSER-40", stage="policy")]
     client, slack = _Client(runs), _Slack()
@@ -308,7 +381,11 @@ def test_the_drain_slot_starts_no_sweep(monkeypatch) -> None:
     monkeypatch.setenv(SLOT_ENV, DRAIN_SLOT)
     monkeypatch.setattr(worker, "_start_release_sweep", lambda client, settings: started.append(1))
 
-    asyncio.run(worker._start_current_slot_services(None, _settings(), worker.WORKER_ROLE_ACTIVITY))
+    asyncio.run(
+        worker._start_current_slot_services(
+            cast(Client, None), _settings(), worker.WORKER_ROLE_ACTIVITY
+        )
+    )
 
     assert started == []
 

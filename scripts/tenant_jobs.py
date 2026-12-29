@@ -35,7 +35,7 @@ async def _run(*, pause: bool, actor: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     from scripts.operator_identity import local_operator
 
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--pause", action="store_true", help="Park all of the tenant's jobs.")
     action.add_argument("--resume", action="store_true", help="Resume the tenant's jobs.")

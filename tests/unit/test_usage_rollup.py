@@ -152,8 +152,12 @@ def test_langfuse_session_url_carried_and_serialized():
     rollup = build_rollup(_rows(), caps=BudgetCaps(), langfuse_session_url=url)
     payload = rollup_to_dict(rollup)
     assert payload["langfuse_session_url"] == url
-    assert payload["budget"]["counted_cost_usd"] == 2.10
-    assert {"stage", "cost_usd", "total_tokens"} <= set(payload["by_stage"][0])
+    budget = payload["budget"]
+    by_stage = payload["by_stage"]
+    assert isinstance(budget, dict)
+    assert isinstance(by_stage, list)
+    assert budget["counted_cost_usd"] == 2.10
+    assert {"stage", "cost_usd", "total_tokens"} <= set(by_stage[0])
 
 
 def test_langfuse_session_url_empty_when_incomplete():

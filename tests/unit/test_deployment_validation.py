@@ -487,7 +487,7 @@ async def test_the_model_path_passes_when_the_call_answers(monkeypatch) -> None:
 class _Temporal:
     namespace = "default"
 
-    def __init__(self, pollers: dict[tuple[str, int], int]) -> None:
+    def __init__(self, pollers: dict[tuple[str, int] | tuple[str, str, int], int]) -> None:
         self._pollers = pollers
         self.workflow_service = self
 

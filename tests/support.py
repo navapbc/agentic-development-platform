@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 import pytest
-from scripts.config import Settings
+from scripts.config import Settings, settings_from
 from services.review.evidence import EvidenceRecord
 
 SHARED_APP_ID = "A0SHARED001"
@@ -24,7 +24,7 @@ TLS_SIDECAR_IMAGE = f"registry.example/tls-sidecar@sha256:{'e' * 64}"
 
 def hermetic_settings(**overrides: object) -> Settings:
     overrides.setdefault("sandbox_tls_sidecar_image", TLS_SIDECAR_IMAGE)
-    return Settings(_env_file=None, **overrides)  # pyright: ignore[reportCallIssue]
+    return settings_from(None, **overrides)
 
 
 def capture_evidence(monkeypatch: pytest.MonkeyPatch) -> list[EvidenceRecord]:

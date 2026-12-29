@@ -13,6 +13,7 @@ from services.orchestration.suspension_store import SuspensionRecord, Suspension
 class ResumePlan:
     workflow_id: str
     trigger: ResumeOn
+    tenant: str = ""
 
 
 def plan_build_resumes(
@@ -23,18 +24,28 @@ def plan_build_resumes(
         if record.resume_on != ResumeOn.NEWER_BUILD.value:
             continue
         if is_newer_build(current_build_id, record.parked_build_id):
-            plans.append(ResumePlan(workflow_id=record.workflow_id, trigger=ResumeOn.NEWER_BUILD))
+            plans.append(
+                ResumePlan(
+                    workflow_id=record.workflow_id,
+                    trigger=ResumeOn.NEWER_BUILD,
+                    tenant=record.tenant,
+                )
+            )
     return plans
 
 
 async def reconcile(
     store: SuspensionStore,
-    send_resume: Callable[[str, ResumeOn], Awaitable[None]],
+    send_resume: Callable[[ResumePlan], Awaitable[None]],
     *,
     current_build_id: str,
+    tenant: str = "",
 ) -> list[ResumePlan]:
+    """Resume each parked run a newer build can retry, only the runs of ``tenant`` when given."""
     records = await store.list_open()
+    if tenant:
+        records = [record for record in records if record.tenant == tenant]
     plans = plan_build_resumes(records, current_build_id=current_build_id)
     for plan in plans:
-        await send_resume(plan.workflow_id, plan.trigger)
+        await send_resume(plan)
     return plans

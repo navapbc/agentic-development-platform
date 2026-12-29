@@ -94,7 +94,7 @@ def _expected(values: list[str]) -> dict[str, int]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").partition("\n")[0])
     sub = parser.add_subparsers(dest="mode", required=True)
     for mode in ("init", "write", "verify"):
         sub.add_parser(mode).add_argument("--root", required=True, type=Path)

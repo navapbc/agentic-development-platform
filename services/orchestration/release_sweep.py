@@ -2,8 +2,9 @@
 
 A tenant's activity worker on the current build sweeps once after its build becomes current. Each
 parked run moves when the build replays its history, its post refreshes so it can offer Redo, and
-its park post's thread gets one reply naming the build. A code defect park that moves resumes. A
-run parked on this build is skipped, so a restarted worker of the same build sends nothing. Each
+its park post's thread gets one reply naming the build. A code defect park on an older build that
+runs on this one resumes once, whether the sweep moved it or a deploy moved it first. A run parked
+on this build is skipped, so a restarted worker of the same build sends nothing. Each
 reply and the administrator summary are one ledger row each, so a second pod sends neither again.
 
 The worker also refreshes the posts of gate parks once per config bundle activation and once per
@@ -14,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -32,6 +34,7 @@ from services.orchestration.suspension import (
     SUSPENSION_STATE_QUERY,
     ResumeOn,
     SuspendReason,
+    is_newer_build,
 )
 from services.orchestration.worker_versioning import RepinOutcome, RepinStatus
 
@@ -39,6 +42,7 @@ log = logging.getLogger("release-sweep")
 
 REPLY_OPERATION = "release_sweep_reply"
 REFRESH_OPERATION = "release_sweep_refresh"
+RESUME_OPERATION = "release_sweep_resume"
 BUNDLE_REFRESH_OPERATION = "config_sweep_refresh"
 IMAGE_REFRESH_OPERATION = "image_sweep_refresh"
 SUMMARY_OPERATION = "release_sweep_summary"
@@ -50,6 +54,7 @@ _GATE_STAGES = frozenset({PLAN, REVIEW, POLICY, COMMIT})
 _STAYS = frozenset(
     {RepinStatus.BUSY, RepinStatus.CANNOT_REPLAY, RepinStatus.NOT_DEPLOYMENT_CURRENT}
 )
+_ON_THIS_BUILD = frozenset({RepinStatus.MOVED, RepinStatus.CURRENT})
 
 
 @dataclass(frozen=True)
@@ -188,8 +193,7 @@ async def await_posting_service(
     if ready is None:
         from services.integration.slack.poster_client import posting_ready
 
-        def ready(current: Any) -> bool:
-            return posting_ready(current, timeout=poll_seconds)
+        ready = functools.partial(posting_ready, timeout=poll_seconds)
 
     deadline = time.monotonic() + wait.total_seconds()
     while not await asyncio.to_thread(ready, settings):
@@ -267,15 +271,11 @@ async def sweep_release(
         if not entry.stays:
             await _follow_once(
                 ledger,
-                SideEffectRef(
-                    task_id=run.task_id,
-                    execution_id=run.execution_id,
-                    operation=REFRESH_OPERATION,
-                    target=f"{tenant}:{run.workflow_id}:{build}",
-                ),
-                lambda r=run, o=outcome: _follow(client, r, o),
+                _sweep_ref(REFRESH_OPERATION, tenant, build, run),
+                lambda r=run: _refresh(client, r),
                 run,
             )
+        await _resume_once(client, ledger, tenant, build, entry)
         if live is not None:
             again = await _live_state(client, run.workflow_id)
             if again is not None and str(again.get("park_key") or "") != run.park_key:
@@ -301,7 +301,8 @@ async def sweep_release(
         for entry in unposted:
             if not entry.stays:
                 with contextlib.suppress(Exception):
-                    await _follow(client, entry.run, entry.outcome)
+                    await _refresh(client, entry.run)
+            await _resume_once(client, ledger, tenant, build, entry)
             if not await _replied(
                 ledger, tenant, build, entry, store, reply, resolved_floor, buttons
             ):
@@ -535,19 +536,57 @@ async def watch_image_tags(
         await asyncio.sleep(interval)
 
 
-async def _follow(client: Any, run: ParkedRun, outcome: RepinOutcome) -> dict[str, Any]:
-    handle = client.get_workflow_handle(run.workflow_id)
+def _sweep_ref(operation: str, tenant: str, build: str, run: ParkedRun) -> SideEffectRef:
+    return SideEffectRef(
+        task_id=run.task_id,
+        execution_id=run.execution_id,
+        operation=operation,
+        target=f"{tenant}:{run.workflow_id}:{build}",
+    )
+
+
+async def _refresh(client: Any, run: ParkedRun) -> dict[str, Any]:
     if run.gate_park and run.park_key:
-        await handle.execute_update(
+        await client.get_workflow_handle(run.workflow_id).execute_update(
             REFRESH_PARK_BUTTONS_UPDATE, args=[run.park_key], rpc_timeout=_RPC_TIMEOUT
         )
-    if (
-        outcome.moved
+    return {"followed": True}
+
+
+def _resumes(entry: SweptRun, build: str) -> bool:
+    """Whether a code defect park from an older build now runs on this build.
+
+    The run is on this build when the sweep moved it or a deploy moved it before the sweep.
+    """
+    run = entry.run
+    return (
+        entry.outcome.status in _ON_THIS_BUILD
         and run.reason == SuspendReason.AWAITING_FIX.value
         and run.resume_on == ResumeOn.NEWER_BUILD.value
-    ):
-        await handle.signal(RESUME_SIGNAL, ResumeOn.NEWER_BUILD.value)
-    return {"followed": True}
+        and is_newer_build(build, run.parked_build_id)
+    )
+
+
+async def _resume(client: Any, run: ParkedRun) -> dict[str, Any]:
+    await client.get_workflow_handle(run.workflow_id).signal(
+        RESUME_SIGNAL, ResumeOn.NEWER_BUILD.value
+    )
+    return {"resumed": True}
+
+
+async def _resume_once(client: Any, ledger: Any, tenant: str, build: str, entry: SweptRun) -> None:
+    """Resume a code defect park once per build.
+
+    A park that waits for a newer build accepts any resume, so a second signal would wake a run
+    that parked again on this build.
+    """
+    if _resumes(entry, build):
+        await _follow_once(
+            ledger,
+            _sweep_ref(RESUME_OPERATION, tenant, build, entry.run),
+            lambda r=entry.run: _resume(client, r),
+            entry.run,
+        )
 
 
 async def _reply_once(

@@ -292,7 +292,9 @@ async def test_only_a_dependency_the_change_added_or_upgraded_sets_the_verdict(t
 
 
 def test_a_go_module_the_merge_base_held_matches_with_or_without_its_v_prefix():
-    baseline = {"go.mod": packages_in("go.mod", "require github.com/a/b v1.2.3\n")}
+    go_mod = packages_in("go.mod", "require github.com/a/b v1.2.3\n")
+    assert go_mod is not None
+    baseline = {"go.mod": go_mod}
     findings = [
         _dependency("go.mod:github.com/a/b@1.2.3"),
         _dependency("go.mod:github.com/a/b@v1.2.3"),

@@ -1444,7 +1444,7 @@ RUNS: list[tuple[str, dict[str, str]]] = []
 
 
 class _RecordingContext(Context):
-    def run(self, command: str, **kwargs: Any) -> None:  # pyright: ignore[reportIncompatibleMethodOverride]
+    def run(self, command: str, **kwargs: Any) -> None:
         RUNS.append((command, dict(kwargs.get("env") or {})))
 
 
@@ -1482,7 +1482,7 @@ def test_the_poster_tls_report_reads_ready_and_the_days_left_over_the_trusted_ca
             self.send_header("Content-Length", "0")
             self.end_headers()
 
-        def log_message(self, *args: object) -> None:
+        def log_message(self, format: str, *args: object) -> None:
             return
 
     ca_key, ca = new_ca()

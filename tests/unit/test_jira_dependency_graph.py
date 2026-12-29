@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from services.integration.jira.adapter import JiraAdapter
+from typing import cast
+
+from services.integration.jira.adapter import JiraAdapter, VendorJiraClient
 from services.integration.tickets import DependencyBackend
 
 
@@ -27,7 +29,10 @@ class _FakeClient:
 
 def _adapter(client: _FakeClient, link_type: str = "Blocks") -> JiraAdapter:
     return JiraAdapter(
-        source="datacenter", client=client, project="P", dependency_link_type=link_type
+        source="datacenter",
+        client=cast(VendorJiraClient, client),
+        project="P",
+        dependency_link_type=link_type,
     )
 
 

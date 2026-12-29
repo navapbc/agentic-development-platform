@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from scripts.config import Settings, get_settings
 
@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from services.integration.jira.render import Block
 
 
-class _VendorJiraClient(Protocol):
+class VendorJiraClient(Protocol):
     def get_issue(self, remote_id: str, /) -> dict[str, Any]: ...
 
     def add_comment(self, remote_id: str, body: str, /) -> dict[str, Any]: ...
@@ -43,10 +43,18 @@ class _VendorJiraClient(Protocol):
     def get_issue_links(self, remote_id: str, /) -> list[dict[str, Any]]: ...
 
 
+class _CloudCommentClient(Protocol):
+    def get_comments(self, remote_id: str, /) -> list[dict[str, Any]]: ...
+
+
+class _DataCenterCommentClient(Protocol):
+    def get_comment_map(self, project_key: str, /) -> dict[str, Any]: ...
+
+
 @dataclass(frozen=True)
 class JiraAdapter:
     source: str
-    client: _VendorJiraClient
+    client: VendorJiraClient
     project: str = ""
     dependency_link_type: str = ""
 
@@ -96,9 +104,10 @@ class JiraAdapter:
 
     def list_comment_bodies(self, issue_key: str) -> tuple[str, ...]:
         if self.source == CLOUD:
-            raw = self.client.get_comments(issue_key)
+            raw = cast(_CloudCommentClient, self.client).get_comments(issue_key)
         else:
-            entry = self.client.get_comment_map(self.project).get(issue_key) or {}
+            client = cast(_DataCenterCommentClient, self.client)
+            entry = client.get_comment_map(self.project).get(issue_key) or {}
             raw = entry.get("comments") or []
         return tuple(_normalize_rich_text(item.get("body")) for item in raw)
 
@@ -138,7 +147,7 @@ class JiraAdapter:
         return tuple(sorted(keys))
 
 
-def _build_datacenter_client(cred: JiraProjectCredential) -> _VendorJiraClient:
+def _build_datacenter_client(cred: JiraProjectCredential) -> VendorJiraClient:
     from rebar.reconciler.adapters.jira_datacenter.settings import JiraDataCenterSettings
     from rebar.reconciler.adapters.jira_datacenter.transport import (
         JiraDataCenterTransport,
@@ -156,7 +165,7 @@ def _build_datacenter_client(cred: JiraProjectCredential) -> _VendorJiraClient:
     return JiraDataCenterTransport(client=client, project=cred.project)
 
 
-def _build_cloud_client(cred: JiraProjectCredential) -> _VendorJiraClient:
+def _build_cloud_client(cred: JiraProjectCredential) -> VendorJiraClient:
     from services.integration.jira.cloud_client import JiraCloudClient
 
     return JiraCloudClient(cred.url, cred.email, cred.token, project=cred.project)

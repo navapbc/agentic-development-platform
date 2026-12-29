@@ -245,8 +245,10 @@ class Docker:
         for event in reversed(events):
             digest = (event.get("aux") or {}).get("Digest") or ""
             match = _PUSHED_DIGEST.search(str(event.get("status") or ""))
-            if digest or match:
-                return str(digest or match.group(1))
+            if digest:
+                return str(digest)
+            if match:
+                return match.group(1)
         return ""
 
     def save(self, image: str, path: Path, platform: str = "") -> None:

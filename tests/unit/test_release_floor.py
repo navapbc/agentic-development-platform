@@ -50,7 +50,9 @@ def test_the_highest_entry_is_the_floor_and_names_its_reason() -> None:
     floor = _floor(_entry("0.3.0.20261130160000"), _entry("0.3.0.20261201090000", reason="later"))
 
     assert floor.minimum_build == "0.3.0.20261201090000"
-    assert floor.entry_below("0.3.0.20261201000000").reason == "later"
+    entry = floor.entry_below("0.3.0.20261201000000")
+    assert entry is not None
+    assert entry.reason == "later"
 
 
 @pytest.mark.parametrize("missing", ["minimum_build", "reason", "advisory"])

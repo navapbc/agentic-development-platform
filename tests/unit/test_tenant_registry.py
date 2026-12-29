@@ -361,7 +361,9 @@ def test_recorded_resources_merge_under_the_holder_lease(store: RegistryStore) -
     )
 
     assert stored.record.resources == {"database_role": {"role": "tenant_gamma"}}
-    assert store.read("gamma").record.resources == {"database_role": {"role": "tenant_gamma"}}
+    gamma = store.read("gamma")
+    assert gamma is not None
+    assert gamma.record.resources == {"database_role": {"role": "tenant_gamma"}}
 
 
 def test_a_resource_is_not_recorded_while_another_holder_leases_the_record(
@@ -374,16 +376,22 @@ def test_a_resource_is_not_recorded_while_another_holder_leases_the_record(
             "gamma", {"kms_key": {"arn": "key/1"}}, holder="tenant-gamma-onboard"
         )
 
-    assert store.read("gamma").record.resources == {}
+    gamma = store.read("gamma")
+    assert gamma is not None
+    assert gamma.record.resources == {}
 
 
 def test_purge_is_refused_until_the_removal_completes(store: RegistryStore) -> None:
     store.create(_record("beta"), PLATFORM, holder="remove")
     store.set_state("beta", holder="remove", desired=State.REMOVED, observed=State.REMOVING)
 
+    removing = store.read("beta")
+    assert removing is not None
     with pytest.raises(PurgeRefusedError):
-        require_removed(store.read("beta").record)
+        require_removed(removing.record)
 
     store.set_state("beta", holder="remove", observed=State.REMOVED, release=True)
-    require_removed(store.read("beta").record)
-    assert store.read("beta").record.lease is None
+    removed = store.read("beta")
+    assert removed is not None
+    require_removed(removed.record)
+    assert removed.record.lease is None

@@ -682,7 +682,7 @@ async def test_a_pinned_limit_that_is_not_a_number_is_refused(litellm):
     ],
 )
 async def test_a_run_budget_is_read_only_by_the_workflow_worker_for_the_runs_tenant(
-    litellm, token, tenant, error
+    litellm, token: str, tenant, error
 ):
     caller = {"management": _admin_token(), "workflow": _workflow_token()}.get(token, token)
 

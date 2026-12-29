@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import cast
+
 from services.orchestration.suspension import (
     ResumeOn,
     SuspendReason,
@@ -11,6 +13,7 @@ from services.orchestration.suspension import (
     select_resumable,
     should_resume,
 )
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 
 def test_default_resume_on_maps_every_reason():
@@ -98,9 +101,52 @@ async def test_a_park_is_recorded_for_its_own_tenant_or_the_one_the_process_serv
             return _Connection()
 
     monkeypatch.setenv("TENANT", "adp")
-    store = PostgresSuspensionStore(_Engine())  # pyright: ignore[reportArgumentType]
+    store = PostgresSuspensionStore(cast(AsyncEngine, _Engine()))
 
     await store.record(SuspensionRecord("wf-1", "awaiting_review", "human_approval"))
     await store.record(SuspensionRecord("wf-2", "tenant_disabled", "tenant_enabled", tenant="beta"))
 
     assert [params["tenant"] for params in statements] == ["adp", "beta"]
+
+
+async def test_open_parks_are_listed_with_their_tenant():
+    from types import SimpleNamespace
+
+    from services.orchestration.suspension_store import PostgresSuspensionStore, SuspensionRecord
+
+    selected: list = []
+    row = SimpleNamespace(
+        workflow_id="wf-1",
+        reason="awaiting_fix",
+        resume_on="newer_build",
+        parked_build_id="1.4.1",
+        stage="",
+        detail=None,
+        tenant="beta",
+    )
+
+    class _Result:
+        def all(self):
+            return [row]
+
+    class _Connection:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def execute(self, statement):
+            selected.extend(column.name for column in statement.selected_columns)
+            return _Result()
+
+    class _Engine:
+        def begin(self):
+            return _Connection()
+
+    store = PostgresSuspensionStore(cast(AsyncEngine, _Engine()))
+
+    assert await store.list_open() == [
+        SuspensionRecord("wf-1", "awaiting_fix", "newer_build", "1.4.1", tenant="beta")
+    ]
+    assert "tenant" in selected

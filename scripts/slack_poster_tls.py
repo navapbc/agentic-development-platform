@@ -172,13 +172,13 @@ def _current_leaf(
         key = (directory / key_file).read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
-    leaf = x509.load_pem_x509_certificate(text.encode())
-    usages = leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    certificate = x509.load_pem_x509_certificate(text.encode())
+    usages = certificate.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     if (
-        leaf.issuer != ca.subject
-        or sorted(_names(leaf)) != sorted(names)
+        certificate.issuer != ca.subject
+        or sorted(_names(certificate)) != sorted(names)
         or list(usages) != _usages(client_auth)
-        or leaf.not_valid_after_utc - now <= RENEW_BEFORE
+        or certificate.not_valid_after_utc - now <= RENEW_BEFORE
     ):
         return None
     return Material(ca.public_bytes(serialization.Encoding.PEM).decode(), text, key)

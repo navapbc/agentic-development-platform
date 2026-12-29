@@ -254,19 +254,19 @@ def test_remote_driver_excludes_reasoning_and_prompt_extensions(remote_conversat
 @pytest.mark.parametrize("earlier_response", [None, "Work in progress"])
 def test_remote_driver_recovers_finish_action_message(remote_conversation, earlier_response):
     from openhands.sdk.event import ActionEvent, AgentErrorEvent
+    from openhands.sdk.event.types import SourceType
     from openhands.sdk.llm import MessageToolCall, TextContent
     from openhands.sdk.tool.builtins import FinishAction, ThinkAction
 
     events, observed, run = remote_conversation
     if earlier_response is not None:
         events.append(_message("agent", "assistant", earlier_response))
-    for index, (source, action) in enumerate(
-        [
-            ("agent", ThinkAction(thought="Ordinary tool content")),
-            ("agent", FinishAction(message="Completed the requested changes.")),
-            ("user", FinishAction(message="User supplied content")),
-        ]
-    ):
+    actions: list[tuple[SourceType, ThinkAction | FinishAction]] = [
+        ("agent", ThinkAction(thought="Ordinary tool content")),
+        ("agent", FinishAction(message="Completed the requested changes.")),
+        ("user", FinishAction(message="User supplied content")),
+    ]
+    for index, (source, action) in enumerate(actions):
         events.append(
             ActionEvent(
                 source=source,

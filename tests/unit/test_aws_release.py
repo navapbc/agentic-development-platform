@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -156,7 +155,7 @@ def _bootstrap(monkeypatch, outputs: dict[str, Any], returncode: int = 0):
     def run(argv, **_):
         assert argv[-2:] == ["output", "-json"]
         wrapped = {name: {"type": "string", "value": value} for name, value in outputs.items()}
-        return SimpleNamespace(returncode=returncode, stdout=json.dumps(wrapped), stderr="no state")
+        return subprocess.CompletedProcess(argv, returncode, json.dumps(wrapped), "no state")
 
     return invoked, run
 

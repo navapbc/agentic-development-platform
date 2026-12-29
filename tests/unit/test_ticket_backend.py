@@ -1,5 +1,5 @@
 import pytest
-from scripts.config import Settings
+from scripts.config import Settings, settings_from
 from services.integration.credentials import ConfigError, EnvSecretResolver
 from services.integration.jira import CLOUD, JiraAdapter
 from services.integration.jira.credentials import (
@@ -39,7 +39,7 @@ def _routing_resolver() -> JiraCredentialResolver:
 
 
 def test_default_settings_resolve_jira() -> None:
-    assert resolve_ticket_backend_name(Settings(_env_file=None)) == JIRA
+    assert resolve_ticket_backend_name(settings_from(None)) == JIRA
 
 
 def test_unset_backend_resolves_jira() -> None:
@@ -57,16 +57,14 @@ def test_unknown_backend_fails_closed() -> None:
 
 
 def test_factory_returns_jira_backend_by_default() -> None:
-    backend = build_ticket_backend(
-        Settings(_env_file=None), project="AGENTDEV", resolver=_resolver()
-    )
+    backend = build_ticket_backend(settings_from(None), project="AGENTDEV", resolver=_resolver())
     assert isinstance(backend, JiraAdapter)
     assert backend.source == CLOUD
 
 
 def test_factory_for_issue_routes_by_project() -> None:
     backend = build_ticket_backend_for_issue(
-        "AAA-1", Settings(_env_file=None), resolver=_routing_resolver()
+        "AAA-1", settings_from(None), resolver=_routing_resolver()
     )
     assert isinstance(backend, JiraAdapter)
     assert backend.project == "AAA"
@@ -74,8 +72,9 @@ def test_factory_for_issue_routes_by_project() -> None:
 
 def test_jira_adapter_conforms_to_the_ticket_backend_protocol() -> None:
     backend = build_ticket_backend(
-        Settings(_env_file=None), project="AGENTDEV", resolver=_resolver("cloud")
+        settings_from(None), project="AGENTDEV", resolver=_resolver("cloud")
     )
+    assert isinstance(backend, JiraAdapter)
     assert backend.source == CLOUD
     assert isinstance(backend, TicketBackend)
     for method in (

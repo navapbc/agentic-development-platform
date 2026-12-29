@@ -126,6 +126,8 @@ def _slack_error(code: str, status: int = 200, headers: dict[str, str] | None = 
 
 
 class _Slack:
+    views_open: Callable[..., Any]
+
     def __init__(self) -> None:
         self.posts: list[dict[str, Any]] = []
         self.group_reads: list[dict[str, Any]] = []
@@ -422,8 +424,10 @@ def test_a_tenant_whose_channel_is_the_admin_channel_is_refused():
 
 
 def test_an_admin_post_update_after_a_posting_service_restart_is_served_with_its_token():
+    owner: str | None = None
     for before in _admin_poster():
         owner = before.post(body={"text": TEXT, "audience": "admin"}).json()["owner_token"]
+    assert owner is not None
     for after in _admin_poster():
         update = _update(
             after,

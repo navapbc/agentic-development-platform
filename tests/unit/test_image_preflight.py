@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import cast
 
 import httpx
 import pytest
@@ -18,7 +19,7 @@ from openhands.runtime.sandbox_contract import (
     WRITABLE_PATHS,
 )
 from scripts import image_preflight
-from scripts.docker_api import Completed, DockerError
+from scripts.docker_api import Completed, Docker, DockerError
 from scripts.image_preflight import CONTRACT_FAILED, UNAVAILABLE, PreflightUnavailableError
 from tests.support import TLS_SIDECAR_IMAGE
 
@@ -70,7 +71,7 @@ class FakeDocker:
             raise DockerError("the docker daemon did not answer") from httpx.ReadTimeout("slow")
         if not self.local:
             return None
-        config = {"User": "root" if self.user == "0" else self.user}
+        config: dict[str, object] = {"User": "root" if self.user == "0" else self.user}
         config["Entrypoint"] = self.entrypoint
         return {"Config": config}
 
@@ -120,7 +121,11 @@ class FakeDocker:
 def _check(docker: FakeDocker) -> list[str]:
     ticks = iter(range(1000))
     return image_preflight.preflight(
-        IMAGE, docker=docker, health_timeout=4, sleep=lambda _: None, clock=lambda: next(ticks)
+        IMAGE,
+        docker=cast(Docker, docker),
+        health_timeout=4,
+        sleep=lambda _: None,
+        clock=lambda: next(ticks),
     )
 
 

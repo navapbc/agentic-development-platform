@@ -51,6 +51,9 @@ class _FakeStore:
         self.claims_cleared = True
         return 2
 
+    async def mark_execution_cancelled(self, execution_id: str) -> int:
+        return 1
+
 
 def _active(*running: str):
     async def _check(workflow_id: str) -> WorkflowLiveness:

@@ -218,7 +218,10 @@ def _auth_test(token: str, base_url: str) -> dict[str, Any]:
     from services.integration.slack.client import tenant_web_client
 
     client = tenant_web_client(token, base_url, timeout=SLACK_TIMEOUT_SECONDS, retry_handlers=[])
-    return dict(client.auth_test().data)
+    data = client.auth_test().data
+    if not isinstance(data, dict):
+        raise TypeError("Slack answered auth.test with a body that is not JSON")
+    return dict(data)
 
 
 def _slack_error(exc: BaseException) -> str:

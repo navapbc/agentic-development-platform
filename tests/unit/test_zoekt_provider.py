@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -22,7 +23,8 @@ _PROJECT = "agentic-demo-service"
 
 _zoekt_available = shutil.which("zoekt") is not None and shutil.which("zoekt-index") is not None
 requires_zoekt = pytest.mark.skipif(
-    not _zoekt_available, reason="zoekt and zoekt-index must be on PATH"
+    not _zoekt_available and os.environ.get("REQUIRE_ZOEKT") != "1",
+    reason="zoekt and zoekt-index must be on PATH",
 )
 
 

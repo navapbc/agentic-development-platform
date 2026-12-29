@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import TypeVar
+from typing import Protocol, TypeVar
 
 from services.repository_intelligence.indexing.scip_builder import scip_indexer_for
 from services.repository_intelligence.languages import Language, primary_language
@@ -45,8 +45,13 @@ from services.repository_intelligence.providers.zoekt.zoekt_provider import Zoek
 _T = TypeVar("_T")
 
 
-def _authoritative[T](items: list[T]) -> list[T]:
-    return [item for item in items if item.provenance.authoritative]  # type: ignore[attr-defined]
+class _Attributed(Protocol):
+    @property
+    def provenance(self) -> Provenance: ...
+
+
+def _authoritative[T: _Attributed](items: list[T]) -> list[T]:
+    return [item for item in items if item.provenance.authoritative]
 
 
 def _sorted_references(refs: list[Reference]) -> list[Reference]:
@@ -134,38 +139,45 @@ class RouterProvider:
         except Exception:  # noqa: BLE001
             return default
 
-    def _scip_call(self, fn: Callable[[], _T], default: _T) -> _T:
-        if self._scip is None:
+    def _scip_call(self, fn: Callable[[ScipProvider], _T], default: _T) -> _T:
+        scip = self._scip
+        if scip is None:
             return default
-        return self._safe(fn, default)
+        return self._safe(lambda: fn(scip), default)
 
-    def _lsp_call(self, fn: Callable[[], _T], default: _T) -> _T:
-        if self._lsp is None:
+    def _lsp_call(self, fn: Callable[[LspProvider], _T], default: _T) -> _T:
+        lsp = self._lsp
+        if lsp is None:
             return default
-        return self._safe(fn, default)
+        return self._safe(lambda: fn(lsp), default)
 
-    def _cbm_ready(self) -> bool:
-        if self._cbm is None:
-            return False
+    def _cbm_call(self, fn: Callable[[CBMProvider], _T], default: _T) -> _T:
+        """Call the codebase-memory provider, or return ``default`` when it is absent or down."""
+        cbm = self._cbm
+        if cbm is None:
+            return default
         if self._cbm_available is None:
-            self._cbm_available = self._safe(self._cbm.is_available, False)
-        return self._cbm_available
+            self._cbm_available = self._safe(cbm.is_available, False)
+        if not self._cbm_available:
+            return default
+        return self._safe(lambda: fn(cbm), default)
 
     def repo_search_code(self, repo: RepoRef, query: str, *, limit: int = 50) -> list[SearchHit]:
-        if self._zoekt is not None:
-            hits = self._safe(lambda: self._zoekt.repo_search_code(repo, query, limit=limit), None)
+        zoekt = self._zoekt
+        if zoekt is not None:
+            hits = self._safe(lambda: zoekt.repo_search_code(repo, query, limit=limit), None)
             if hits is not None:
                 return hits
-        return self._scip_call(lambda: self._scip.repo_search_code(repo, query, limit=limit), [])
+        return self._scip_call(lambda scip: scip.repo_search_code(repo, query, limit=limit), [])
 
     def repo_find_symbol(self, repo: RepoRef, name: str, *, limit: int = 50) -> list[Symbol]:
         primary = _authoritative(
-            self._scip_call(lambda: self._scip.repo_find_symbol(repo, name, limit=limit), [])
+            self._scip_call(lambda scip: scip.repo_find_symbol(repo, name, limit=limit), [])
         )
         if primary:
             return primary
         return _authoritative(
-            self._lsp_call(lambda: self._lsp.repo_find_symbol(repo, name, limit=limit), [])
+            self._lsp_call(lambda lsp: lsp.repo_find_symbol(repo, name, limit=limit), [])
         )
 
     def repo_find_references(
@@ -173,7 +185,7 @@ class RouterProvider:
     ) -> list[Reference]:
         primary = _authoritative(
             self._scip_call(
-                lambda: self._scip.repo_find_references(
+                lambda scip: scip.repo_find_references(
                     repo, symbol, include_definition=include_definition
                 ),
                 [],
@@ -183,7 +195,7 @@ class RouterProvider:
             return _sorted_references(primary)
         lsp = _authoritative(
             self._lsp_call(
-                lambda: self._lsp.repo_find_references(
+                lambda lsp: lsp.repo_find_references(
                     repo, symbol, include_definition=include_definition
                 ),
                 [],
@@ -191,55 +203,46 @@ class RouterProvider:
         )
         if lsp:
             return _sorted_references(lsp)
-        if self._cbm_ready():
-            candidates = _authoritative(
-                self._safe(lambda: self._cbm.candidate_references(repo, symbol), [])
-            )
-            return _sorted_references(candidates)
-        return []
+        return _sorted_references(
+            _authoritative(self._cbm_call(lambda cbm: cbm.candidate_references(repo, symbol), []))
+        )
 
     def repo_find_implementations(self, repo: RepoRef, symbol: str) -> list[Symbol]:
         return _authoritative(
-            self._scip_call(lambda: self._scip.repo_find_implementations(repo, symbol), [])
+            self._scip_call(lambda scip: scip.repo_find_implementations(repo, symbol), [])
         )
 
     def repo_get_callers(self, repo: RepoRef, symbol: str) -> list[CallEdge]:
         primary = _authoritative(
-            self._scip_call(lambda: self._scip.repo_get_callers(repo, symbol), [])
+            self._scip_call(lambda scip: scip.repo_get_callers(repo, symbol), [])
         )
         if primary:
             return _sorted_callers(primary)
-        if self._cbm_ready():
-            candidates = _authoritative(
-                self._safe(lambda: self._cbm.candidate_callers(repo, symbol), [])
-            )
-            return _sorted_callers(candidates)
-        return []
-
-    def repo_get_callees(self, repo: RepoRef, symbol: str) -> list[CallEdge]:
-        return _authoritative(
-            self._scip_call(lambda: self._scip.repo_get_callees(repo, symbol), [])
+        return _sorted_callers(
+            _authoritative(self._cbm_call(lambda cbm: cbm.candidate_callers(repo, symbol), []))
         )
 
+    def repo_get_callees(self, repo: RepoRef, symbol: str) -> list[CallEdge]:
+        return _authoritative(self._scip_call(lambda scip: scip.repo_get_callees(repo, symbol), []))
+
     def repo_get_related_tests(self, repo: RepoRef, target: str) -> list[RelatedTest]:
-        if self._coverage is not None:
+        coverage = self._coverage
+        if coverage is not None:
             return _authoritative(
-                self._safe(lambda: self._coverage.repo_get_related_tests(repo, target), [])
+                self._safe(lambda: coverage.repo_get_related_tests(repo, target), [])
             )
-        if self._cbm_ready():
-            return _authoritative(
-                self._safe(lambda: self._cbm.repo_get_related_tests(repo, target), [])
-            )
-        return []
+        return _authoritative(
+            self._cbm_call(lambda cbm: cbm.repo_get_related_tests(repo, target), [])
+        )
 
     def repo_get_module_dependencies(self, repo: RepoRef, module: str) -> list[DependencyEdge]:
         edges: list[DependencyEdge] = []
-        if self._custom is not None:
-            edges += self._safe(lambda: self._custom.repo_get_module_dependencies(repo, module), [])
-        if self._build_metadata is not None:
-            edges += self._safe(
-                lambda: self._build_metadata.repo_get_module_dependencies(repo, ""), []
-            )
+        custom = self._custom
+        if custom is not None:
+            edges += self._safe(lambda: custom.repo_get_module_dependencies(repo, module), [])
+        build_metadata = self._build_metadata
+        if build_metadata is not None:
+            edges += self._safe(lambda: build_metadata.repo_get_module_dependencies(repo, ""), [])
         unique: dict[tuple[str, str, str], DependencyEdge] = {}
         for edge in _authoritative(edges):
             unique.setdefault((edge.from_module, edge.to_module, edge.kind), edge)
@@ -248,7 +251,7 @@ class RouterProvider:
         )
 
     def repo_get_change_impact(self, repo: RepoRef, changed: list[str]) -> ChangeImpact:
-        base = self._scip_call(lambda: self._scip.repo_get_change_impact(repo, changed), None)
+        base = self._scip_call(lambda scip: scip.repo_get_change_impact(repo, changed), None)
         if base is None:
             base = ChangeImpact(
                 changed=tuple(changed),
@@ -283,19 +286,18 @@ class RouterProvider:
         )
 
     def repo_get_index_status(self, repo: RepoRef) -> IndexStatus:
-        if self._cbm_ready():
-            status = self._safe(lambda: self._cbm.repo_get_index_status(repo), None)
-            if status is not None and status.indexed_commit is not None:
-                return status
-        status = self._scip_call(lambda: self._scip.repo_get_index_status(repo), None)
+        status = self._cbm_call(lambda cbm: cbm.repo_get_index_status(repo), None)
+        if status is not None and status.indexed_commit is not None:
+            return status
+        status = self._scip_call(lambda scip: scip.repo_get_index_status(repo), None)
         if status is not None:
             return status
-        if self._lsp is not None:
-            status = self._safe(lambda: self._lsp.repo_get_index_status(repo), None)
-            if status is not None:
-                return status
-        if self._zoekt is not None:
-            status = self._safe(lambda: self._zoekt.repo_get_index_status(repo), None)
+        status = self._lsp_call(lambda lsp: lsp.repo_get_index_status(repo), None)
+        if status is not None:
+            return status
+        zoekt = self._zoekt
+        if zoekt is not None:
+            status = self._safe(lambda: zoekt.repo_get_index_status(repo), None)
             if status is not None:
                 return status
         return IndexStatus(repo=repo, indexed_commit=None, is_fresh=False, languages=("python",))

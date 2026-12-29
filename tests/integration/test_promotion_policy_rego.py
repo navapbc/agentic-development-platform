@@ -40,6 +40,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def _decision(document: dict) -> dict:
+    assert _RUNTIME is not None
     payload = json.dumps(document)
     result = subprocess.run(
         [

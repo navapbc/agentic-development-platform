@@ -26,7 +26,11 @@ from typing import Any, Protocol
 
 import structlog
 
-from services.coordination.idempotency import SideEffectLedger, SideEffectRef
+from services.coordination.idempotency import (
+    RecordedSideEffectLedger,
+    SideEffectLedger,
+    SideEffectRef,
+)
 from services.integration.slack.dispatcher import AlertOutcome, AlertRequest, Refusal
 from services.integration.slack.messages import (
     PostState,
@@ -356,7 +360,7 @@ async def ensure_period_alert(
 
 
 async def settle_period_alert(
-    ledger: SideEffectLedger,
+    ledger: RecordedSideEffectLedger,
     tenant: str,
     budget: PeriodBudget,
     duration: str,
@@ -507,7 +511,9 @@ async def send_period_alert(
     }
 
 
-def build_tenant_hold(settings: Any, ledger: SideEffectLedger, *, client: Any) -> TenantHold | None:
+def build_tenant_hold(
+    settings: Any, ledger: RecordedSideEffectLedger, *, client: Any
+) -> TenantHold | None:
     """Return the intake hold of the worker's tenant, or None without a tenant."""
     tenant = settings.tenant.strip()
     if not tenant:

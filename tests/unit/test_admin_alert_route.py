@@ -7,7 +7,7 @@ import json
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlencode
 
 import pytest
@@ -36,6 +36,7 @@ from services.orchestration.escalation import (
 )
 from services.orchestration.platform_escalation import AdminDestination
 from services.orchestration.webhook.server import shared_slack_interactivity, slack_routes
+from services.orchestration.webhook.tenants import TenantRouting
 from tests.support import hermetic_settings
 
 KEY = "acme-action-key"
@@ -130,11 +131,11 @@ def _shared_route(monkeypatch, forwarded, records, admin=lambda: ADMINS):
     monkeypatch.setenv("ESCALATION_ACTION_KEY_ACME", KEY)
     return shared_slack_interactivity(
         hermetic_settings(tenants="acme"),
-        _Routing(),
+        cast(TenantRouting, _Routing()),
         slack=lambda tenant: _tenant_slack(SHARED_APP) if tenant == "acme" else None,
         channel_tenant=lambda channel: "acme" if channel == CHANNEL else None,
         shared_app=lambda: SHARED,
-        decisions=None,
+        decisions=cast(Any, None),
         records=records,
         retained_holder=_no_holder,
         alert_actions=forwarded,
@@ -152,9 +153,9 @@ async def test_a_tenant_alert_click_on_the_webhook_route_reaches_the_tenant_work
     forwarded = _Forwarded()
     routes = slack_routes(
         hermetic_settings(tenants="acme"),
-        _Routing(),
+        cast(TenantRouting, _Routing()),
         slack=lambda tenant: _tenant_slack("own"),
-        decisions=None,
+        decisions=cast(Any, None),
         records=_Records(),
         alert_actions=forwarded,
     )

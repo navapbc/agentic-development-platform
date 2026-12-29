@@ -135,6 +135,10 @@ class SideEffectLedger(Protocol):
     async def run_once(self, ref: SideEffectRef, effect: Effect) -> SideEffectOutcome: ...
 
 
+class RecordedSideEffectLedger(SideEffectLedger, Protocol):
+    async def lookup(self, ref: SideEffectRef) -> Any | None: ...
+
+
 class PostgresSideEffectLedger:
     def __init__(self, engine: AsyncEngine | None = None) -> None:
         self._engine = engine

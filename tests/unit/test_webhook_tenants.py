@@ -15,6 +15,7 @@ from urllib.parse import urlencode
 import pytest
 from scripts.tenant_registry import State
 from services.coordination.idempotency import InMemorySideEffectLedger
+from services.integration.integrations import IntegrationsConfig
 from services.integration.repositories import GITHUB, LOCAL
 from services.integration.slack.tenant_settings import TenantSlackSettings
 from services.integration.tenant_config import Bundle, BundleIdentity
@@ -279,7 +280,8 @@ async def test_a_beta_pr_delivery_resolves_through_the_beta_tenant(monkeypatch):
     assert code == 200
     assert payload["workflow_id"] == "wf-beta-T-7"
     assert [event.tenant for event in resolver.events] == ["beta"]
-    signaller = routes["/webhook/pr"].handler._signaller  # noqa: SLF001  # pyright: ignore[reportAttributeAccessIssue]
+    handler = cast(PrClosedHandler, routes["/webhook/pr"].handler)
+    signaller = cast(_Signaller, handler._signaller)  # noqa: SLF001
     assert signaller.tenants == ["beta"]
 
 
@@ -431,7 +433,8 @@ def test_a_single_tenant_keeps_the_shared_jira_route(monkeypatch):
     routes = build_routes_for(settings, routing=routing, signaller=_Signaller(), starter=_Starter())
 
     assert routes["/webhook/jira"] is routes["/webhook/jira/adp"]
-    assert routes["/webhook/jira"].handler._secret == "one-key"  # noqa: SLF001  # pyright: ignore[reportAttributeAccessIssue]
+    handler = cast(TenantJiraIntakeHandler, routes["/webhook/jira"].handler)
+    assert handler._secret == "one-key"  # noqa: SLF001
 
 
 def test_a_jira_allowlist_that_fails_to_parse_keeps_the_last_valid_one():
@@ -556,7 +559,9 @@ class _Modes:
 def test_several_tenants_without_any_secret_refuse_to_start():
     with pytest.raises(SystemExit) as excinfo:
         require_webhook_secrets(
-            hermetic_settings(tenants="adp,beta"), environ={}, modes=lambda tenant: _Modes()
+            hermetic_settings(tenants="adp,beta"),
+            environ={},
+            modes=lambda tenant: cast(IntegrationsConfig, _Modes()),
         )
 
     message = str(excinfo.value)
@@ -568,7 +573,7 @@ def test_one_tenant_with_a_secret_lets_the_webhook_start():
     require_webhook_secrets(
         hermetic_settings(tenants="adp,beta"),
         environ={"GITHUB_WEBHOOK_SECRET_ADP": "a", "JIRA_WEBHOOK_SECRET_BETA": "b"},
-        modes=lambda tenant: _Modes(),
+        modes=lambda tenant: cast(IntegrationsConfig, _Modes()),
     )
 
 
@@ -584,7 +589,7 @@ def test_only_the_tenants_that_take_webhook_deliveries_need_a_secret():
     require_webhook_secrets(
         hermetic_settings(tenants="adp,beta"),
         environ={"GITHUB_WEBHOOK_SECRET_BETA": "b", "JIRA_WEBHOOK_SECRET_BETA": "b"},
-        modes=_TenantModes,
+        modes=lambda tenant: cast(IntegrationsConfig, _TenantModes(tenant)),
     )
 
 
@@ -676,9 +681,10 @@ async def test_the_webhook_resolves_no_workflow_for_an_execution_recorded_withou
 
     routes = build_routes_for(settings, routing=routing, signaller=_Signaller(), starter=_Starter())
 
-    resolver = routes["/webhook/pr"].handler._resolver  # noqa: SLF001  # pyright: ignore[reportAttributeAccessIssue]
+    handler = cast(PrClosedHandler, routes["/webhook/pr"].handler)
+    resolver = cast(PostgresWorkflowResolver, handler._resolver)  # noqa: SLF001
     engine = _Engine()
-    resolver._engine = engine  # noqa: SLF001
+    resolver._engine = cast(AsyncEngine, engine)  # noqa: SLF001
 
     assert await resolver.resolve(_event("adp")) is None
     sql = str(

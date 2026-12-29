@@ -11,11 +11,11 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from services import temporal_client
-from services.orchestration.task_queues import PLATFORM_NAMESPACE, tenant_namespace
 from services.orchestration.worker_versioning import pinned_execution_queues
-from temporalio.service import RPCError, RPCStatusCode
+from temporalio.service import RPCError
 
-from scripts.config import Settings, get_settings, to_host_hostport
+from scripts.config import get_settings, to_host_hostport
+from scripts.release_namespaces import missing_tenant_namespace, release_namespaces
 
 PINNED_EXIT_CODE = 3
 SETTLE_POLL_SECONDS = 5.0
@@ -49,14 +49,6 @@ async def settled(
     return previous
 
 
-def _tenants(settings: Settings) -> list[str]:
-    """The tenants the registry has not removed, whose namespaces can hold pinned runs."""
-    from services.integration.registry_tenants import RegistryTenants
-    from services.repository_intelligence.tenants import served_tenants
-
-    return [tenant.name for tenant in RegistryTenants(settings, served_tenants(settings)).merged()]
-
-
 async def _pinned(build_id: str) -> list[str]:
     """Return each settled pinned execution as ``<workflow id> <task queue>``.
 
@@ -65,7 +57,7 @@ async def _pinned(build_id: str) -> list[str]:
     """
     settings = get_settings()
     host = to_host_hostport(settings.temporal_host)
-    namespaces = [PLATFORM_NAMESPACE, *(tenant_namespace(t) for t in _tenants(settings))]
+    namespaces = release_namespaces(settings)
     print(f"[pinned-executions] checking the namespaces {', '.join(namespaces)}")
     clients = {
         namespace: await temporal_client.connect(host, settings, namespace=namespace)
@@ -80,7 +72,7 @@ async def _pinned(build_id: str) -> list[str]:
                     client, settings.worker_deployment_name, build_id
                 )
             except RPCError as exc:
-                if exc.status != RPCStatusCode.NOT_FOUND or namespace == PLATFORM_NAMESPACE:
+                if not missing_tenant_namespace(exc, namespace):
                     raise
                 print(
                     f"[pinned-executions] skipping the namespace {namespace}, "

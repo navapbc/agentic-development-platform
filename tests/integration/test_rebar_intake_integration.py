@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import pytest
 from scripts.rebar_poll import (
@@ -16,6 +17,8 @@ from services.integration.jira.snapshot import TaskSnapshot, snapshot_id_for
 from services.operator_remedy import Remedy
 from services.orchestration.intake_reconciler import (
     IntakeContext,
+    IntakeExecutionSeeder,
+    IntakeReport,
     IntakeStart,
     candidate_from_rebar,
     route_candidate,
@@ -140,7 +143,7 @@ async def test_poll_drives_rebar_intake_through_candidate_model(seeded_store: Pa
         starter=starter,
         alerter=_Alerter(),
         ledger=ledger,
-        execution_seeder=seeder,
+        execution_seeder=cast(IntakeExecutionSeeder, seeder),
         snapshot_store=snapshot_store,
         github_allow=_ALLOW,
         field_id="",
@@ -156,7 +159,11 @@ async def test_poll_drives_rebar_intake_through_candidate_model(seeded_store: Pa
         )
         report = _Report()
         await route_candidate(
-            candidate, project="ADSER", component_map=None, ctx=ctx, report=report
+            candidate,
+            project="ADSER",
+            component_map=None,
+            ctx=ctx,
+            report=cast(IntakeReport, report),
         )
         return True
 

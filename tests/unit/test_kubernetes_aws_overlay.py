@@ -221,7 +221,9 @@ def test_the_deployed_semgrep_scans_with_the_rules_baked_into_its_image(document
 
 
 def test_the_tenant_workspace_sits_where_repository_intelligence_reads_it(documents) -> None:
-    shared_path = re.search(r'tenants_path\s+= "([^"]+)"', SERVICES.read_text()).group(1)
+    tenants_path = re.search(r'tenants_path\s+= "([^"]+)"', SERVICES.read_text())
+    assert tenants_path is not None
+    shared_path = tenants_path.group(1)
     claim = _named(documents, "PersistentVolumeClaim", "workspaces")
     volume = _named(documents, "PersistentVolume", claim["spec"]["volumeName"])
     env = worker_env("adp")

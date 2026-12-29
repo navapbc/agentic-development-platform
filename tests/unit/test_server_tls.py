@@ -26,7 +26,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
-    def log_message(self, *args) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         return
 
 

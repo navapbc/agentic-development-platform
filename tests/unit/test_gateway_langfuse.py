@@ -176,6 +176,7 @@ async def test_invoke_model_sends_metadata_and_stamps_the_span(monkeypatch) -> N
 
     force_flush()
     span = next(s for s in memory.get_finished_spans() if s.name == "llm.invoke")
+    assert span.attributes is not None
     assert span.attributes[attrs.EXECUTION_ID] == "exec-9"
     assert span.attributes[attrs.STAGE] == "plan"
     assert span.attributes[attrs.GEN_AI_RESPONSE_MODEL] == "bedrock/claude-x"
@@ -248,6 +249,7 @@ async def test_invoke_model_resolves_a_system_prompt(monkeypatch) -> None:
 
     force_flush()
     span = next(s for s in memory.get_finished_spans() if s.name == "llm.invoke")
+    assert span.attributes is not None
     assert span.attributes[attrs.PROMPT_VERSION] == "planning/v1"
     set_store(None)
     reset_for_testing()

@@ -195,7 +195,7 @@ def test_local_up_passes_the_resolved_identifier_as_a_build_argument(monkeypatch
     monkeypatch.setattr(tasks, "_require_local_tls", lambda: None)
     monkeypatch.delenv("AGENT_BUILD_ID", raising=False)
 
-    from invoke import Context
+    from invoke.context import Context
 
     commands: list[str] = []
     monkeypatch.setattr(Context, "run", lambda self, command, **kwargs: commands.append(command))
@@ -211,7 +211,7 @@ def _pin_builds(monkeypatch, outgoing: str, incoming: str, stranded: list[str]) 
     import scripts.config
     import services.orchestration.worker_versioning as versioning
     import tasks
-    from invoke import Context
+    from invoke.context import Context
     from temporalio.client import Client
 
     class _Settings:
@@ -260,7 +260,8 @@ def _pin_builds(monkeypatch, outgoing: str, incoming: str, stranded: list[str]) 
 
 def test_local_up_refuses_to_replace_the_workers_holding_a_pinned_execution(monkeypatch):
     import tasks
-    from invoke import Context, Exit
+    from invoke.context import Context
+    from invoke.exceptions import Exit
 
     commands = _pin_builds(
         monkeypatch, "0.3.0.20261028093000", "0.3.0.20261029093000", ["draft-pr-7"]
@@ -276,7 +277,7 @@ def test_local_up_refuses_to_replace_the_workers_holding_a_pinned_execution(monk
 
 def test_local_up_replaces_the_workers_when_forced(monkeypatch):
     import tasks
-    from invoke import Context
+    from invoke.context import Context
 
     commands = _pin_builds(
         monkeypatch, "0.3.0.20261028093000", "0.3.0.20261029093000", ["draft-pr-7"]
@@ -289,7 +290,7 @@ def test_local_up_replaces_the_workers_when_forced(monkeypatch):
 
 def test_local_up_builds_when_the_sources_have_not_changed(monkeypatch):
     import tasks
-    from invoke import Context
+    from invoke.context import Context
 
     commands = _pin_builds(
         monkeypatch, "0.3.0.20261029093000", "0.3.0.20261029093000", ["draft-pr-7"]

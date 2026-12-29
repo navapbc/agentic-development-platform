@@ -934,6 +934,7 @@ def test_each_tenant_worker_keeps_its_bundle_store_in_its_own_workspace(tmp_path
             (f"tenant-{tenant}-review", "review-worker"),
         ):
             pod = _in(documents, "Deployment", namespace, name)
+            assert pod is not None
             names = {
                 e["name"]
                 for c in pod["spec"]["template"]["spec"]["containers"]
@@ -1707,14 +1708,20 @@ def test_every_pod_trusts_the_local_ca_that_issues_the_litellm_certificate(
     assert {"litellm", "litellm.platform.svc.cluster.local", "localhost"} <= set(
         names.get_values_for_type(x509.DNSName)
     )
-    ca = _in(documents, "ConfigMap", "tenant-adp-sandbox", "litellm-ca")["data"]["ca.pem"]
-    assert _in(documents, "ConfigMap", "tenant-beta-sandbox", "litellm-ca")["data"]["ca.pem"] == ca
+    adp_ca = _in(documents, "ConfigMap", "tenant-adp-sandbox", "litellm-ca")
+    beta_ca = _in(documents, "ConfigMap", "tenant-beta-sandbox", "litellm-ca")
+    assert adp_ca is not None
+    assert beta_ca is not None
+    ca = adp_ca["data"]["ca.pem"]
+    assert beta_ca["data"]["ca.pem"] == ca
     assert leaf.issuer == x509.load_pem_x509_certificate(ca.encode()).subject
     for namespace in ("platform", "tenant-adp", "tenant-beta"):
         settings = _secret_values(documents, namespace, k8s_render.PLATFORM_ENV)
         assert ca.strip() in settings["PLATFORM_CA_PEM"]
         assert settings["TEMPORAL_TLS_CA"].strip() == ca.strip()
-    assert _in(documents, "ConfigMap", "platform", "local-ca")["data"]["ca.pem"] == ca
+    local_ca = _in(documents, "ConfigMap", "platform", "local-ca")
+    assert local_ca is not None
+    assert local_ca["data"]["ca.pem"] == ca
 
 
 def test_the_cluster_reaches_the_compose_services_over_tls(tmp_path: Path) -> None:

@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from services.integration.slack.dispatcher import AlertRequest, Refusal, click_from_payload
@@ -559,13 +559,13 @@ async def test_a_tenant_worker_takes_no_limit_decision():
     actions = TenantAlertActions(
         settings=SimpleNamespace(tenant="acme"),
         gate=None,
-        episodes=None,
-        ledger=None,
-        audit=None,
+        episodes=cast(Any, None),
+        ledger=cast(Any, None),
+        audit=cast(Any, None),
         posts=posts,
-        restart=None,
-        validate=None,
-        trigger_intake=None,
+        restart=cast(Any, None),
+        validate=cast(Any, None),
+        trigger_intake=cast(Any, None),
     )
     click = AlertRequest(
         tenant="acme",
